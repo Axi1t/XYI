@@ -1,0 +1,31 @@
+# Build output
+bin/
+obj/
+build/
+Bin/
+Debug/
+Release/
+x64/
+ipch/
+
+# Runtime binaries
+*.exe
+*.dll
+*.pdb
+*.idb
+*.ipdb
+*.iobj
+*.ilk
+*.exp
+*.obj
+
+# Logs and temp files
+*.log
+*.tmp
+*.cache
+*.dmp
+
+# User-specific files
+*.user
+*.suo
+.vs/
