@@ -7,6 +7,7 @@
 #include "stdafx.h"
 #include "Action.h"
 #include "GameCommon.h"
+#include "GameApp.h"
 #include "MoveAble.h"
 #include "Character.h"
 
@@ -32,6 +33,10 @@ bool CAction::Add(dbc::Short sActionType, void *pActionData)
 	{
 	case	enumACTION_MOVE:
 		{
+			if (!pActionData)
+			{
+				return false;
+			}
 			memcpy(&m_SMoveInit, pActionData, sizeof(m_SMoveInit));
 			m_SAction[m_sActionNum].pInit = &m_SMoveInit;
 			m_sActionNum ++;
@@ -40,6 +45,10 @@ bool CAction::Add(dbc::Short sActionType, void *pActionData)
 		}
 	case	enumACTION_SKILL:
 		{
+			if (!pActionData)
+			{
+				return false;
+			}
 			memcpy(&m_SFightInit, pActionData, sizeof(m_SFightInit));
 			m_SAction[m_sActionNum].pInit = &m_SFightInit;
 			m_sActionNum ++;
@@ -48,7 +57,7 @@ bool CAction::Add(dbc::Short sActionType, void *pActionData)
 		}
 	default:
 		{
-			break;
+			return false;
 		}
 	}
 
@@ -219,6 +228,13 @@ CActionCache::~CActionCache()
 
 void CActionCache::AddCommand(Short sCommand)
 {
+	if (sCommand != enumCACHEACTION_MOVE &&
+		sCommand != enumCACHEACTION_SKILL &&
+		sCommand != enumCACHEACTION_SKILL2)
+	{
+		return;
+	}
+
 	SAction	*pSCarrier = NULL;
 
 	if (m_pSFreeQueue)
@@ -245,11 +261,24 @@ void CActionCache::AddCommand(Short sCommand)
 
 void CActionCache::PushParam(void *pParam, Char chSize)
 {
-	if (m_pSExecQueue && (m_pSExecQueue->chParamPos + chSize <= defMAX_CACHE_ACTION_PARAM_LEN))
+	if (!m_pSExecQueue || !pParam)
 	{
-		memcpy(m_pSExecQueue->szParam + m_pSExecQueue->chParamPos, pParam, chSize);
-		m_pSExecQueue->chParamPos += chSize;
+		return;
 	}
+
+	const int curParamPos = static_cast<int>(m_pSExecQueue->chParamPos);
+	const int paramSize = static_cast<int>(chSize);
+	if (curParamPos < 0 || curParamPos > defMAX_CACHE_ACTION_PARAM_LEN)
+	{
+		return;
+	}
+	if (paramSize <= 0 || paramSize > (defMAX_CACHE_ACTION_PARAM_LEN - curParamPos))
+	{
+		return;
+	}
+
+	memcpy(m_pSExecQueue->szParam + curParamPos, pParam, static_cast<size_t>(paramSize));
+	m_pSExecQueue->chParamPos = static_cast<Char>(curParamPos + paramSize);
 }
 
 void CActionCache::Run()
@@ -284,38 +313,70 @@ void CActionCache::Run()
 
 void CActionCache::ExecAction(SAction *pSCarrier)
 {
+	if (!pSCarrier || !m_pCOwn)
+	{
+		return;
+	}
+	if (pSCarrier->chParamPos < 0 || pSCarrier->chParamPos > defMAX_CACHE_ACTION_PARAM_LEN)
+	{
+		return;
+	}
+
+	const int payloadSize = static_cast<int>(pSCarrier->chParamPos);
 	Char	chCurParamPos = 0;
 	switch (pSCarrier->sCommand)
 	{
 	case	enumCACHEACTION_MOVE:
 		{
+			const int moveHeaderSize = static_cast<int>(sizeof(Short) + sizeof(Char));
+			if (payloadSize < moveHeaderSize)
+			{
+				return;
+			}
 			Short sPing = *((Short *)(pSCarrier->szParam + chCurParamPos));
 			chCurParamPos += sizeof(Short);
-			Char chPointNum = pSCarrier->szParam[chCurParamPos];
+			const Char chPointNum = pSCarrier->szParam[chCurParamPos];
 			chCurParamPos += sizeof(Char);
+			const int pointNum = static_cast<int>(static_cast<unsigned char>(chPointNum));
+			const int movePayloadSize = moveHeaderSize + static_cast<int>(sizeof(Point)) * pointNum;
+			if (movePayloadSize > payloadSize)
+			{
+				return;
+			}
 			Point *pPath = (Point *)(pSCarrier->szParam + chCurParamPos);
 			chCurParamPos += sizeof(Point) * chPointNum;
-			if (chCurParamPos == pSCarrier->chParamPos)
+			if (chCurParamPos == payloadSize)
 				m_pCOwn->Cmd_BeginMove(sPing, pPath, chPointNum);
-			else if (chCurParamPos < pSCarrier->chParamPos)
+			else if (chCurParamPos + static_cast<int>(sizeof(Char)) == payloadSize)
 			{
 				Char chStopState = pSCarrier->szParam[chCurParamPos];
 				chCurParamPos += sizeof(Char);
-				if (chCurParamPos == pSCarrier->chParamPos)
-					m_pCOwn->Cmd_BeginMove(sPing, pPath, chPointNum, chStopState);
+				m_pCOwn->Cmd_BeginMove(sPing, pPath, chPointNum, chStopState);
 			}
 		}
 		break;
 	case	enumCACHEACTION_SKILL:
 		{
+			const int skillPayloadSize = static_cast<int>(sizeof(Long) * 3);
+			if (payloadSize != skillPayloadSize)
+			{
+				return;
+			}
 			Long lSkillID = *((Long *)(pSCarrier->szParam + chCurParamPos));
 			chCurParamPos += sizeof(Long);
-			CCharacter *pCTar = *((CCharacter **)(pSCarrier->szParam + chCurParamPos));
-			m_pCOwn->Cmd_BeginSkillDirect(lSkillID, pCTar);
+			Long lTargetID = *((Long *)(pSCarrier->szParam + chCurParamPos));
+			chCurParamPos += sizeof(Long);
+			Long lTargetHandle = *((Long *)(pSCarrier->szParam + chCurParamPos));
+			m_pCOwn->Cmd_BeginSkillByEntity(lSkillID, lTargetID, lTargetHandle);
 		}
 		break;
 	case	enumCACHEACTION_SKILL2:
 		{
+			const int skill2PayloadSize = static_cast<int>(sizeof(Long) * 4);
+			if (payloadSize != skill2PayloadSize)
+			{
+				return;
+			}
 			Long lSkillID = *((Long *)(pSCarrier->szParam + chCurParamPos));
 			chCurParamPos += sizeof(Long);
 			Long lSkillLv = *((Long *)(pSCarrier->szParam + chCurParamPos));

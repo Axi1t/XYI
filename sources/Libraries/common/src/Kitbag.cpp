@@ -8,6 +8,24 @@
 #include "Kitbag.h"
 char g_key[9] = "19800216";
 
+namespace
+{
+	bool CanStackItemGrids(const SItemGrid& source, const SItemGrid& target)
+	{
+		return source.sID == target.sID
+			&& !source.expiration
+			&& !target.expiration
+			&& source.bItemTradable == target.bItemTradable
+			&& source.bIsLock == target.bIsLock
+			&& source.sNeedLv == target.sNeedLv
+			&& source.sEndure == target.sEndure
+			&& source.sEnergy == target.sEnergy
+			&& source.chForgeLv == target.chForgeLv
+			&& source.lDBParam == target.lDBParam
+			&& source.sInstAttr == target.sInstAttr;
+	}
+}
+
 
 int Decrypt(char* buf, int len, const char* enc, int elen)
 {
@@ -517,12 +535,7 @@ short CKitbag::Regroup(short sSrcPosID, short sSrcNum, short sTarPosID, short sT
 			}
 
 			short	sFreeNum = sPileNum - pSTarCont.sNum;
-			long SrcExpiration = pSSrcCont.expiration;
-			long TarExpiration = pSTarCont.expiration;
-			bool SrcTradable = pSSrcCont.bItemTradable;
-			bool TarTradable = pSTarCont.bItemTradable;
-
-			if (sFreeNum > 0 && (!SrcExpiration && !TarExpiration) && (SrcTradable == TarTradable) ) // ????????????
+			if (sFreeNum > 0 && CanStackItemGrids(pSSrcCont, pSTarCont)) // ????????????
 			{
 				SetSingleChangeFlag(sSrcPosID, sType);
 				SetSingleChangeFlag(sTarPosID, sType);
@@ -703,13 +716,7 @@ short CKitbag::Push(SItemGrid* pGrid, short& sPosID, short sType, bool bCommit, 
 						if (target_slot_empty)
 							return true;
 
-						const long SrcExpiration = pGrid->expiration;
-						const long TarExpiration = m_SItem[sType][sPosID].SContent.expiration;
-						const bool SrcTradable = pGrid->bItemTradable;
-						const bool TarTradable = m_SItem[sType][sPosID].SContent.bItemTradable;
-
-						return !SrcExpiration && !TarExpiration &&
-							SrcTradable == TarTradable;
+						return CanStackItemGrids(*pGrid, m_SItem[sType][sPosID].SContent);
 					};
 
 					if (m_SItem[sType][sPosID].SContent.sID == pGrid->sID && is_acceptable())
@@ -743,11 +750,7 @@ short CKitbag::Push(SItemGrid* pGrid, short& sPosID, short sType, bool bCommit, 
 					if (m_SItem[sType][sPosID].SContent.sID == 0)
 						sLeftNum -= sPileNum;
 					sFreeNum = sPileNum - m_SItem[sType][sPosID].SContent.sNum;
-					long SrcExpiration = pGrid->expiration;
-					long TarExpiration = m_SItem[sType][sPosID].SContent.expiration;
-					bool SrcTradable = pGrid->bItemTradable;
-					bool TarTradable = m_SItem[sType][sPosID].SContent.bItemTradable;
-					if (m_SItem[sType][sPosID].SContent.sID == pGrid->sID && (!SrcExpiration && !TarExpiration) && (SrcTradable == TarTradable))
+					if (CanStackItemGrids(*pGrid, m_SItem[sType][sPosID].SContent))
 					{
 					
 						if (sFreeNum == 0)
@@ -771,12 +774,7 @@ short CKitbag::Push(SItemGrid* pGrid, short& sPosID, short sType, bool bCommit, 
 				for (short i = 0; i < m_sCapacity; i++)
 				{
 					sFreeNum = sPileNum - m_SItem[sType][i].SContent.sNum;
-					long TarExpiration = m_SItem[sType][i].SContent.expiration;
-					long SrcExpiration = pGrid->expiration;
-					bool TarTradable = m_SItem[sType][i].SContent.bItemTradable;
-					bool SrcTradable = pGrid->bItemTradable;
-
-					if (m_SItem[sType][i].SContent.sID == pGrid->sID && (!SrcExpiration && !TarExpiration) && (SrcTradable == TarTradable)) // ???????????
+					if (CanStackItemGrids(*pGrid, m_SItem[sType][i].SContent)) // ???????????
 					{
 						
 
@@ -1518,17 +1516,54 @@ void CKitbag::SetChangeFlag(bool bChange, short sType)
 	}
 }
 
-CKitbag& CKitbag::operator=(CKitbag& bag)
+CKitbag& CKitbag::operator=(const CKitbag& bag)
 {
 	sVer = bag.sVer;
 	m_bLock = bag.m_bLock;
 	m_bPwdLocked = bag.m_bPwdLocked;
 	m_sCapacity = bag.m_sCapacity;
-	memcpy(m_pSItem, bag.m_pSItem, sizeof(SItemUnit*) * enumKBITEM_TYPE_NUM * defMAX_KBITEM_NUM_PER_TYPE);
 	memcpy(m_sUseNum, bag.m_sUseNum, sizeof(short) * enumKBITEM_TYPE_NUM);
 	memcpy(m_SItem, bag.m_SItem, sizeof(SItemUnit) * enumKBITEM_TYPE_NUM * defMAX_KBITEM_NUM_PER_TYPE);
 	memcpy(m_sChangeNum, bag.m_sChangeNum, sizeof(short) * enumKBITEM_TYPE_NUM);
 	memcpy(m_bChangeFlag, bag.m_bChangeFlag, sizeof(bool) * enumKBITEM_TYPE_NUM * defMAX_KBITEM_NUM_PER_TYPE);
+
+	for (short type = 0; type < enumKBITEM_TYPE_NUM; ++type)
+	{
+		bool usedPos[defMAX_KBITEM_NUM_PER_TYPE] = {};
+		for (short order = 0; order < defMAX_KBITEM_NUM_PER_TYPE; ++order)
+		{
+			m_pSItem[type][order] = 0;
+		}
+
+		for (short pos = 0; pos < defMAX_KBITEM_NUM_PER_TYPE; ++pos)
+		{
+			const short order = bag.m_SItem[type][pos].sReverseID;
+			if (order >= 0 && order < defMAX_KBITEM_NUM_PER_TYPE && !m_pSItem[type][order])
+			{
+				m_pSItem[type][order] = &m_SItem[type][pos];
+				usedPos[pos] = true;
+			}
+		}
+
+		short nextPos = 0;
+		for (short order = 0; order < defMAX_KBITEM_NUM_PER_TYPE; ++order)
+		{
+			while (nextPos < defMAX_KBITEM_NUM_PER_TYPE && usedPos[nextPos])
+			{
+				++nextPos;
+			}
+			if (!m_pSItem[type][order])
+			{
+				if (nextPos >= defMAX_KBITEM_NUM_PER_TYPE)
+				{
+					nextPos = order;
+				}
+				m_pSItem[type][order] = &m_SItem[type][nextPos];
+				usedPos[nextPos] = true;
+			}
+			m_pSItem[type][order]->sReverseID = order;
+		}
+	}
 
 	return *this;
 }
@@ -1591,6 +1626,12 @@ bool CKitbag::CheckValid(void)
 CKitbag::CKitbag()
 {
 	Init(24); m_bPwdLocked = 0;
+}
+
+CKitbag::CKitbag(const CKitbag& bag)
+{
+	Init(bag.m_sCapacity);
+	*this = bag;
 }
 
 void CKitbag::Init(short sCapacity)

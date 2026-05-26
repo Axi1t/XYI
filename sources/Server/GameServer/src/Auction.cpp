@@ -27,7 +27,7 @@ BOOL CAuctionSystem::StartAuction(short sItemID, const string& strName, short sC
 	if(it != m_mapItemList.end())
 	{
 		//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_AUCTION_CPP_00001), sItemID, strName.c_str()); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_AUCTION_CPP_00001), sItemID, strName.c_str()) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 		//LG( "Auction_error", "StartAuction:ID(%d), name = %s!", sItemID, strName.c_str() );
 		ToLogService("trade", LogLevel::Error, "StartAuction:exist repeat ID({}), name = {}!", sItemID, strName.c_str() );
 		return false;
@@ -37,7 +37,7 @@ BOOL CAuctionSystem::StartAuction(short sItemID, const string& strName, short sC
 	if(pAucItem == NULL)
 	{
 		//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_AUCTION_CPP_00002), sItemID, strName.c_str()); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_AUCTION_CPP_00002), sItemID, strName.c_str()) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 		//LG( "Auction_error", "StartAuction:,ID(%d), name = %s!", sItemID, strName.c_str() );
 		ToLogService("trade", LogLevel::Error, "StartAuction:memory allot not enough,ID({}), name = {}!", sItemID, strName.c_str() );
 		return false;
@@ -53,7 +53,7 @@ BOOL CAuctionSystem::EndAuction(short sItemID)
 	if(it == m_mapItemList.end())
 	{
 		//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_AUCTION_CPP_00003), sItemID); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_AUCTION_CPP_00003), sItemID) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 		//LG( "Auction_error", "EndAuction:ID(%d)!", sItemID );
 		ToLogService("trade", LogLevel::Error, "EndAuction:inexistent ID({})!", sItemID );
 		return false;
@@ -125,11 +125,22 @@ BOOL CAuctionSystem::EndAuction(short sItemID)
 
 void CAuctionSystem::ListAuction(CCharacter* pCha, CCharacter* pNpc)
 {
+	if(!pCha)
+	{
+		ToLogService("trade", LogLevel::Error, "ListAuction rejected: null character");
+		return;
+	}
+
 	//  :    ()
 	net::msg::McListAuctionMessage auctionMsg;
 	for (auto it = m_mapItemList.begin(); it != m_mapItemList.end(); ++it)
 	{
 		CAuctionItem *pAucItem = it->second;
+		if(!pAucItem)
+		{
+			continue;
+		}
+
 		auctionMsg.items.push_back({
 			static_cast<int64_t>(pAucItem->GetItemID()), pAucItem->GetName(), pAucItem->GetCurChaName(),
 			static_cast<int64_t>(pAucItem->GetItemCount()), static_cast<int64_t>(pAucItem->GetBasePrice()),
@@ -142,11 +153,22 @@ void CAuctionSystem::ListAuction(CCharacter* pCha, CCharacter* pNpc)
 
 void CAuctionSystem::NotifyAuction( CCharacter* pCha, CCharacter* pNpc )
 {
+	if(!pNpc)
+	{
+		ToLogService("trade", LogLevel::Error, "NotifyAuction rejected: null npc");
+		return;
+	}
+
 	//  :    ()
 	net::msg::McListAuctionMessage auctionMsg;
 	for (auto it = m_mapItemList.begin(); it != m_mapItemList.end(); ++it)
 	{
 		CAuctionItem *pAucItem = it->second;
+		if(!pAucItem)
+		{
+			continue;
+		}
+
 		auctionMsg.items.push_back({
 			static_cast<int64_t>(pAucItem->GetItemID()), pAucItem->GetName(), pAucItem->GetCurChaName(),
 			static_cast<int64_t>(pAucItem->GetItemCount()), static_cast<int64_t>(pAucItem->GetBasePrice()),
@@ -159,6 +181,12 @@ void CAuctionSystem::NotifyAuction( CCharacter* pCha, CCharacter* pNpc )
 
 BOOL CAuctionSystem::BidUp(CCharacter *pCha, short sItemID, uInt price)
 {
+	if(!pCha)
+	{
+		ToLogService("trade", LogLevel::Error, "BidUp rejected: null character, item_id {}, price {}", sItemID, price);
+		return false;
+	}
+
 	map<short, CAuctionItem *>::iterator it = m_mapItemList.find(sItemID);
 	if(it == m_mapItemList.end())
 	{
@@ -168,5 +196,11 @@ BOOL CAuctionSystem::BidUp(CCharacter *pCha, short sItemID, uInt price)
 	}
 
 	CAuctionItem *pAucItem = m_mapItemList[sItemID];
+	if(!pAucItem)
+	{
+		ToLogService("trade", LogLevel::Error, "BidUp rejected: null auction item, item_id {}, price {}", sItemID, price);
+		return false;
+	}
+
 	return pAucItem->BidUp(pCha, price);
 }

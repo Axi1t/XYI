@@ -16,6 +16,7 @@
 #include <ShipSet.h>
 #include "ChaMask.h"
 #include "Timer.h"
+#include <mutex>
 
 namespace mission
 {
@@ -50,7 +51,7 @@ public:
 
 	bool		IsValidFlag() { return m_dwValidFlag == PLAYER_INVALID_FLAG; }
 
-	void		SetPassword( const char szPassword[] ) { strncpy( m_szPassword, szPassword, ROLE_MAXSIZE_PASSWORD2 ); }
+	void		SetPassword( const char szPassword[] ) { strncpy_s(m_szPassword, sizeof(m_szPassword), szPassword ? szPassword : "", _TRUNCATE); }
 	const char* GetPassword() { return m_szPassword; }
 
 	void		Free();
@@ -72,7 +73,7 @@ public:
     DWORD       GetActLoginID(){return m_dwLoginID;}
 	void		SetDBActId(DWORD dwDBActId) {m_dwDBActId = dwDBActId;}
 	DWORD		GetDBActId(void) {return m_dwDBActId;}
-	void		SetActName(dbc::cChar *szActName) {strncpy(m_chActName, szActName, ACT_NAME_LEN - 1); m_chActName[ACT_NAME_LEN - 1] = 0;}
+	void		SetActName(dbc::cChar *szActName) {strncpy_s(m_chActName, sizeof(m_chActName), szActName ? szActName : "", _TRUNCATE);}
 	dbc::cChar*	GetActName(void) {return m_chActName;}
 	void		SetGMLev(dbc::Char chGMLev) {m_chGMLev = chGMLev;}
 	dbc::uChar	GetGMLev(void) {return (dbc::uChar)m_chGMLev;}
@@ -96,6 +97,7 @@ public:
 
 	bool		CanReceiveRequests() { return bReceiveRequests; }				// Add by Mdr September 2020
 	void		SetCanReceiveRequests(bool x) { bReceiveRequests = x; }			//
+	std::recursive_mutex& GetCommandMutex() { return m_CommandMutex; }
 	int			GetTeamMemberCnt()			{	return _nTeamMemberCnt;			} 
 	DWORD		GetTeamMemberDBID(int nNo)	{	return _Team[nNo].m_dwDBChaId;  }
 	DWORD		getTeamLeaderID()			{	return _dwTeamLeaderID;			}// 0
@@ -119,14 +121,14 @@ public:
 	void		StartChallengeTimer(void) {m_timerChallenge.Begin(30 * 1000);}
 
 	bool		OpenRepair(CCharacter *pCNpc);
-	CCharacter*	GetRepairman(void) {return m_pCRepairman;}
+	CCharacter*	GetRepairman(void);
 	bool		SetRepairPosInfo(dbc::Char chPosType, dbc::Char chPosID);
-	SItemGrid*	GetRepairItem(void) {return m_pSRepairItem;}
-	bool		CheckRepairItem(void) {return (m_SRepairItem == *m_pSRepairItem) ? true : false;}
+	SItemGrid*	GetRepairItem(void);
+	bool		CheckRepairItem(void);
 	bool		IsRepairEquipPos(void) {return m_chRepairPosType == 1 ? true : false;}
 	dbc::Char	GetRepairPosID(void) {return m_chRepairPosID;}
 	bool		IsInRepair(void) {return m_bInRepair;}
-	void		SetInRepair(bool bInR = true) {m_bInRepair = bInR;}
+	void		SetInRepair(bool bInR = true);
 
 	bool		OpenForge(CCharacter *pCNpc);
 	
@@ -144,10 +146,10 @@ public:
 	bool		OpenGetStone(CCharacter *pCNpc);
 	bool		OpenTiger(CCharacter *pCNpc);
 
-	CCharacter*	GetForgeman(void) {return m_pCForgeman;}
+	CCharacter*	GetForgeman(void);
 	bool		IsInForge(void) {return m_bInForge;}
 	bool		IsInLifeSkill(void){return m_bInLiftSkill;}
-	void		SetInForge(bool bInForge = true) {m_bInForge = bInForge;}
+	void		SetInForge(bool bInForge = true);
 	void		SetInLifeSkill(bool bInLiftSkill = true) {m_bInLiftSkill = bInLiftSkill;}
 	void		SetForgeInfo(dbc::Char chType, SForgeItem *pSItem) {m_chForgeType = chType, m_SForgeItem = *pSItem;}
 	void		SetLifeSkillInfo(long lType,SLifeSkillItem * pLifeSkill){m_lLifeSkillType = lType,m_pSLifeSkillItem = *pLifeSkill;}
@@ -180,6 +182,8 @@ public:
 	CCharacter* GetBoat( BYTE byIndex ) { return ( byIndex >= MAX_CHAR_BOAT ) ? NULL : m_Boat[byIndex]; }
 	CCharacter* GetBoat( DWORD dwBoatDBID );
 	BYTE		GetBoatIndexByDBID(DWORD dwBoatDBID);
+	CCharacter* DetachBoat( DWORD dwBoatDBID, bool bNotify = true );
+	BOOL		AttachBoat( CCharacter& Boat, bool bNotify = true );
 	BOOL		AddBoat( CCharacter& Boat );
 	BOOL		ClearBoat( DWORD dwBoatDBID );
 	void		RefreshBoatAttr(void);
@@ -198,7 +202,7 @@ public:
 	const char*	GetMapMaskBase64() {return m_CMapMask.GetResultOneMask(m_szMaskMapName);}
 	BYTE*		GetMapMask(long &lLen) {return m_CMapMask.GetMapMask(m_szMaskMapName, lLen);}
 	bool		RefreshMapMask(const char *szMapName, long lPosX, long lPosY);
-	void		SetMaskMapName(const char *szMapName) {strncpy(m_szMaskMapName, szMapName, MAX_MAPNAME_LENGTH - 1); m_szMaskMapName[MAX_MAPNAME_LENGTH - 1] = '\0';}
+	void		SetMaskMapName(const char *szMapName) {strncpy_s(m_szMaskMapName, sizeof(m_szMaskMapName), szMapName ? szMapName : "", _TRUNCATE);}
 	const char*	GetMaskMapName(void) {return m_szMaskMapName;}
 	bool		IsMapMaskChange(void) {return m_chMapMaskChange >= 3 ? true : false;}
 	void		SetMapMaskChange(void) {m_chMapMaskChange++;}
@@ -221,7 +225,7 @@ public:
 	bool		GetGuildGold();
 	bool		BankCanOpen(CCharacter *pCNpc);
 	void		CloseBank(void);
-	CCharacter*	GetBankNpc(void) {return m_pCBankNpc;}
+	CCharacter*	GetBankNpc(void);
 	bool		SetBankSaveFlag(char chBankNO = -1, bool bChange = true);
 	bool		BankWillSave(char chBankNO = 0);
 	bool		BankHasItem(USHORT sItemID, USHORT& sCount);
@@ -270,6 +274,24 @@ private:
 		dbc::Long	m_lHandle;
 		dbc::Long	m_lHoldID;
 	};
+	struct CharacterRef
+	{
+		dbc::uLong _id{ 0 };
+		dbc::Long _handle{ 0 };
+
+		bool HasValue() const { return _id != 0 || _handle != 0; }
+		void Clear()
+		{
+			_id = 0;
+			_handle = 0;
+		}
+	};
+
+	bool SetCharacterRef(CharacterRef& ref, CCharacter* character, const char* context);
+	CCharacter* ResolveCharacterRef(CharacterRef& ref, const char* context);
+	void ClearRepairItemRef();
+
+	std::recursive_mutex m_CommandMutex;
 	bool	bReceiveRequests{ true };
 	bool	bIsValid;
 	char	m_szPassword[ROLE_MAXSIZE_PASSWORD2+1];
@@ -314,7 +336,7 @@ private:
 	// 
 	struct
 	{
-		CCharacter	*m_pCBankNpc;
+		CharacterRef _bankNpcRef;
 		char		m_chBankNum;
 		long		m_lBankDBID[MAX_BANK_NUM];
 		CKitbag		m_CBank[MAX_BANK_NUM];
@@ -342,8 +364,8 @@ private:
 		dbc::Char	m_chRepairPosType;
 		dbc::Char	m_chRepairPosID;
 		SItemGrid	m_SRepairItem;
-		SItemGrid*	m_pSRepairItem;
-		CCharacter*	m_pCRepairman;
+		bool		_hasRepairItem;
+		CharacterRef _repairmanRef;
 	};
 
 	// /
@@ -352,7 +374,7 @@ private:
 		bool		m_bInForge;
 		dbc::Char	m_chForgeType;
 		SForgeItem	m_SForgeItem;
-		CCharacter*	m_pCForgeman;
+		CharacterRef _forgemanRef;
 	};
 
 	//

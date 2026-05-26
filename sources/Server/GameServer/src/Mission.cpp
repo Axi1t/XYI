@@ -12,10 +12,126 @@
 #include "Player.h"
 #include "lua_gamectrl.h"
 #include "CommandMessages.h"
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 
 //---------------------------------------------------------
 namespace mission
 {
+	namespace
+	{
+		const DWORD TRIGGER_PROC_CHAR_BORN_ID = 88888;
+		const int LUA_ARG_UNUSED = 0;
+
+		BOOL ReadIntToken(char*& pszBuf, int& nValue)
+		{
+			if(!pszBuf)
+				return FALSE;
+
+			char* pszStart = pszBuf;
+			while(*pszStart && isspace(static_cast<unsigned char>(*pszStart)))
+				pszStart++;
+
+			char* pszEnd = NULL;
+			errno = 0;
+			long lValue = strtol(pszStart, &pszEnd, 10);
+			if(pszEnd == pszStart || errno == ERANGE)
+				return FALSE;
+
+			while(*pszEnd && isspace(static_cast<unsigned char>(*pszEnd)))
+				pszEnd++;
+			if(*pszEnd != ',' && *pszEnd != '\0')
+				return FALSE;
+
+			nValue = static_cast<int>(lValue);
+			pszBuf = (*pszEnd == ',') ? pszEnd + 1 : pszEnd;
+			return TRUE;
+		}
+
+		BOOL ReadUnsignedToken(char*& pszBuf, unsigned long& ulValue)
+		{
+			if(!pszBuf)
+				return FALSE;
+
+			char* pszStart = pszBuf;
+			while(*pszStart && isspace(static_cast<unsigned char>(*pszStart)))
+				pszStart++;
+			if(*pszStart == '-')
+				return FALSE;
+
+			char* pszEnd = NULL;
+			errno = 0;
+			ulValue = strtoul(pszStart, &pszEnd, 10);
+			if(pszEnd == pszStart || errno == ERANGE)
+				return FALSE;
+
+			while(*pszEnd && isspace(static_cast<unsigned char>(*pszEnd)))
+				pszEnd++;
+			if(*pszEnd != ',' && *pszEnd != '\0')
+				return FALSE;
+
+			pszBuf = (*pszEnd == ',') ? pszEnd + 1 : pszEnd;
+			return TRUE;
+		}
+
+		BOOL ReadByteToken(char*& pszBuf, BYTE& byValue)
+		{
+			unsigned long ulValue = 0;
+			if(!ReadUnsignedToken(pszBuf, ulValue) || ulValue > UCHAR_MAX)
+				return FALSE;
+
+			byValue = static_cast<BYTE>(ulValue);
+			return TRUE;
+		}
+
+		BOOL ReadWordToken(char*& pszBuf, WORD& wValue)
+		{
+			unsigned long ulValue = 0;
+			if(!ReadUnsignedToken(pszBuf, ulValue) || ulValue > USHRT_MAX)
+				return FALSE;
+
+			wValue = static_cast<WORD>(ulValue);
+			return TRUE;
+		}
+
+		BOOL ReadDwordToken(char*& pszBuf, DWORD& dwValue)
+		{
+			unsigned long ulValue = 0;
+			if(!ReadUnsignedToken(pszBuf, ulValue) || ulValue > static_cast<unsigned long>(DWORD(-1)))
+				return FALSE;
+
+			dwValue = static_cast<DWORD>(ulValue);
+			return TRUE;
+		}
+
+		BOOL IsValidRandDataCount(BYTE byNumData)
+		{
+			return byNumData <= ROLE_MAXNUM_RAND_DATA;
+		}
+
+		template <typename... Args>
+		BOOL CallLuaDwordResult(const char* pszFunction, DWORD& dwResult, Args... args)
+		{
+			auto result = g_luaAPI.CallR<int>(pszFunction, args...);
+			if(!result)
+				return FALSE;
+
+			dwResult = static_cast<DWORD>(*result);
+			return TRUE;
+		}
+
+		void FreeFollowNpc(mission::MISSION_DATA& Data)
+		{
+			if(Data.pData && Data.wParam1 > 0)
+			{
+				Data.pData->Free();
+				Data.pData = NULL;
+				Data.wParam1 = 0;
+			}
+		}
+	}
 
 	//#define ROLE_DEBUG_INFO
 
@@ -50,39 +166,17 @@ namespace mission
 
 	void CCharMission::Finally()
 	{
-		// MisClear
-		/*
-		m_byNumTrigger = 0;
-		m_byNumMission = 0;
-		memset( m_Trigger, 0, sizeof(TRIGGER_DATA)*ROLE_MAXNUM_CHARTRIGGER );
-		memset( m_Mission, 0, sizeof(MISSION_INFO)*ROLE_MAXNUM_MISSION );
-		m_RoleRecord.Clear();
-
-		memset( m_MissionState, 0, sizeof(MISSION_STATE)*ROLE_MAXNUM_INSIDE_NPCCOUNT );
-		m_byStateIndex = 0;
-		m_byNumState = 0;
-		m_byNumGotoMap = 0;
-
-		memset( m_MissionCount, 0, sizeof(RAND_MISSION_COUNT)*ROLE_MAXNUM_MISSIONCOUNT );
-		m_byNumMisCount = 0;
-
-		// 
-		m_byOnline = 1;
-		*/
 	}
 
 	BOOL CCharMission::MisInit( char* pszBuf )
 	{
-		int nEdition(-1), nData1(0), nData2(0), nData3(0), nData4(0), nData5(0), nData6(0), 
-			nData7(0), nData8(0), nData9(0), nData10(0), nData11(0);
+		int nEdition(-1);
 		char* pTemp = pszBuf;
-		sscanf( pTemp, "%d,", &nEdition );
+		if(!ReadIntToken(pTemp, nEdition))
+			return FALSE;
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:Init: Misinfo edition code = {}", nEdition );
 #endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
 
 		if( nEdition != ROLE_MIS_MISINFO_EDITION )
 		{
@@ -92,73 +186,76 @@ namespace mission
 			return ConvertMissionInfo( pTemp, nEdition );
 		}
 
-		sscanf( pTemp, "%d,", &nData1 );
-		m_byNumMission = (BYTE)nData1;
-#ifdef ROLE_DEBUG_INFO
-		ToLogService("common", "CCharMission:Init: m_byNumMission = {}", m_byNumMission );
-#endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
-		if( m_byNumMission > ROLE_MAXNUM_MISSION )
+		unsigned long ulNumMission = 0;
+		if(!ReadUnsignedToken(pTemp, ulNumMission) || ulNumMission > ROLE_MAXNUM_MISSION)
 			return FALSE;
-		for( int i = 0; i < m_byNumMission; i++ )
+
+		MISSION_INFO Mission[ROLE_MAXNUM_MISSION];
+		memset( Mission, 0, sizeof(Mission) );
+		BYTE byNumMission = static_cast<BYTE>(ulNumMission);
+#ifdef ROLE_DEBUG_INFO
+		ToLogService("common", "CCharMission:Init: m_byNumMission = {}", byNumMission );
+#endif
+		for( int i = 0; i < byNumMission; i++ )
 		{
-			sscanf( pTemp, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,", &nData1, &nData2, &nData3, &nData4, 
-				&nData5, &nData6, &nData7, &nData8, &nData9, &nData10, &nData11 );
-			m_Mission[i].wRoleID = (WORD)nData1;
-			m_Mission[i].byState = (BYTE)nData2;
-			m_Mission[i].byMisType = (BYTE)nData3;
-			m_Mission[i].byType = (BYTE)nData4;
-			m_Mission[i].byLevel = (BYTE)nData5;
-			m_Mission[i].wItem = (WORD)nData6;
-			m_Mission[i].wParam1 = (WORD)nData7;
-			m_Mission[i].wParam2 = (WORD)nData8;
-			m_Mission[i].dwExp = (DWORD)nData9;
-			m_Mission[i].dwMoney = (DWORD)nData10;
-			m_Mission[i].byNumData = (BYTE)nData11;
+			WORD wRoleID = 0, wItem = 0, wParam1 = 0, wParam2 = 0;
+			BYTE byState = 0, byMisType = 0, byType = 0, byLevel = 0, byNumData = 0;
+			DWORD dwExp = 0, dwMoney = 0;
+			if(!ReadWordToken(pTemp, wRoleID) ||
+				!ReadByteToken(pTemp, byState) ||
+				!ReadByteToken(pTemp, byMisType) ||
+				!ReadByteToken(pTemp, byType) ||
+				!ReadByteToken(pTemp, byLevel) ||
+				!ReadWordToken(pTemp, wItem) ||
+				!ReadWordToken(pTemp, wParam1) ||
+				!ReadWordToken(pTemp, wParam2) ||
+				!ReadDwordToken(pTemp, dwExp) ||
+				!ReadDwordToken(pTemp, dwMoney) ||
+				!ReadByteToken(pTemp, byNumData) ||
+				!IsValidRandDataCount(byNumData))
+			{
+				return FALSE;
+			}
+
+			Mission[i].wRoleID = wRoleID;
+			Mission[i].byState = byState;
+			Mission[i].byMisType = byMisType;
+			Mission[i].byType = byType;
+			Mission[i].byLevel = byLevel;
+			Mission[i].wItem = wItem;
+			Mission[i].wParam1 = wParam1;
+			Mission[i].wParam2 = wParam2;
+			Mission[i].dwExp = dwExp;
+			Mission[i].dwMoney = dwMoney;
+			Mission[i].byNumData = byNumData;
 #ifdef ROLE_DEBUG_INFO
 			ToLogService("common", "\nRole:ID[{}],State[{}], MisType[{}], Type[{}], Level[{}], Item[{}], Param[{}], Param[{}], Exp[{}], Money[{}], NumData[{}]",
-				m_Mission[i].wRoleID, m_Mission[i].byState, m_Mission[i].byMisType, m_Mission[i].byType, m_Mission[i].byLevel, m_Mission[i].wItem, 
-				m_Mission[i].wParam1, m_Mission[i].wParam2, m_Mission[i].dwExp, m_Mission[i].dwMoney,	m_Mission[i].byNumData );
+				Mission[i].wRoleID, Mission[i].byState, Mission[i].byMisType, Mission[i].byType, Mission[i].byLevel, Mission[i].wItem, 
+				Mission[i].wParam1, Mission[i].wParam2, Mission[i].dwExp, Mission[i].dwMoney, Mission[i].byNumData );
 #endif
-
-			// 
-			for( int n = 0; n < 11; n++  )
-			{
-				pTemp = strstr( pTemp, "," );
-				if( pTemp == NULL ) return TRUE;
-				pTemp++;
-			}
 
 			// 
 			for( int j = 0; j < ROLE_MAXNUM_RAND_DATA; j++ )
 			{
-				sscanf( pTemp, "%d,%d,%d,%d,%d,%d,", &nData1, &nData2, &nData3, &nData4, &nData5, &nData6 );
-				m_Mission[i].RandData[j].wParam1 = (WORD)nData1;
-				m_Mission[i].RandData[j].wParam2 = (WORD)nData2;
-				m_Mission[i].RandData[j].wParam3 = (WORD)nData3;
-				m_Mission[i].RandData[j].wParam4 = (WORD)nData4;
-				m_Mission[i].RandData[j].wParam5 = (WORD)nData5;
-				m_Mission[i].RandData[j].wParam6 = (WORD)nData6;
+				if(!ReadWordToken(pTemp, Mission[i].RandData[j].wParam1) ||
+					!ReadWordToken(pTemp, Mission[i].RandData[j].wParam2) ||
+					!ReadWordToken(pTemp, Mission[i].RandData[j].wParam3) ||
+					!ReadWordToken(pTemp, Mission[i].RandData[j].wParam4) ||
+					!ReadWordToken(pTemp, Mission[i].RandData[j].wParam5) ||
+					!ReadWordToken(pTemp, Mission[i].RandData[j].wParam6))
+				{
+					return FALSE;
+				}
 
 #ifdef ROLE_DEBUG_INFO
 				ToLogService("common", "\n[RandData{}] {} {} {} {} {} {}", j,
-					m_Mission[i].RandData[j].wParam1, 
-					m_Mission[i].RandData[j].wParam2,
-					m_Mission[i].RandData[j].wParam3,
-					m_Mission[i].RandData[j].wParam4,
-					m_Mission[i].RandData[j].wParam5,
-					m_Mission[i].RandData[j].wParam6 );
+					Mission[i].RandData[j].wParam1, 
+					Mission[i].RandData[j].wParam2,
+					Mission[i].RandData[j].wParam3,
+					Mission[i].RandData[j].wParam4,
+					Mission[i].RandData[j].wParam5,
+					Mission[i].RandData[j].wParam6 );
 #endif
-
-				// 
-				for( int n = 0; n < 6; n++  )
-				{
-					pTemp = strstr( pTemp, "," );
-					if( pTemp == NULL ) return TRUE;
-					pTemp++;
-				}
 			}
 
 #ifdef ROLE_DEBUG_INFO
@@ -168,34 +265,22 @@ namespace mission
 			// 
 			for( int j = 0; j < ROLE_MAXNUM_FLAGSIZE; j++ )
 			{
-				sscanf( pTemp, "%d,", &nData1 );
-				m_Mission[i].RoleInfo.szFlag[j] = (BYTE)nData1;
+				BYTE byFlag = 0;
+				if(!ReadByteToken(pTemp, byFlag))
+					return FALSE;
+
+				Mission[i].RoleInfo.szFlag[j] = static_cast<char>(byFlag);
 #ifdef ROLE_DEBUG_INFO
-				ToLogService("common", "{} ", m_Mission[i].RoleInfo.szFlag[j] );
+				ToLogService("common", "{} ", Mission[i].RoleInfo.szFlag[j] );
 #endif
-				pTemp = strstr( pTemp, "," );
-				if( pTemp == NULL )
-					return TRUE;
-				pTemp++;
 			}
 		}
 
-//#ifdef ROLE_DEBUG_INFO
-//#endif
-//		for( int i = 0; i < ROLE_MAXNUM_RECORDSIZE; i++ )
-//		{
-//			sscanf( pTemp, "%d ", &nData1 );
-//			m_RoleRecord.szID[i] = (BYTE)nData1;
-//#ifdef ROLE_DEBUG_INFO
-//#endif
-//			pTemp = strstr( pTemp, " " );
-//			if( pTemp == NULL ) 
-//				return TRUE;
-//			pTemp++;
-//		}
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
+		memcpy( m_Mission, Mission, sizeof(Mission) );
+		m_byNumMission = byNumMission;
 		return TRUE;
 	}
 
@@ -206,24 +291,40 @@ namespace mission
 		ToLogService("common", "\nCCharMission:GetData: MisInfo edition code = {}", ROLE_MIS_TRIGGER_EDITION );
 #endif
 
-		if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,", m_byNumMission) < 0) return FALSE;
+		{
+			const size_t usedLen = strnlen_s(pszBuf, dwSize);
+			if (usedLen >= dwSize ||
+				_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,", m_byNumMission) < 0)
+			{
+				if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+				return FALSE;
+			}
+		}
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:GetData: m_byNumMission = {}\nMission start!", m_byNumMission );
 #endif
 		for( int i = 0; i < m_byNumMission; i++ )
 		{
-			if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,",
-				m_Mission[i].wRoleID,
-				m_Mission[i].byState,
-				m_Mission[i].byMisType,
-				m_Mission[i].byType,
-				m_Mission[i].byLevel,
-				m_Mission[i].wItem,
-				m_Mission[i].wParam1,
-				m_Mission[i].wParam2,
-				m_Mission[i].dwExp,
-				m_Mission[i].dwMoney,
-				m_Mission[i].byNumData) < 0) return FALSE;
+			{
+				const size_t usedLen = strnlen_s(pszBuf, dwSize);
+				if (usedLen >= dwSize ||
+					_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,",
+						m_Mission[i].wRoleID,
+						m_Mission[i].byState,
+						m_Mission[i].byMisType,
+						m_Mission[i].byType,
+						m_Mission[i].byLevel,
+						m_Mission[i].wItem,
+						m_Mission[i].wParam1,
+						m_Mission[i].wParam2,
+						m_Mission[i].dwExp,
+						m_Mission[i].dwMoney,
+						m_Mission[i].byNumData) < 0)
+				{
+					if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+					return FALSE;
+				}
+			}
 #ifdef ROLE_DEBUG_INFO
 			ToLogService("common", "\nRole:ID[{}],State[{}], MisType[{}], Type[{}], Level[{}], Item[{}], Param[{}], Param[{}], Exp[{}], Money[{}], NumData[{}]",
 				m_Mission[i].wRoleID, m_Mission[i].byState, m_Mission[i].byMisType, m_Mission[i].byType, m_Mission[i].byLevel, m_Mission[i].wItem,
@@ -233,13 +334,21 @@ namespace mission
 			//
 			for( int j = 0; j < ROLE_MAXNUM_RAND_DATA; j++ )
 			{
-				if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,%d,%d,%d,%d,%d,",
-					m_Mission[i].RandData[j].wParam1,
-					m_Mission[i].RandData[j].wParam2,
-					m_Mission[i].RandData[j].wParam3,
-					m_Mission[i].RandData[j].wParam4,
-					m_Mission[i].RandData[j].wParam5,
-					m_Mission[i].RandData[j].wParam6) < 0) return FALSE;
+				{
+					const size_t usedLen = strnlen_s(pszBuf, dwSize);
+					if (usedLen >= dwSize ||
+						_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,%d,%d,%d,%d,%d,",
+							m_Mission[i].RandData[j].wParam1,
+							m_Mission[i].RandData[j].wParam2,
+							m_Mission[i].RandData[j].wParam3,
+							m_Mission[i].RandData[j].wParam4,
+							m_Mission[i].RandData[j].wParam5,
+							m_Mission[i].RandData[j].wParam6) < 0)
+					{
+						if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+						return FALSE;
+					}
+				}
 #ifdef ROLE_DEBUG_INFO
 				ToLogService("common", "\n[RandData{}] {} {} {} {} {} {}", j,
 					m_Mission[i].RandData[j].wParam1,
@@ -255,7 +364,15 @@ namespace mission
 #endif
 			for( int j = 0; j < ROLE_MAXNUM_FLAGSIZE; j++ )
 			{
-				if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,", m_Mission[i].RoleInfo.szFlag[j]) < 0) return FALSE;
+				{
+					const size_t usedLen = strnlen_s(pszBuf, dwSize);
+					if (usedLen >= dwSize ||
+						_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,", m_Mission[i].RoleInfo.szFlag[j]) < 0)
+					{
+						if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+						return FALSE;
+					}
+				}
 #ifdef ROLE_DEBUG_INFO
 				ToLogService("common", "{} ", m_Mission[i].RoleInfo.szFlag[j] );
 #endif
@@ -272,25 +389,24 @@ namespace mission
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
-		if( strlen( pszBuf ) >= dwSize )
+		const size_t finalLen = strnlen_s(pszBuf, dwSize);
+		if( finalLen >= dwSize )
 			return FALSE;
 
-		pszBuf[strlen(pszBuf) + 1] = 0;
+		pszBuf[finalLen] = '\0';
 
 		return TRUE;
 	}
 
 	BOOL CCharMission::MisInitRecord( char* pszBuf )
 	{
-		int nEdition(-1), nData1(0);
+		int nEdition(-1);
 		char* pTemp = pszBuf;
-		sscanf( pTemp, "%d,", &nEdition );
+		if(!ReadIntToken(pTemp, nEdition))
+			return FALSE;
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:MisInitRecord: Misinfo record edition code = {}", nEdition );
 #endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
 
 		if( nEdition != ROLE_MIS_RECORD_EDITION )
 		{
@@ -303,21 +419,23 @@ namespace mission
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nRecord start!" );
 #endif
+		ROLE_RECORDINFO RoleRecord;
+		RoleRecord.Clear();
 		for( int i = 0; i < ROLE_MAXNUM_RECORDSIZE; i++ )
 		{
-			sscanf( pTemp, "%d,", &nData1 );
-			m_RoleRecord.szID[i] = (BYTE)nData1;
+			BYTE byID = 0;
+			if(!ReadByteToken(pTemp, byID))
+				return FALSE;
+
+			RoleRecord.szID[i] = static_cast<char>(byID);
 #ifdef ROLE_DEBUG_INFO
-			ToLogService("common", "{} ", m_RoleRecord.szID[i] );
+			ToLogService("common", "{} ", RoleRecord.szID[i] );
 #endif
-			pTemp = strstr( pTemp, "," );
-			if( pTemp == NULL ) 
-				return TRUE;
-			pTemp++;
 		}
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
+		m_RoleRecord = RoleRecord;
 		return TRUE;
 	}
 
@@ -333,7 +451,15 @@ namespace mission
 #endif
 		for( int i = 0; i < ROLE_MAXNUM_RECORDSIZE; i++ )
 		{
-			if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,", m_RoleRecord.szID[i]) < 0) return FALSE;
+			{
+				const size_t usedLen = strnlen_s(pszBuf, dwSize);
+				if (usedLen >= dwSize ||
+					_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,", m_RoleRecord.szID[i]) < 0)
+				{
+					if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+					return FALSE;
+				}
+			}
 #ifdef ROLE_DEBUG_INFO
 			ToLogService("common", "{} ", m_RoleRecord.szID[i] );
 #endif
@@ -341,27 +467,25 @@ namespace mission
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
-		if( strlen( pszBuf ) >= dwSize )
+		const size_t finalLen = strnlen_s(pszBuf, dwSize);
+		if( finalLen >= dwSize )
 			return FALSE;
 
-		pszBuf[strlen(pszBuf) + 1] = 0;
+		pszBuf[finalLen] = '\0';
 
 		return TRUE;
 	}
 
 	BOOL CCharMission::MisInitTrigger( char* pszBuf )
 	{
-		int nEdition(-1), nData1(0), nData2(0) , nData3(0), nData4(0), nData5(0), 
-			nData6(0), nData7(0), nData8(0), nData9(0);
+		int nEdition(-1);
 
 		char* pTemp = pszBuf;
-		sscanf( pszBuf, "%d,", &nEdition );
+		if(!ReadIntToken(pTemp, nEdition))
+			return FALSE;
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:InitTrigger: Trigger edition code = {}", nEdition );
 #endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
 
 		if( nEdition != ROLE_MIS_TRIGGER_EDITION )
 		{
@@ -371,57 +495,52 @@ namespace mission
 			return ConvertTriggerInfo( pTemp, nEdition );
 		}
 
-		sscanf( pTemp, "%d,", &nData1 );
-		m_byNumTrigger = (BYTE)nData1;
-#ifdef ROLE_DEBUG_INFO
-		ToLogService("common", "\nCCharMission:InitTrigger: m_byNumTrigger = {}", m_byNumTrigger );
-#endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
-
-		if( m_byNumTrigger > ROLE_MAXNUM_CHARTRIGGER )
+		unsigned long ulNumTrigger = 0;
+		if(!ReadUnsignedToken(pTemp, ulNumTrigger) || ulNumTrigger > ROLE_MAXNUM_CHARTRIGGER)
 			return FALSE;
-		for( int i = 0; i < m_byNumTrigger; i++ )
+
+		TRIGGER_DATA Trigger[ROLE_MAXNUM_CHARTRIGGER];
+		memset( Trigger, 0, sizeof(Trigger) );
+		BYTE byNumTrigger = static_cast<BYTE>(ulNumTrigger);
+#ifdef ROLE_DEBUG_INFO
+		ToLogService("common", "\nCCharMission:InitTrigger: m_byNumTrigger = {}", byNumTrigger );
+#endif
+
+		for( int i = 0; i < byNumTrigger; i++ )
 		{			
-			sscanf( pTemp, "%d,%d,%d,%d,%d,%d,%d,%d,%d,", &nData1, &nData2, &nData3, &nData4, 
-				&nData5, &nData6, &nData7, &nData8, &nData9 );
-			m_Trigger[i].wTriggerID = (WORD)nData1;
-			m_Trigger[i].wMissionID = (WORD)nData2;
-			m_Trigger[i].byType = (BYTE)nData3; 
-			m_Trigger[i].wParam1 = (WORD)nData4;
-			m_Trigger[i].wParam2 = (WORD)nData5;
-			m_Trigger[i].wParam3 = (WORD)nData6;
-			m_Trigger[i].wParam4 = (WORD)nData7;
-			m_Trigger[i].wParam5 = (WORD)nData8;
-			m_Trigger[i].wParam6 = (WORD)nData9;
+			if(!ReadWordToken(pTemp, Trigger[i].wTriggerID) ||
+				!ReadWordToken(pTemp, Trigger[i].wMissionID) ||
+				!ReadByteToken(pTemp, Trigger[i].byType) ||
+				!ReadWordToken(pTemp, Trigger[i].wParam1) ||
+				!ReadWordToken(pTemp, Trigger[i].wParam2) ||
+				!ReadWordToken(pTemp, Trigger[i].wParam3) ||
+				!ReadWordToken(pTemp, Trigger[i].wParam4) ||
+				!ReadWordToken(pTemp, Trigger[i].wParam5) ||
+				!ReadWordToken(pTemp, Trigger[i].wParam6))
+			{
+				return FALSE;
+			}
 
 #ifdef ROLE_DEBUG_INFO
 			ToLogService("common", "\nTriggerID[{}], MisID[{}], Type[{}], p1[{}], p2[{}], p3[{}], p4[{}], p5[{}], p6[{}]", 
-				m_Trigger[i].wTriggerID, m_Trigger[i].wMissionID, m_Trigger[i].byType, 
-				m_Trigger[i].wParam1, m_Trigger[i].wParam2, m_Trigger[i].wParam3, m_Trigger[i].wParam4,
-				m_Trigger[i].wParam5, m_Trigger[i].wParam6 );
+				Trigger[i].wTriggerID, Trigger[i].wMissionID, Trigger[i].byType, 
+				Trigger[i].wParam1, Trigger[i].wParam2, Trigger[i].wParam3, Trigger[i].wParam4,
+				Trigger[i].wParam5, Trigger[i].wParam6 );
 #endif
-
-			for( int n = 0; n < 9; n++ )
-			{
-				pTemp = strstr( pTemp, "," );
-				if( pTemp == NULL ) 
-					return TRUE;
-				pTemp++;
-			}
 		}
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
 		m_byNumGotoMap = 0;
-		for( int t = 0; t < m_byNumTrigger; t++ )
+		for( int t = 0; t < byNumTrigger; t++ )
 		{
-			if( m_Trigger[t].byType == mission::TE_GOTO_MAP )
+			if( Trigger[t].byType == mission::TE_GOTO_MAP )
 			{
 				m_byNumGotoMap++;
 			}
 		}
+		memcpy( m_Trigger, Trigger, sizeof(Trigger) );
+		m_byNumTrigger = byNumTrigger;
 		return TRUE;		
 	}
 
@@ -432,15 +551,31 @@ namespace mission
 		ToLogService("common", "\nCCharMission:GetTrigger: Trigger edition code = {}", ROLE_MIS_TRIGGER_EDITION );
 #endif
 
-		if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,", m_byNumTrigger) < 0) return FALSE;
+		{
+			const size_t usedLen = strnlen_s(pszBuf, dwSize);
+			if (usedLen >= dwSize ||
+				_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,", m_byNumTrigger) < 0)
+			{
+				if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+				return FALSE;
+			}
+		}
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:GetTrigger: m_byNumTrigger = {}", m_byNumTrigger );
 #endif
 		for( int i = 0; i < m_byNumTrigger; i++ )
 		{
-			if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,%d,%d,%d,%d,%d,%d,%d,%d,", m_Trigger[i].wTriggerID,
-				m_Trigger[i].wMissionID, m_Trigger[i].byType, m_Trigger[i].wParam1, m_Trigger[i].wParam2,
-				m_Trigger[i].wParam3, m_Trigger[i].wParam4, m_Trigger[i].wParam5, m_Trigger[i].wParam6) < 0) return FALSE;
+			{
+				const size_t usedLen = strnlen_s(pszBuf, dwSize);
+				if (usedLen >= dwSize ||
+					_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,%d,%d,%d,%d,%d,%d,%d,%d,", m_Trigger[i].wTriggerID,
+						m_Trigger[i].wMissionID, m_Trigger[i].byType, m_Trigger[i].wParam1, m_Trigger[i].wParam2,
+						m_Trigger[i].wParam3, m_Trigger[i].wParam4, m_Trigger[i].wParam5, m_Trigger[i].wParam6) < 0)
+				{
+					if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+					return FALSE;
+				}
+			}
 #ifdef ROLE_DEBUG_INFO
 			ToLogService("common", "\nTriggerID[{}], MisID[{}], Type[{}], p1[{}], p2[{}], p3[{}], p4[{}], p5[{}], p6[{}]", 
 				m_Trigger[i].wTriggerID, m_Trigger[i].wMissionID, m_Trigger[i].byType, 
@@ -451,10 +586,11 @@ namespace mission
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
-		if( strlen( pszBuf ) >= dwSize )
+		const size_t finalLen = strnlen_s(pszBuf, dwSize);
+		if( finalLen >= dwSize )
 			return FALSE;
 
-		pszBuf[strlen(pszBuf) + 1] = 0;
+		pszBuf[finalLen] = '\0';
 		return TRUE;
 		
 	}
@@ -465,15 +601,13 @@ namespace mission
 		//if( m_byOnline == 0 )
 		//	return TRUE;
 
-		int nData1(0), nData2(0), nData3(0), nEdition(-1);
+		int nEdition(-1);
 		char* pTemp = pszBuf;
-		sscanf( pszBuf, "%d,", &nEdition );
+		if(!ReadIntToken(pTemp, nEdition))
+			return FALSE;
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:InitMissionCount: MisCount edition code = {}", nEdition );
 #endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
 
 		if( nEdition != ROLE_MIS_MISCOUNT_EDITION )
 		{
@@ -483,40 +617,37 @@ namespace mission
 			return ConvertMisCountInfo( pTemp, nEdition );
 		}
 
-		sscanf( pTemp, "%d,", &nData1 );
-		m_byNumMisCount = (BYTE)nData1;
-#ifdef ROLE_DEBUG_INFO
-		ToLogService("common", "\nCCharMission:InitMissionCount: m_byNumMisCount = {}", m_byNumMisCount );
-#endif
-		pTemp = strstr( pTemp, "," );
-		if( pTemp == NULL ) return TRUE;
-		pTemp++;
-
-		if( m_byNumMisCount > ROLE_MAXNUM_MISSIONCOUNT )
+		unsigned long ulNumMisCount = 0;
+		if(!ReadUnsignedToken(pTemp, ulNumMisCount) || ulNumMisCount > ROLE_MAXNUM_MISSIONCOUNT)
 			return FALSE;
 
-		for( int i = 0; i < m_byNumMisCount; i++ )
+		RAND_MISSION_COUNT MissionCount[ROLE_MAXNUM_MISSIONCOUNT];
+		memset( MissionCount, 0, sizeof(MissionCount) );
+		BYTE byNumMisCount = static_cast<BYTE>(ulNumMisCount);
+#ifdef ROLE_DEBUG_INFO
+		ToLogService("common", "\nCCharMission:InitMissionCount: m_byNumMisCount = {}", byNumMisCount );
+#endif
+
+		for( int i = 0; i < byNumMisCount; i++ )
 		{
-			sscanf( pTemp, "%d,%d,%d,", &nData1, &nData2, &nData3 );
-			m_MissionCount[i].wRoleID = (WORD)nData1;
-			m_MissionCount[i].wCount  = (WORD)nData2;
-			m_MissionCount[i].wNum  = (WORD)nData3;
+			if(!ReadWordToken(pTemp, MissionCount[i].wRoleID) ||
+				!ReadWordToken(pTemp, MissionCount[i].wCount) ||
+				!ReadWordToken(pTemp, MissionCount[i].wNum))
+			{
+				return FALSE;
+			}
 
 #ifdef ROLE_DEBUG_INFO
-			ToLogService("common", "\nCCharMission:InitMissionCount: wRoleID[{}], wCount[{}], wNum[{}]", m_MissionCount[i].wRoleID, 
-				m_MissionCount[i].wCount, m_MissionCount[i].wNum );
+			ToLogService("common", "\nCCharMission:InitMissionCount: wRoleID[{}], wCount[{}], wNum[{}]", MissionCount[i].wRoleID, 
+				MissionCount[i].wCount, MissionCount[i].wNum );
 #endif
-			for( int n = 0; n < 3; n++ )
-			{
-				pTemp = strstr( pTemp, "," );
-				if( pTemp == NULL ) return TRUE;
-				pTemp++;
-			}
 		}
 
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
+		memcpy( m_MissionCount, MissionCount, sizeof(MissionCount) );
+		m_byNumMisCount = byNumMisCount;
 		return TRUE;		
 	}
 
@@ -531,14 +662,30 @@ namespace mission
 		ToLogService("common", "\nCCharMission:GetMissionCount: MisCount edition code = {}", ROLE_MIS_TRIGGER_EDITION );
 #endif
 
-		if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,", m_byNumMisCount) < 0) return FALSE;
+		{
+			const size_t usedLen = strnlen_s(pszBuf, dwSize);
+			if (usedLen >= dwSize ||
+				_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,", m_byNumMisCount) < 0)
+			{
+				if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+				return FALSE;
+			}
+		}
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "\nCCharMission:GetMissionCount: m_byNumMisCount = {}", m_byNumMisCount );
 #endif
 		for( int i = 0; i < m_byNumMisCount; i++ )
 		{
-			if (_snprintf_s(pszBuf + strlen(pszBuf), dwSize - strlen(pszBuf), _TRUNCATE, "%d,%d,%d,", m_MissionCount[i].wRoleID, m_MissionCount[i].wCount,
-				m_MissionCount[i].wNum) < 0) return FALSE;
+			{
+				const size_t usedLen = strnlen_s(pszBuf, dwSize);
+				if (usedLen >= dwSize ||
+					_snprintf_s(pszBuf + usedLen, dwSize - usedLen, _TRUNCATE, "%d,%d,%d,", m_MissionCount[i].wRoleID, m_MissionCount[i].wCount,
+						m_MissionCount[i].wNum) < 0)
+				{
+					if (usedLen < dwSize) pszBuf[usedLen] = '\0';
+					return FALSE;
+				}
+			}
 #ifdef ROLE_DEBUG_INFO
 			ToLogService("common", "\nCCharMission:GetMissionCount: wRoleID[{}], wCount[{}], wNum[{}]", m_MissionCount[i].wRoleID, 
 				m_MissionCount[i].wCount, m_MissionCount[i].wNum );
@@ -547,38 +694,36 @@ namespace mission
 #ifdef ROLE_DEBUG_INFO
 		ToLogService("common", "" );
 #endif
-		if( strlen( pszBuf ) >= dwSize )
+		const size_t finalLen = strnlen_s(pszBuf, dwSize);
+		if( finalLen >= dwSize )
 			return FALSE;
 
-		pszBuf[strlen(pszBuf) + 1] = 0;
+		pszBuf[finalLen] = '\0';
 		return TRUE;		
 	}
 
 	BOOL CCharMission::ConvertMissionRecord( const char* pszBuf, int nEdition )
 	{
-		m_RoleRecord.Clear();
-		return TRUE;
+		ToLogService("errors", LogLevel::Error, "unsupported mission record edition: {}", nEdition);
+		return FALSE;
 	}
 
 	BOOL CCharMission::ConvertMissionInfo( const char* pszBuf, int nEdition )
 	{
-		m_byNumMission = 0;
-		memset( m_Mission, 0, sizeof(MISSION_INFO)*ROLE_MAXNUM_MISSION );
-		return TRUE;
+		ToLogService("errors", LogLevel::Error, "unsupported mission info edition: {}", nEdition);
+		return FALSE;
 	}
 
 	BOOL CCharMission::ConvertTriggerInfo( const char* pszBuf, int nEdition )
 	{
-		m_byNumTrigger = 0;
-		memset( m_Trigger, 0, sizeof(TRIGGER_DATA)*ROLE_MAXNUM_CHARTRIGGER );
-		return TRUE;
+		ToLogService("errors", LogLevel::Error, "unsupported mission trigger edition: {}", nEdition);
+		return FALSE;
 	}
 
 	BOOL CCharMission::ConvertMisCountInfo( const char* pszBuf, int nEdition )
 	{
-		m_byNumMisCount = 0;
-		memset( m_MissionCount, 0, sizeof(RAND_MISSION_COUNT)*ROLE_MAXNUM_MISSIONCOUNT );
-		return TRUE;
+		ToLogService("errors", LogLevel::Error, "unsupported mission count edition: {}", nEdition);
+		return FALSE;
 	}
 
 	void CCharMission::MisClear()
@@ -621,37 +766,25 @@ namespace mission
 				// ID
 				if( sWareID == m_Trigger[i].wParam1 )
 				{
-					// lua
-					lua_getglobal( g_pLuaState, "TriggerProc" );
-					if( !lua_isfunction( g_pLuaState, -1 ) )
-					{
-						lua_pop( g_pLuaState, 1 );
-						ToLogService("common", "TriggerProc" );
-						return;
-					}
-
-					luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-					lua_pushnumber( g_pLuaState, m_Trigger[i].wTriggerID );
-					lua_pushnumber( g_pLuaState, m_Trigger[i].wParam1 ); // ID
-					lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 ); // 
-					lua_pushnumber( g_pLuaState, m_Trigger[i].wParam3 ); // 
-					lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 );
-
-					int nStatus = lua_pcall( g_pLuaState, 6, 1, 0 );
-					if( nStatus )
+					DWORD dwResult = 0;
+					if(!CallLuaDwordResult("TriggerProc", dwResult,
+						static_cast<CCharacter*>(m_pRoleChar),
+						static_cast<int>(m_Trigger[i].wTriggerID),
+						static_cast<int>(m_Trigger[i].wParam1),
+						static_cast<int>(m_Trigger[i].wParam2),
+						static_cast<int>(m_Trigger[i].wParam3),
+						static_cast<int>(m_Trigger[i].wParam2)))
 					{
 						m_pRoleChar->SystemNotice( "CCharMission::KillWare:[TriggerProc]" );
-						lua_callalert( g_pLuaState, nStatus );
-						lua_settop(g_pLuaState, 0);
 						return;
 					}
-
-					DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-					lua_settop(g_pLuaState, 0);
 					if( dwResult == LUA_TRUE )
 					{
 						//   
-						m_Trigger[i].wParam4++;
+						if( m_Trigger[i].wParam4 < m_Trigger[i].wParam2 )
+							m_Trigger[i].wParam4++;
+						else
+							m_Trigger[i].wParam4 = m_Trigger[i].wParam2;
 						//  :  
 						auto packet = net::msg::serialize(net::msg::McTriggerActionMessage{
 							m_Trigger[i].byType, m_Trigger[i].wParam1, m_Trigger[i].wParam2, m_Trigger[i].wParam4
@@ -753,37 +886,24 @@ namespace mission
 
 					for( int n = 0; n < sCount; n++ )
 					{
-						// lua
-						lua_getglobal( g_pLuaState, "TriggerProc" );
-						if( !lua_isfunction( g_pLuaState, -1 ) )
-						{
-							lua_pop( g_pLuaState, 1 );
-							ToLogService("common", "TriggerProc" );
-							return;
-						}
-
-						luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-						lua_pushnumber( g_pLuaState, m_Trigger[i].wTriggerID );
-						lua_pushnumber( g_pLuaState, m_Trigger[i].wParam1 ); // ID
-						lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 ); // 
-						lua_pushnumber( g_pLuaState, m_Trigger[i].wParam3 ); // 
-						lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 );
-
-						int nStatus = lua_pcall( g_pLuaState, 6, 1, 0 );
-						if( nStatus )
+						DWORD dwResult = 0;
+						if(!CallLuaDwordResult("TriggerProc", dwResult,
+							static_cast<CCharacter*>(m_pRoleChar),
+							static_cast<int>(m_Trigger[i].wTriggerID),
+							static_cast<int>(m_Trigger[i].wParam1),
+							static_cast<int>(m_Trigger[i].wParam2),
+							static_cast<int>(m_Trigger[i].wParam3),
+							static_cast<int>(m_Trigger[i].wParam2)))
 						{
 							//m_pRoleChar->SystemNotice( "CCharMission::GetItem:[TriggerProc]" );
 							m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00002) );
-							lua_callalert( g_pLuaState, nStatus );
-							lua_settop(g_pLuaState, 0);
 							return;
 						}
-
-						DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-						lua_settop(g_pLuaState, 0);
 						if( dwResult == LUA_TRUE )
 						{
-							if( ++m_Trigger[i].wParam4 >= m_Trigger[i].wParam2 )
+							if( m_Trigger[i].wParam4 < m_Trigger[i].wParam2 )
+								m_Trigger[i].wParam4++;
+							if( m_Trigger[i].wParam4 >= m_Trigger[i].wParam2 )
 							{
 								// 
 								sCount -= n;
@@ -810,8 +930,6 @@ namespace mission
 						ToLogService("common", "GetItem Complete!, ID={}, p1={}, p2={}, p3={}, p4={}", m_Trigger[i].wTriggerID, 
 							m_Trigger[i].wParam1, m_Trigger[i].wParam2, m_Trigger[i].wParam3, m_Trigger[i].wParam4 );
 #endif
-						// 
-						// ClearTrigger( i-- );
 					}
 					return;
 				}
@@ -824,40 +942,31 @@ namespace mission
 
 		//m_pRoleChar->SystemNotice( "Time Out!" );
 
-		for( int i = 0; i < m_byNumTrigger; i++ )
+		for( int i = 0; i < m_byNumTrigger; )
 		{
 			if( m_Trigger[i].byType == TE_GAME_TIME )
 			{
 				// 
-				if( ++m_Trigger[i].wParam4 < m_Trigger[i].wParam2 )
-					continue;
-
-				// lua
-				lua_getglobal( g_pLuaState, "TriggerProc" );
-				if( !lua_isfunction( g_pLuaState, -1 ) )
+				if( m_Trigger[i].wParam4 < USHRT_MAX )
+					m_Trigger[i].wParam4++;
+				if( m_Trigger[i].wParam4 < m_Trigger[i].wParam2 )
 				{
-					lua_pop( g_pLuaState, 1 );
-					ToLogService("common", "TriggerProc" );
-					return;
+					i++;
+					continue;
 				}
 
-				luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wTriggerID );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wParam1 );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 );
-
-				int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-				if( nStatus )
+				DWORD dwResult = 0;
+				if(!CallLuaDwordResult("TriggerProc", dwResult,
+					static_cast<CCharacter*>(m_pRoleChar),
+					static_cast<int>(m_Trigger[i].wTriggerID),
+					static_cast<int>(m_Trigger[i].wParam1),
+					static_cast<int>(m_Trigger[i].wParam2)))
 				{
 					//m_pRoleChar->SystemNotice( "CCharMission::TimeOut:[TriggerProc]" );
 					m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00003) );
-					lua_callalert( g_pLuaState, nStatus );
-					lua_settop(g_pLuaState, 0);
+					i++;
 					continue;
 				}
-
-				DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-				lua_settop(g_pLuaState, 0);
 				if( dwResult == LUA_TRUE )
 				{
 					// 
@@ -885,7 +994,8 @@ namespace mission
 									m_Trigger[i].wParam1, m_Trigger[i].wParam2, m_Trigger[i].wParam3, m_Trigger[i].wParam4 );
 #endif
 								// 
-								ClearTrigger( i-- );
+								ClearTrigger( i );
+								continue;
 							}
 						}
 						break;
@@ -895,7 +1005,8 @@ namespace mission
 							ToLogService("errors", LogLevel::Error, "unknown time trigger time slot type" );
 							//m_pRoleChar->SystemNotice( "TID = %d, Type = %d", m_Trigger[i].wTriggerID, m_Trigger[i].wParam1 );
 							m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00005), m_Trigger[i].wTriggerID, m_Trigger[i].wParam1 );
-							ClearTrigger( i-- );
+							ClearTrigger( i );
+							continue;
 						}
 						break;
 					}
@@ -906,12 +1017,13 @@ namespace mission
 					m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00004) );
 				}
 			}
+			i++;
 		}
 	}
 
 	void CCharMission::GotoMap( BYTE byMapID, WORD wxPos, WORD wyPos )
 	{
-		for( int i = 0; i < m_byNumTrigger; i++ )
+		for( int i = 0; i < m_byNumTrigger; )
 		{
 			if( m_Trigger[i].byType == TE_GOTO_MAP )
 			{
@@ -920,43 +1032,35 @@ namespace mission
 				{
 					// 
 					m_Trigger[i].wParam6 = 0;
+					i++;
 					continue;
 				}
 				// 
-				if( wxPos > m_Trigger[i].wParam2 && wyPos > m_Trigger[i].wParam3 && 
-					wxPos < m_Trigger[i].wParam2 + m_Trigger[i].wParam4 && 
-					wyPos < m_Trigger[i].wParam3 + m_Trigger[i].wParam4 )
+				const DWORD dwAreaX2 = static_cast<DWORD>(m_Trigger[i].wParam2) + static_cast<DWORD>(m_Trigger[i].wParam4);
+				const DWORD dwAreaY2 = static_cast<DWORD>(m_Trigger[i].wParam3) + static_cast<DWORD>(m_Trigger[i].wParam4);
+				if( static_cast<DWORD>(wxPos) > m_Trigger[i].wParam2 && static_cast<DWORD>(wyPos) > m_Trigger[i].wParam3 && 
+					static_cast<DWORD>(wxPos) < dwAreaX2 && 
+					static_cast<DWORD>(wyPos) < dwAreaY2 )
 				{
 					// 
 					if( m_Trigger[i].wParam6 )
-						continue;					
-
-					// lua
-					lua_getglobal( g_pLuaState, "TriggerProc" );
-					if( !lua_isfunction( g_pLuaState, -1 ) )
 					{
-						lua_pop( g_pLuaState, 1 );
-						ToLogService("common", "TriggerProc" );
-						return;
+						i++;
+						continue;					
 					}
 
-					luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-					lua_pushnumber( g_pLuaState, m_Trigger[i].wTriggerID );
-					lua_pushnumber( g_pLuaState, 0 );
-					lua_pushnumber( g_pLuaState, 0 );
-
-					int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-					if( nStatus )
+					DWORD dwResult = 0;
+					if(!CallLuaDwordResult("TriggerProc", dwResult,
+						static_cast<CCharacter*>(m_pRoleChar),
+						static_cast<int>(m_Trigger[i].wTriggerID),
+						LUA_ARG_UNUSED,
+						LUA_ARG_UNUSED))
 					{
 						//m_pRoleChar->SystemNotice( "CCharMission::GotoMap:[TriggerProc]" );
 						m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00006) );
-						lua_callalert( g_pLuaState, nStatus );
-						lua_settop(g_pLuaState, 0);
+						i++;
 						continue;
 					}
-
-					DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-					lua_settop(g_pLuaState, 0);
 					if( dwResult == LUA_TRUE )
 					{
 #ifdef ROLE_DEBUG_INFO
@@ -971,7 +1075,8 @@ namespace mission
 
 						if( m_Trigger[i].wParam5 )
 						{
-							ClearTrigger( i-- );
+							ClearTrigger( i );
+							continue;
 						}
 					}
 					else
@@ -989,44 +1094,34 @@ namespace mission
 					m_Trigger[i].wParam6 = 0;
 				}
 			}
+			i++;
 		}
 	}
 
 	void CCharMission::LevelUp( USHORT sLevel )
 	{
-		for( int i = 0; i < m_byNumTrigger; i++ )
+		for( int i = 0; i < m_byNumTrigger; )
 		{
 			if( m_Trigger[i].byType == TE_LEVEL_UP )
 			{
 				if( m_Trigger[i].wParam2 == 1 && sLevel < m_Trigger[i].wParam1 )
-					continue;
-
-				// lua
-				lua_getglobal( g_pLuaState, "TriggerProc" );
-				if( !lua_isfunction( g_pLuaState, -1 ) )
 				{
-					lua_pop( g_pLuaState, 1 );
-					ToLogService("common", "TriggerProc" );
-					return;
+					i++;
+					continue;
 				}
 
-				luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wTriggerID );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wParam1 );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 );
-
-				int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-				if( nStatus )
+				DWORD dwResult = 0;
+				if(!CallLuaDwordResult("TriggerProc", dwResult,
+					static_cast<CCharacter*>(m_pRoleChar),
+					static_cast<int>(m_Trigger[i].wTriggerID),
+					static_cast<int>(m_Trigger[i].wParam1),
+					static_cast<int>(m_Trigger[i].wParam2)))
 				{
 					//m_pRoleChar->SystemNotice( "CCharMission::LevelUp:[TriggerProc]" );
 					m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00008) );
-					lua_callalert( g_pLuaState, nStatus );
-					lua_settop(g_pLuaState, 0);
+					i++;
 					continue;
 				}
-
-				DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-				lua_settop(g_pLuaState, 0);
 				if( dwResult == LUA_TRUE )
 				{
 #ifdef ROLE_DEBUG_INFO
@@ -1042,7 +1137,8 @@ namespace mission
 					//     
 					if( m_Trigger[i].wParam2 )
 					{
-						ClearTrigger( i-- );
+						ClearTrigger( i );
+						continue;
 					}
 				}
 				else
@@ -1051,37 +1147,23 @@ namespace mission
 					m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00009) );
 				}
 			}
+			i++;
 		}
 	}
 
 	void CCharMission::CharBorn()
 	{
-		// lua
-		lua_getglobal( g_pLuaState, "TriggerProc" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "TriggerProc" );
-			return;
-		}
-
-		luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-		lua_pushnumber( g_pLuaState, 88888 );
-		lua_pushnumber( g_pLuaState, 0 );
-		lua_pushnumber( g_pLuaState, 0 );
-
-		int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-		if( nStatus )
+		DWORD dwResult = 0;
+		if(!CallLuaDwordResult("TriggerProc", dwResult,
+			static_cast<CCharacter*>(m_pRoleChar),
+			static_cast<int>(TRIGGER_PROC_CHAR_BORN_ID),
+			LUA_ARG_UNUSED,
+			LUA_ARG_UNUSED))
 		{
 			//m_pRoleChar->SystemNotice( "CCharMission::CharBorn:[TriggerProc]" );
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00010) );
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
 			return;
 		}
-
-		DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-		lua_settop(g_pLuaState, 0);
 		if( dwResult == LUA_TRUE )
 		{
 			//  :   (CharBorn)
@@ -1099,32 +1181,17 @@ namespace mission
 
 	void CCharMission::EquipItem( USHORT sItemID, USHORT sTriID )
 	{
-		// lua
-		lua_getglobal( g_pLuaState, "TriggerProc" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "TriggerProc" );
-			return;
-		}
-
-		luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-		lua_pushnumber( g_pLuaState, sTriID );
-		lua_pushnumber( g_pLuaState, 0 );
-		lua_pushnumber( g_pLuaState, sItemID );
-
-		int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-		if( nStatus )
+		DWORD dwResult = 0;
+		if(!CallLuaDwordResult("TriggerProc", dwResult,
+			static_cast<CCharacter*>(m_pRoleChar),
+			static_cast<int>(sTriID),
+			LUA_ARG_UNUSED,
+			static_cast<int>(sItemID)))
 		{
 			//m_pRoleChar->SystemNotice( "CCharMission::EquipItem:[TriggerProc]" );
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00012) );
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
 			return;
 		}
-
-		DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-		lua_settop(g_pLuaState, 0);
 		if( dwResult == LUA_TRUE )
 		{
 			//  :  
@@ -1208,7 +1275,7 @@ namespace mission
 		return FALSE;
 	}
 
-	BOOL CCharMission::MisAddMissionState( DWORD dwNpcID, BYTE byID, BYTE byState )
+	BOOL CCharMission::MisAddMissionState( DWORD dwNpcID, WORD wID, BYTE byState )
 	{
 		BOOL bAdd = TRUE;
 		if( m_MissionState[m_byStateIndex].dwNpcID != dwNpcID )
@@ -1254,7 +1321,7 @@ namespace mission
 
 		if( bAdd ) m_byNumState++;
 		m_MissionState[m_byStateIndex].dwNpcID = dwNpcID;
-		m_MissionState[m_byStateIndex].StateInfo[m_MissionState[m_byStateIndex].byMisNum].byID = byID;
+		m_MissionState[m_byStateIndex].StateInfo[m_MissionState[m_byStateIndex].byMisNum].byID = wID;
 		m_MissionState[m_byStateIndex].StateInfo[m_MissionState[m_byStateIndex].byMisNum].byState = byState;
 		m_MissionState[m_byStateIndex].byMisNum++;
 		m_MissionState[m_byStateIndex].byNpcState |= byState;
@@ -1319,7 +1386,7 @@ namespace mission
 		return TRUE;
 	}
 
-	BOOL CCharMission::MisGetMissionInfo( DWORD dwNpcID, BYTE byIndex, BYTE& byID, BYTE& byState )
+	BOOL CCharMission::MisGetMissionInfo( DWORD dwNpcID, BYTE byIndex, WORD& wID, BYTE& byState )
 	{		
 		int nIndex = -1;
 		if( m_MissionState[m_byStateIndex].dwNpcID != dwNpcID )
@@ -1352,12 +1419,12 @@ namespace mission
 			return FALSE;
 		}
 
-		byID	= m_MissionState[nIndex].StateInfo[byIndex].byID;
+		wID	= m_MissionState[nIndex].StateInfo[byIndex].byID;
 		byState = m_MissionState[nIndex].StateInfo[byIndex].byState;
 		return TRUE;
 	}
 
-	BOOL CCharMission::MisGetCharMission( DWORD dwNpcID, BYTE byID, BYTE& byState )
+	BOOL CCharMission::MisGetCharMission( DWORD dwNpcID, WORD wID, BYTE& byState )
 	{
 		int nIndex = -1;
 		if( m_MissionState[m_byStateIndex].dwNpcID != dwNpcID )
@@ -1386,17 +1453,20 @@ namespace mission
 		int nID = -1;
 		for( int i = 0; i < m_MissionState[nIndex].byMisNum; i++ )
 		{
-			if( m_MissionState[nIndex].StateInfo[i].byID == byID )
+			if( m_MissionState[nIndex].StateInfo[i].byID == wID )
 			{
 				nID = i;
 				break;
 			}
 		}
+		if( nID == -1 )
+			return FALSE;
+
 		byState = m_MissionState[nIndex].StateInfo[nID].byState;
 		return TRUE;
 	}
 
-	BOOL CCharMission::MisGetNextMission( DWORD dwNpcID, BYTE& byIndex, BYTE& byID, BYTE& byState )
+	BOOL CCharMission::MisGetNextMission( DWORD dwNpcID, BYTE& byIndex, WORD& wID, BYTE& byState )
 	{
 		int nIndex = -1;
 		if( m_MissionState[m_byStateIndex].dwNpcID != dwNpcID )
@@ -1427,7 +1497,7 @@ namespace mission
 			if( m_MissionState[nIndex].StateInfo[n].byState == ROLE_MIS_DELIVERY )
 			{
 				byIndex = n;
-				byID	= m_MissionState[nIndex].StateInfo[n].byID;
+				wID	= m_MissionState[nIndex].StateInfo[n].byID;
 				byState = m_MissionState[nIndex].StateInfo[n].byState;
 				return TRUE;
 			}
@@ -1440,7 +1510,7 @@ namespace mission
 		if( byNumAcp > 0 )
 		{
 			byIndex = byAccept[0];
-			byID	= m_MissionState[nIndex].StateInfo[byIndex].byID;
+			wID	= m_MissionState[nIndex].StateInfo[byIndex].byID;
 			byState = m_MissionState[nIndex].StateInfo[byIndex].byState;
 			return TRUE;
 		}
@@ -1580,7 +1650,8 @@ namespace mission
 		{
 			if( m_Trigger[i].byIsDel == TRIGGER_DELED )
 			{
-				ClearTrigger( (DWORD)i );				
+				ClearTrigger( (DWORD)i );
+				i--;
 			}
 		}
 	}
@@ -1592,7 +1663,10 @@ namespace mission
 
 		// 
 		if( m_Trigger[dwIndex].byType == TE_GOTO_MAP ) 
-			m_byNumGotoMap--;
+		{
+			if( m_byNumGotoMap > 0 )
+				m_byNumGotoMap--;
+		}
 
 		memset( m_Trigger + dwIndex, 0, sizeof(TRIGGER_DATA) );
 		TRIGGER_DATA Trigger[ROLE_MAXNUM_CHARTRIGGER];
@@ -1633,26 +1707,11 @@ namespace mission
 			return;
 		}
 
-		// lua
-		lua_getglobal( g_pLuaState, "MissionLog" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "TriggerProc" );
-			return;
-		}
-
-		luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-		lua_pushnumber( g_pLuaState, m_Mission[nIndex].wParam1 );
-
-		int nStatus = lua_pcall( g_pLuaState, 2, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call("MissionLog", static_cast<CCharacter*>(m_pRoleChar), static_cast<int>(m_Mission[nIndex].wParam1)) )
 		{
 			//m_pRoleChar->SystemNotice( "CCharMission::MisGetMisLogInfo:[MissionLog]" );
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00017) );
-			lua_callalert( g_pLuaState, nStatus );
 		}
-		lua_settop(g_pLuaState, 0);
 	}
 
 	void CCharMission::MisLogClear( WORD wMisID )
@@ -1675,11 +1734,11 @@ namespace mission
 
 	void CCharMission::ClearRoleTrigger( WORD wRoleID )
 	{
-		for( int i = 0; i < m_byNumTrigger; i++ )
+		for( int i = m_byNumTrigger - 1; i >= 0; i-- )
 		{
 			if( m_Trigger[i].wMissionID == wRoleID )
 			{
-				ClearTrigger( i-- );
+				ClearTrigger( i );
 			}
 		}
 	}
@@ -1755,7 +1814,7 @@ namespace mission
 		{
 			if( m_Mission[i].wRoleID == wRoleID )
 			{
-				m_Mission[i].byState = ROLE_MIS_COMPLETE_FLAG;
+				m_Mission[i].byState = ROLE_MIS_PENDING_FLAG;
 
 				//  :   
 				auto packet = net::msg::serialize(net::msg::McMisLogStateMessage{
@@ -1804,31 +1863,16 @@ namespace mission
 
 	BOOL CCharMission::CancelRole( WORD wRoleID, WORD wScriptID )
 	{
-		// lua
-		lua_getglobal( g_pLuaState, "CancelMission" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "CancelMission" );
-			return FALSE;
-		}
-
-		luabridge::push( g_pLuaState, static_cast<CCharacter*>(m_pRoleChar) );
-		lua_pushnumber( g_pLuaState, wRoleID );
-		lua_pushnumber( g_pLuaState, wScriptID );
-
-		int nStatus = lua_pcall( g_pLuaState, 3, 1, 0 );
-		if( nStatus )
+		DWORD dwResult = 0;
+		if(!CallLuaDwordResult("CancelMission", dwResult,
+			static_cast<CCharacter*>(m_pRoleChar),
+			static_cast<int>(wRoleID),
+			static_cast<int>(wScriptID)))
 		{
 			//m_pRoleChar->SystemNotice( "CCharMission::CancelRole:[CancelMission]" );
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00018) );
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
 			return FALSE;
 		}
-
-		DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-		lua_settop(g_pLuaState, 0);
 		return dwResult;
 	}
 
@@ -1843,11 +1887,7 @@ namespace mission
 				{
 					for( int j = 0; j < ROLE_MAXNUM_RAND_DATA; j++ )
 					{
-						if( m_Mission[i].RandData[j].pData && m_Mission[i].RandData[j].wParam1 > 0 )
-						{
-							((CCharacter*)m_Mission[i].RandData[j].pData)->Free();
-							m_Mission[i].RandData[j].pData = NULL;
-						}
+						FreeFollowNpc(m_Mission[i].RandData[j]);
 					}
 				}
 
@@ -1879,11 +1919,7 @@ namespace mission
 				{
 					for( int j = 0; j < ROLE_MAXNUM_RAND_DATA; j++ )
 					{
-						if( m_Mission[i].RandData[j].pData && m_Mission[i].RandData[j].wParam1 > 0 )
-						{
-							((CCharacter*)m_Mission[i].RandData[j].pData)->Free();
-							m_Mission[i].RandData[j].pData = NULL;
-						}
+						FreeFollowNpc(m_Mission[i].RandData[j]);
 					}
 				}
 
@@ -1911,9 +1947,6 @@ namespace mission
 
 	BOOL CCharMission::MisSetFlag( WORD wRoleID, WORD wFlag )
 	{
-		if( m_byNumMission + 1 >= ROLE_MAXNUM_FLAG )
-			return FALSE;
-
 		for( int i = 0; i < m_byNumMission; i++ )
 		{
 			if( m_Mission[i].wRoleID == wRoleID )
@@ -1926,9 +1959,6 @@ namespace mission
 
 	BOOL CCharMission::MisClearFlag( WORD wRoleID, WORD wFlag )
 	{
-		if( m_byNumMission + 1 >= ROLE_MAXNUM_FLAG )
-			return FALSE;
-
 		for( int i = 0; i < m_byNumMission; i++ )
 		{
 			if( m_Mission[i].wRoleID == wRoleID )
@@ -1941,9 +1971,6 @@ namespace mission
 
 	BOOL CCharMission::MisIsSet( WORD wRoleID, WORD wFlag )
 	{
-		if( m_byNumMission + 1 >= ROLE_MAXNUM_FLAG )
-			return FALSE;
-
 		for( int i = 0; i < m_byNumMission; i++ )
 		{
 			if( m_Mission[i].wRoleID == wRoleID )
@@ -1956,7 +1983,7 @@ namespace mission
 
 	BOOL CCharMission::MisIsValid( WORD wFlag )
 	{
-		return m_Mission[0].RoleInfo.IsValid( wFlag );	
+		return wFlag < (ROLE_MAXNUM_FLAGSIZE << 3);
 	}
 
 	BOOL CCharMission::MisSetRecord( WORD wRec )
@@ -2036,15 +2063,11 @@ namespace mission
 		{
 			for( int j = 0; j < ROLE_MAXNUM_RAND_DATA; j++ )
 			{
-				if( m_Mission[i].RandData[j].pData && m_Mission[i].RandData[j].wParam1 > 0 )
-				{
-					((CCharacter*)m_Mission[i].RandData[j].pData)->Free();
-					m_Mission[i].RandData[j].pData = NULL;
-				}
+				FreeFollowNpc(m_Mission[index].RandData[j]);
 			}
 		}
 
-		return FALSE;
+		return TRUE;
 	}
 
 	BOOL CCharMission::MisClearFollowNpc( WORD wRoleID, BYTE byIndex )
@@ -2075,9 +2098,7 @@ namespace mission
 
 		if( m_Mission[index].RandData[byIndex].wParam1 > 0 && m_Mission[index].RandData[byIndex].pData )
 		{
-			((CCharacter*)m_Mission[index].RandData[byIndex].pData)->Free();
-			m_Mission[index].RandData[byIndex].pData = NULL;
-			m_Mission[index].RandData[byIndex].wParam1 = 0;
+			FreeFollowNpc(m_Mission[index].RandData[byIndex]);
 			return TRUE;
 		}
 		return FALSE;
@@ -2153,6 +2174,8 @@ namespace mission
 	{
 		if( m_byNumMission >= ROLE_MAXNUM_RANDMISSION )
 			return FALSE;
+		if( !IsValidRandDataCount(byNumData) )
+			return FALSE;
 		
 		m_Mission[m_byNumMission].wRoleID = wRoleID;
 		m_Mission[m_byNumMission].wParam1 = wScriptID;
@@ -2227,6 +2250,8 @@ namespace mission
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00030), wRoleID );
 			return FALSE;
 		}
+		if( !IsValidRandDataCount(m_Mission[index].byNumData) )
+			return FALSE;
 
 		wRoleID = m_Mission[index].wRoleID;
 		byType = m_Mission[index].byType; // 7
@@ -2282,6 +2307,8 @@ namespace mission
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00032), wRoleID );
 			return FALSE;
 		}
+		if( !IsValidRandDataCount(m_Mission[index].byNumData) )
+			return FALSE;
 
 		for( int i = 0; i < m_Mission[index].byNumData; i++ )
 		{
@@ -2311,6 +2338,8 @@ namespace mission
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00032), wRoleID );
 			return FALSE;
 		}
+		if( !IsValidRandDataCount(m_Mission[index].byNumData) )
+			return FALSE;
 
 		for( int i = 0; i < m_Mission[index].byNumData; i++ )
 		{
@@ -2340,12 +2369,19 @@ namespace mission
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00033), wRoleID );
 			return FALSE;
 		}
+		if( !IsValidRandDataCount(m_Mission[index].byNumData) )
+			return FALSE;
+
+		CCharacter* pMainCha = m_pRoleChar ? m_pRoleChar->GetPlyMainCha() : NULL;
+		if( !pMainCha )
+			return FALSE;
 
 		for( int i = 0; i < m_Mission[index].byNumData; i++ )
 		{
 			if( m_Mission[index].RandData[i].wParam4 != 1 )
 			{
-				m_pRoleChar->GetPlyMainCha()->TakeItem( m_Mission[index].RandData[i].wParam2, 1, "" );
+				if( !pMainCha->TakeItem( m_Mission[index].RandData[i].wParam2, 1, "" ) )
+					return FALSE;
 				m_Mission[index].RandData[i].wParam4 = 1; // 				
 			}
 		}
@@ -2370,6 +2406,8 @@ namespace mission
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00033), wRoleID );
 			return FALSE;
 		}
+		if( !IsValidRandDataCount(m_Mission[index].byNumData) )
+			return FALSE;
 
 		for( int i = 0; i < m_Mission[index].byNumData; i++ )
 		{
@@ -2401,6 +2439,8 @@ namespace mission
 			m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00034), wRoleID );
 			return FALSE;
 		}
+		if( !IsValidRandDataCount(m_Mission[index].byNumData) )
+			return FALSE;
 
 		for( int i = 0; i < m_Mission[index].byNumData; i++ )
 		{
@@ -2434,13 +2474,15 @@ namespace mission
 				return FALSE;
 			}
 			m_MissionCount[m_byNumMisCount].wRoleID = wRoleID;
-			m_MissionCount[m_byNumMisCount].wCount  = 1;
+			m_MissionCount[m_byNumMisCount].wCount  = 0;
+			m_MissionCount[m_byNumMisCount].wNum = 1;
 			m_byNumMisCount++;
 			return TRUE;
 		}
 
 		m_MissionCount[nIndex].wCount = 0;
-		m_MissionCount[nIndex].wNum++;
+		if( m_MissionCount[nIndex].wNum < USHRT_MAX )
+			m_MissionCount[nIndex].wNum++;
 		return TRUE;
 	}
 
@@ -2466,12 +2508,13 @@ namespace mission
 			}
 			m_MissionCount[m_byNumMisCount].wRoleID = wRoleID;
 			m_MissionCount[m_byNumMisCount].wCount  = 1;
-			m_MissionCount[nIndex].wNum = 0;
+			m_MissionCount[m_byNumMisCount].wNum = 0;
 			m_byNumMisCount++;
 			return TRUE;
 		}
 
-		m_MissionCount[nIndex].wCount++;
+		if( m_MissionCount[nIndex].wCount < USHRT_MAX )
+			m_MissionCount[nIndex].wCount++;
 		return TRUE;
 	}
 
@@ -2617,12 +2660,12 @@ namespace mission
 						{
 							if( m_Mission[i].RandData[j].wParam1 > 0 )
 							{
-								if( !m_pRoleChar->ConvoyNpc( m_Mission[i].wRoleID, j, m_Mission[i].RandData[0].wParam1, 
-									(BYTE)m_Mission[i].RandData[0].wParam2 ) )
+								if( !m_pRoleChar->ConvoyNpc( m_Mission[i].wRoleID, j, m_Mission[i].RandData[j].wParam1, 
+									(BYTE)m_Mission[i].RandData[j].wParam2 ) )
 								{
 									//m_pRoleChar->SystemNotice( "NPC	MID(%d),NID(%d)", 
 									m_pRoleChar->SystemNotice( RES_STRING(GM_MISSION_CPP_00039), 
-										m_Mission[i].wRoleID, m_Mission[i].RandData[0].wParam1 );					
+										m_Mission[i].wRoleID, m_Mission[i].RandData[j].wParam1 );					
 								}
 							}
 						}
@@ -2639,7 +2682,13 @@ namespace mission
 	
 	void CCharMission::MisGooutMap()
 	{
+		if( !m_pRoleChar )
+			return;
+
 		CCharacter* pMain = m_pRoleChar->GetPlyCtrlCha();
+		if( !pMain )
+			return;
+
 		const char* pszMap = (pMain->GetSubMap()) ? pMain->GetSubMap()->GetName() : "";
 		char szData[128];
 		if (_snprintf_s(szData, sizeof(szData), _TRUNCATE, RES_STRING(GM_MISSION_CPP_00040), pszMap, pMain->GetPos().x, pMain->GetPos().y) < 0) szData[0] = '\0';
@@ -2652,11 +2701,7 @@ namespace mission
 			{
 				for( int j = 0; j < ROLE_MAXNUM_RAND_DATA; j++ )
 				{
-					if( m_Mission[i].RandData[j].pData && m_Mission[i].RandData[j].wParam1 > 0 )
-					{
-						((CCharacter*)m_Mission[i].RandData[j].pData)->Free();
-						m_Mission[i].RandData[j].pData = NULL;
-					}
+					FreeFollowNpc(m_Mission[i].RandData[j]);
 				}
 			}
 		}

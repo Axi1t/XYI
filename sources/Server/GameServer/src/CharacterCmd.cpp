@@ -24,10 +24,301 @@
 using namespace std;
 
 
-char	g_chUseItemFailed[2];
-char	g_chUseItemGiveMission[2];
-
 _DBC_USING
+
+namespace
+{
+	constexpr Short kLotteryTicketItemID = 5828;
+	constexpr Short kLotteryWildcardItemID = 5839;
+	constexpr Short kLotteryDigitBaseItemID = 5829;
+	constexpr DWORD kItemUseCooldownMs = 200;
+	constexpr int kFightAskDistance = 6 * 100;
+	constexpr int kNpcInteractionDistance = 6 * 100;
+	constexpr int kDroppedItemProtectionMs = 10 * 1000;
+	constexpr int kPredictionDistance = 400;
+	constexpr Long kMaxItemStackSize = 32767;
+	constexpr int kCoordinateScale = 100;
+	constexpr int kLotteryPairScale = 100;
+	constexpr int kLotteryTimestampScale = 100;
+	constexpr int kLotteryIssueBase = 10000;
+	constexpr int kMaxInstAttrValue = 32767;
+
+	thread_local SUseItemLuaContext g_defaultUseItemLuaContext;
+	thread_local SUseItemLuaContext* g_currentUseItemLuaContext = &g_defaultUseItemLuaContext;
+
+	bool IsValidEquipLinkIndex(Char linkID)
+	{
+		return linkID >= 0 && linkID < enumEQUIP_NUM;
+	}
+
+	bool IsItemRecordKeyValue(uint8_t value)
+	{
+		return value == static_cast<uint8_t>(cchItemRecordKeyValue) || value == 0xFF;
+	}
+
+	bool IsValidLuaGlobalName(std::string_view name)
+	{
+		if (name.empty() || name == "0")
+			return false;
+
+		const auto isAlpha = [](char ch) {
+			return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+		};
+		const auto isDigit = [](char ch) {
+			return ch >= '0' && ch <= '9';
+		};
+		const auto isIdentChar = [&](char ch) {
+			return isAlpha(ch) || isDigit(ch) || ch == '_';
+		};
+
+		if (!isAlpha(name.front()) && name.front() != '_')
+			return false;
+		for (char ch : name)
+		{
+			if (!isIdentChar(ch))
+				return false;
+		}
+		return true;
+	}
+
+	bool IsValidLotteryChar(uint8_t value)
+	{
+		return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'F') || value == 'X';
+	}
+
+	int EncodeLotteryChars(uint8_t first, uint8_t second)
+	{
+		if (!IsValidLotteryChar(first) || !IsValidLotteryChar(second))
+			return 0;
+		return static_cast<int>(first) * kLotteryPairScale + static_cast<int>(second);
+	}
+
+	bool TryEncodeLotteryChars(uint8_t first, uint8_t second, Short& encoded)
+	{
+		if (!IsValidLotteryChar(first) || !IsValidLotteryChar(second))
+			return false;
+		const int value = EncodeLotteryChars(first, second);
+		if (value < 0 || value > kMaxInstAttrValue)
+			return false;
+		encoded = static_cast<Short>(value);
+		return true;
+	}
+
+	Short KitbagActionToItemOpt(Short actionRet)
+	{
+		switch (actionRet)
+		{
+		case enumKBACT_ERROR_LOCK:
+			return enumITEMOPT_ERROR_KBLOCK;
+		case enumKBACT_ERROR_RANGE:
+			return enumITEMOPT_ERROR_KBRANGE;
+		case enumKBACT_ERROR_FULL:
+			return enumITEMOPT_ERROR_KBFULL;
+		default:
+			return enumITEMOPT_ERROR_NONE;
+		}
+	}
+
+	Short StageKitbagTransfer(CCharacter* pMainCha, CKitbag& srcBag, CKitbag& tarBag,
+		bool bTargetIsMainBag, Short sSrcGridID, Short sSrcNum, Short sTarGridID, Short& sMovedNum)
+	{
+		sMovedNum = 0;
+		if (&srcBag == &tarBag)
+			return srcBag.Regroup(sSrcGridID, sSrcNum, sTarGridID);
+
+		SItemGrid poppedItem;
+		poppedItem.sNum = sSrcNum;
+		Short sOpRet = srcBag.Pop(&poppedItem, sSrcGridID);
+		if (sOpRet != enumKBACT_SUCCESS)
+			return sOpRet;
+
+		sMovedNum = poppedItem.sNum;
+		if (bTargetIsMainBag && pMainCha)
+			pMainCha->CheckItemValid(&poppedItem);
+
+		Short sPushPos = sTarGridID;
+		sOpRet = tarBag.Push(&poppedItem, sPushPos);
+		if (sOpRet != enumKBACT_SUCCESS)
+			return sOpRet;
+		if (poppedItem.sNum != 0)
+			return enumKBACT_ERROR_FULL;
+
+		return enumKBACT_SUCCESS;
+	}
+
+	bool PersistAssetsAndBoatFlag(CCharacter& character, DWORD boatID, DWORD ownerID, BYTE deletedFlag, const char* context)
+	{
+		if (!game_db.BeginTran())
+		{
+			ToLogService("trade", LogLevel::Error, "{} failed: BeginTran rejected", context ? context : "boat item transaction");
+			return false;
+		}
+
+		bool saved = character.SaveAssets() && game_db.SaveBoatTempData(boatID, ownerID, deletedFlag);
+		if (!saved)
+		{
+			game_db.RollBack();
+			ToLogService("trade", LogLevel::Error, "{} failed: SaveAssets/SaveBoatTempData rejected, transaction rolled back. boat_id={}, owner_id={}, deleted={}",
+				context ? context : "boat item transaction", boatID, ownerID, static_cast<int>(deletedFlag));
+			return false;
+		}
+
+		if (!game_db.CommitTran())
+		{
+			game_db.RollBack();
+			ToLogService("trade", LogLevel::Error, "{} failed: CommitTran rejected, transaction rolled back. boat_id={}, owner_id={}, deleted={}",
+				context ? context : "boat item transaction", boatID, ownerID, static_cast<int>(deletedFlag));
+			return false;
+		}
+
+		return true;
+	}
+
+	bool ValidateEquipLinkList(const std::array<uint8_t, enumEQUIP_NUM>& linkList, const char* context)
+	{
+		bool seenEnd = false;
+		for (int i = 0; i < enumEQUIP_NUM; i++)
+		{
+			if (IsItemRecordKeyValue(linkList[i]))
+			{
+				seenEnd = true;
+				continue;
+			}
+
+			const Char linkID = static_cast<Char>(linkList[i]);
+			if (seenEnd)
+			{
+				ToLogService("errors", LogLevel::Error, "{} rejected: non-empty equip link after terminator {}", context, static_cast<int>(linkID));
+				return false;
+			}
+			if (!IsValidEquipLinkIndex(linkID))
+			{
+				ToLogService("errors", LogLevel::Error, "{} rejected: invalid equip link index {}", context, static_cast<int>(linkID));
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	Short CheckCharacterItemState(CCharacter* pCha, CCharacter** ppMainCha, bool requireActControl, bool checkSelfKitbagLock, bool checkMainKitbagLock)
+	{
+		if (!pCha || !ppMainCha)
+			return enumITEMOPT_ERROR_KBLOCK;
+
+		CCharacter* pCMainCha = pCha->GetPlyMainCha();
+		if (!pCMainCha)
+			return enumITEMOPT_ERROR_KBLOCK;
+
+		if (checkMainKitbagLock && pCMainCha->m_CKitbag.IsLock())
+			return enumITEMOPT_ERROR_KBLOCK;
+		if (pCMainCha->m_CKitbag.IsPwdLocked())
+			return enumITEMOPT_ERROR_KBLOCK;
+		if (pCMainCha->IsReadBook())
+			return enumITEMOPT_ERROR_KBLOCK;
+		if (requireActControl && !pCha->GetActControl(enumACTCONTROL_ITEM_OPT))
+			return enumITEMOPT_ERROR_STATE;
+		if (checkSelfKitbagLock && pCha->m_CKitbag.IsLock())
+			return enumITEMOPT_ERROR_KBLOCK;
+
+		*ppMainCha = pCMainCha;
+		return enumITEMOPT_SUCCESS;
+	}
+
+	void RefreshBoatAttrsIfPlayer(CCharacter* pCha, int syncType)
+	{
+		if (!pCha)
+			return;
+		CPlayer* pPlayer = pCha->GetPlayer();
+		if (!pPlayer)
+			return;
+		pPlayer->RefreshBoatAttr();
+		pCha->SyncBoatAttr(syncType);
+	}
+
+	bool BuildCharacterLogName(CCharacter* pCha, CCharacter* pMainCha, char* buffer, size_t bufferSize)
+	{
+		if (!pCha || !buffer || bufferSize == 0)
+			return false;
+		const char* chaName = pCha->GetName();
+		if (!chaName)
+			return false;
+		if (pCha->IsBoat())
+		{
+			if (!pMainCha)
+				return false;
+			const char* mainChaName = pMainCha->GetName();
+			if (!mainChaName)
+				return false;
+			return _snprintf_s(buffer, bufferSize, _TRUNCATE, "%s%s%s%s", chaName, "(", mainChaName, ")") >= 0;
+		}
+		return _snprintf_s(buffer, bufferSize, _TRUNCATE, "%s", chaName) >= 0;
+	}
+
+	bool IsValidMovePath(CCharacter* pCha, Point* pPath, Char chPointNum, int minPointNum, const char* context)
+	{
+		if (!pCha || !pPath || chPointNum < minPointNum || chPointNum > defMOVE_INFLEXION_NUM)
+		{
+			ToLogService("errors", LogLevel::Error, "{} rejected: invalid path count. cha_id={}, point_count={}, min={}, max={}",
+				context, pCha ? pCha->GetID() : 0, static_cast<int>(chPointNum), minPointNum, defMOVE_INFLEXION_NUM);
+			return false;
+		}
+
+		if (!pCha->m_submap)
+		{
+			ToLogService("errors", LogLevel::Error, "{} rejected: character has no submap. cha_id={}",
+				context, pCha->GetID());
+			return false;
+		}
+
+		return true;
+	}
+
+}
+
+CUseItemLuaScope::CUseItemLuaScope()
+{
+	_previous = &GetUseItemLuaContext();
+	_context = {};
+	g_currentUseItemLuaContext = &_context;
+}
+
+CUseItemLuaScope::~CUseItemLuaScope()
+{
+	g_currentUseItemLuaContext = _previous ? _previous : &g_defaultUseItemLuaContext;
+}
+
+SUseItemLuaContext& GetUseItemLuaContext()
+{
+	if (!g_currentUseItemLuaContext)
+		g_currentUseItemLuaContext = &g_defaultUseItemLuaContext;
+	return *g_currentUseItemLuaContext;
+}
+
+void ResetUseItemLuaContext()
+{
+	GetUseItemLuaContext() = {};
+}
+
+void MarkUseItemLuaFailed()
+{
+	GetUseItemLuaContext()._failed = true;
+}
+
+bool HasUseItemLuaFailed()
+{
+	return GetUseItemLuaContext()._failed;
+}
+
+void MarkUseItemLuaGiveMission()
+{
+	GetUseItemLuaContext()._giveMission = true;
+}
+
+bool HasUseItemLuaGiveMission()
+{
+	return GetUseItemLuaContext()._giveMission;
+}
 
 // maincha
 bool CCharacter::Cmd_EnterMap(cChar* l_map, Long lMapCopyNO, uLong l_x, uLong l_y, Char chLogin)
@@ -91,8 +382,8 @@ bool CCharacter::Cmd_EnterMap(cChar* l_map, Long lMapCopyNO, uLong l_x, uLong l_
 				{
 					SetBirthMap(pSBirthP->szMapName);
 					pCMapRes = g_pGameApp->FindMapByName(pSBirthP->szMapName);
-					l_x = (pSBirthP->x + 2 - rand() % 4) * 100;
-					l_y = (pSBirthP->y + 2 - rand() % 4) * 100;
+					l_x = (pSBirthP->x + 2 - rand() % 4) * kCoordinateScale;
+					l_y = (pSBirthP->y + 2 - rand() % 4) * kCoordinateScale;
 				}
 			}
 			else
@@ -152,8 +443,8 @@ bool CCharacter::Cmd_EnterMap(cChar* l_map, Long lMapCopyNO, uLong l_x, uLong l_
 				SBirthPoint* pFallback = GetRandBirthPoint(GetLogName(), pCCtrlCha->GetBirthCity());
 				if (pFallback)
 				{
-					l_x = (pFallback->x + 2 - rand() % 4) * 100;
-					l_y = (pFallback->y + 2 - rand() % 4) * 100;
+					l_x = (pFallback->x + 2 - rand() % 4) * kCoordinateScale;
+					l_y = (pFallback->y + 2 - rand() % 4) * kCoordinateScale;
 					pCMapRes = g_pGameApp->FindMapByName(pFallback->szMapName);
 					if (pCMapRes)
 					{
@@ -219,7 +510,7 @@ bool CCharacter::Cmd_EnterMap(cChar* l_map, Long lMapCopyNO, uLong l_x, uLong l_
 			//disabled pet slot
 			//CheckEspeItemGrid();
 
-			Strin2SStateData(this, g_strChaState[0]);
+			String2SStateData(this, GetChaStateScratch(EChaStateScratchSlot::Main));
 
 			net::msg::McEnterMapMessage msg;
 			msg.errCode = 0;
@@ -363,9 +654,14 @@ Error:
 //=============================================================================
 void CCharacter::Cmd_BeginMove(Short sPing, Point *pPath, Char chPointNum, Char chStopState)
 {
-if (!IsLiveing()) {
-	return;
-}
+	if (!IsLiveing()) {
+		return;
+	}
+	if (!IsValidMovePath(this, pPath, chPointNum, 1, "Cmd_BeginMove"))
+	{
+		FailedActionNoti(enumACTION_MOVE, enumFACTION_MOVEPATH);
+		return;
+	}
 	if (!GetActControl(enumACTCONTROL_MOVE))
 	{
 		
@@ -401,7 +697,7 @@ if (!IsLiveing()) {
 			return;
 		}
 
-	SMoveInit	MoveInit;
+	SMoveInit	MoveInit = {};
 	MoveInit.usPing = sPing;
 	memcpy(MoveInit.SInflexionInfo.SList, pPath, sizeof(Point) * chPointNum);
 	MoveInit.SInflexionInfo.sNum = chPointNum;
@@ -456,6 +752,12 @@ void CCharacter::Cmd_BeginSkill(Short sPing, Point *pPath, Char chPointNum,
 	if (!IsLiveing() || !pSkill || !pPath )
 		return;
 
+	if (!IsValidMovePath(this, pPath, chPointNum, 2, "Cmd_BeginSkill"))
+	{
+		FailedActionNoti(enumACTION_MOVE, enumFACTION_MOVEPATH);
+		return;
+	}
+
 	if (GetMoveState() == enumMSTATE_ON && GetMoveStopState() == enumEXISTS_SLEEPING) // 
 	{
 		FailedActionNoti(enumACTION_MOVE, enumFACTION_ACTFORBID);
@@ -474,11 +776,21 @@ void CCharacter::Cmd_BeginSkill(Short sPing, Point *pPath, Char chPointNum,
 		return;
 	}
 
+	CPlayer* pCPlayer = GetPlayer();
+	CCharacter* pCMainCha = pCPlayer ? pCPlayer->GetMainCha() : NULL;
+
 	SSkillGrid	*pSSkillCont = m_CSkillBag.GetSkillContByID(pSkill->sID);
 	if(!pSSkillCont)
 	{
 		if (IsBoat())
-			pSSkillCont = GetPlayer()->GetMainCha()->m_CSkillBag.GetSkillContByID(pSkill->sID);
+		{
+			if (!pCMainCha)
+			{
+				FailedActionNoti(enumACTION_SKILL, enumFACTION_NOSKILL);
+				return;
+			}
+			pSSkillCont = pCMainCha->m_CSkillBag.GetSkillContByID(pSkill->sID);
+		}
 		if(!pSSkillCont)
 		{
 			short sItemID = 0;
@@ -491,7 +803,12 @@ void CCharacter::Cmd_BeginSkill(Short sPing, Point *pPath, Char chPointNum,
 					CSkillRecord *pSkillRec = GetSkillRecordInfo(pSkill->sID);
 					if(pSkillRec && !pSkillRec->IsShow())
 					{
-						BOOL bRet = GetPlayer()->GetMainCha()->LearnSkill( pSkill->sID, 1, true, false, true );
+						if (!pCMainCha)
+						{
+							FailedActionNoti(enumACTION_SKILL, enumFACTION_NOSKILL);
+							return;
+						}
+						BOOL bRet = pCMainCha->LearnSkill( pSkill->sID, 1, true, false, true );
 						//LG("", "%s\t(SkillID: %u)\n", GetLogName(), pSkill->sID);
 						ToLogService("common", "character:{}\tstudy Item skill(SkillID: {})", GetLogName(), pSkill->sID);
 						if(bRet)
@@ -510,7 +827,14 @@ void CCharacter::Cmd_BeginSkill(Short sPing, Point *pPath, Char chPointNum,
 	if (!pSSkillCont)
 	{
 		if (IsBoat())
-			pSSkillCont = GetPlayer()->GetMainCha()->m_CSkillBag.GetSkillContByID(pSkill->sID);
+		{
+			if (!pCMainCha)
+			{
+				FailedActionNoti(enumACTION_SKILL, enumFACTION_NOSKILL);
+				return;
+			}
+			pSSkillCont = pCMainCha->m_CSkillBag.GetSkillContByID(pSkill->sID);
+		}
 		if (!pSSkillCont)
 		{
 			//LG("", "%s\t(SkillID: %u)\n", GetLogName(), pSkill->sID);
@@ -546,8 +870,8 @@ void CCharacter::Cmd_BeginSkill(Short sPing, Point *pPath, Char chPointNum,
 			return;
 		}
 
-	SMoveInit	MoveInit;
-	SFightInit	FightInit;
+	SMoveInit	MoveInit = {};
+	SFightInit	FightInit = {};
 
 	if (SkillTarIsEntity(pSkill)) // ID
 	{
@@ -629,7 +953,18 @@ void CCharacter::Cmd_BeginSkill(Short sPing, Point *pPath, Char chPointNum,
 
 void CCharacter::Cmd_BeginSkillDirect(Long lSkillNo, Entity *pTar, bool bIntelligent)
 {
-	if (!pTar || !g_pGameApp->IsMapEntity(pTar->GetID(), pTar->GetHandle())) // 
+	if (!pTar)
+	{
+		return;
+	}
+
+	Cmd_BeginSkillByEntity(lSkillNo, pTar->GetID(), pTar->GetHandle(), bIntelligent);
+}
+
+void CCharacter::Cmd_BeginSkillByEntity(Long lSkillNo, Long lTargetID, Long lTargetHandle, bool bIntelligent)
+{
+	Entity* pTar = g_pGameApp ? g_pGameApp->IsMapEntity(lTargetID, lTargetHandle) : nullptr;
+	if (!pTar)
 	{
 		return;
 	}
@@ -646,7 +981,7 @@ void CCharacter::Cmd_BeginSkillDirect(Long lSkillNo, Entity *pTar, bool bIntelli
 	{
 		CCharacter	*pCTarCha = pTar->IsCharacter();
 		if (pCTarCha && pCTarCha->GetMoveState() == enumMSTATE_ON)
-			Path[1].move(pCTarCha->GetAngle(), 400);
+			Path[1].move(pCTarCha->GetAngle(), kPredictionDistance);
 	}
 	if (SkillTarIsEntity(pSkill)) // ID
 	{
@@ -686,20 +1021,19 @@ void CCharacter::Cmd_BeginSkillDirect2(Long lSkillNo, Long lSkillLv, Long lPosX,
 //=============================================================================
 Short CCharacter::Cmd_UseItem(Short sSrcKbPage, Short sSrcKbGrid, Short sTarKbPage, Short sTarKbGrid)
 {
-	if (m_CKitbag.IsLock()) // 
-		return enumITEMOPT_ERROR_KBLOCK;
-    if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
-        return enumITEMOPT_ERROR_KBLOCK;
-	//add by ALLEN 2007-10-16
-    if (GetPlyMainCha()->IsReadBook()) //
-        return enumITEMOPT_ERROR_KBLOCK;
+	CCharacter* pCMainCha = nullptr;
+	Short sStateRet = CheckCharacterItemState(this, &pCMainCha, false, true, false);
+	if (sStateRet != enumITEMOPT_SUCCESS)
+		return sStateRet;
    
-    if(GetPlyMainCha()->GetStallData())     //  BUG, 
+    if(pCMainCha->GetStallData())     //  BUG, 
     {
         return enumITEMOPT_ERROR_KBLOCK;
     }
 
 	SItemGrid	*pSGridCont = m_CKitbag.GetGridContByID(sSrcKbGrid);
+	if (!pSGridCont)
+		return enumITEMOPT_ERROR_NONE;
 
 	
 
@@ -719,7 +1053,7 @@ Short CCharacter::Cmd_UseItem(Short sSrcKbPage, Short sSrcKbGrid, Short sTarKbPa
 	}*/
 
 	Short	sUseRet;
-	if (pCItemRec->szAbleLink[0] == -1) // 
+	if (IsItemRecordKeyValue(pCItemRec->szAbleLink[0])) // 
 		sUseRet = Cmd_UseExpendItem(sSrcKbPage, sSrcKbGrid, sTarKbPage, sTarKbGrid);
 	else // 
 		sUseRet = Cmd_UseEquipItem(sSrcKbPage, sSrcKbGrid, true, sTarKbGrid==-2);
@@ -760,6 +1094,19 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 	{
 		return enumITEMOPT_ERROR_NONE;
 	}
+	const CKitbag originalEquipBag = m_CKitbag;
+	const auto originalEquipPart = m_SChaPart;
+	const CChaAttr originalEquipAttr = m_CChaAttr;
+	bool originalAppCheck[enumEQUIP_NUM] = {};
+	memcpy(originalAppCheck, appCheck, sizeof(originalAppCheck));
+	auto RollbackEquipUse = [&](const char* context) {
+		m_CKitbag = originalEquipBag;
+		m_SChaPart = originalEquipPart;
+		m_CChaAttr = originalEquipAttr;
+		memcpy(appCheck, originalAppCheck, sizeof(appCheck));
+		ToLogService("trade", LogLevel::Error, "{} rolled back staged equip use. cha={}, item_id={}, grid={}",
+			context ? context : "Cmd_UseEquipItem", GetName(), sItemId, sKbGrid);
+	};
 
 	// Modify by ning.yan 20080821  Begin
 	//if( sItemId >= 5000 && pCItemRec->sType != enumItemTypeBoat && pSEquipIt->GetFusionItemID() )
@@ -795,22 +1142,43 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 
 	bool bOccupied = true;
 
+	if (!ValidateEquipLinkList(pCItemRec->szAbleLink, "Cmd_UseEquipItem szAbleLink"))
+		return enumITEMOPT_ERROR_NONE;
+	if (!IsItemRecordKeyValue(pCItemRec->szNeedLink[0]) && !ValidateEquipLinkList(pCItemRec->szNeedLink, "Cmd_UseEquipItem szNeedLink"))
+		return enumITEMOPT_ERROR_NONE;
+
 	Char	chEquipPos = -1;
 	for (int i = 0; i < enumEQUIP_NUM; i++)
 	{
-		if (pCItemRec->szAbleLink[i] == cchItemRecordKeyValue)
+		if (IsItemRecordKeyValue(pCItemRec->szAbleLink[i]))
 			break;
-		if (m_SChaPart.SLink[pCItemRec->szAbleLink[i]].sID == 0)
+		const Char chAbleL = pCItemRec->szAbleLink[i];
+		if (m_SChaPart.SLink[chAbleL].sID == 0)
 		{
-			chEquipPos = pCItemRec->szAbleLink[i];
+			chEquipPos = chAbleL;
 			break;
 		}
 	}
 
 	if (chEquipPos == -1) {
-		chEquipPos = pCItemRec->szAbleLink[0];
+		if (IsItemRecordKeyValue(pCItemRec->szAbleLink[0]))
+		{
+			ToLogService("errors", LogLevel::Error, "Cmd_UseEquipItem rejected: empty equip link list. cha_id={}, item_id={}",
+				GetID(), sItemId);
+			return enumITEMOPT_ERROR_NONE;
+		}
+		const Char chFirstAbleLink = static_cast<Char>(pCItemRec->szAbleLink[0]);
+		if (!IsValidEquipLinkIndex(chFirstAbleLink))
+		{
+			ToLogService("errors", LogLevel::Error, "Cmd_UseEquipItem rejected: invalid fallback equip link. cha_id={}, item_id={}, link={}",
+				GetID(), sItemId, static_cast<int>(chFirstAbleLink));
+			return enumITEMOPT_ERROR_NONE;
+		}
+		chEquipPos = chFirstAbleLink;
 		bOccupied = false;
 	}
+	if (!IsValidEquipLinkIndex(chEquipPos))
+		return enumITEMOPT_ERROR_NONE;
 
 	Short	sUnfixRet = enumITEMOPT_ERROR_NONE;
 
@@ -826,8 +1194,16 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 				break;
 			}
 		}
+		if (slot < 0)
+		{
+			ToLogService("errors", LogLevel::Error, "Cmd_UseEquipItem rejected: right-hand equip requested for unsupported item type. cha_id={}, item_id={}, item_type={}",
+				GetID(), sItemId, pCItemRec->sType);
+			return enumITEMOPT_ERROR_NONE;
+		}
 		for (int i = 0; i < enumEQUIP_NUM; i++){
-			if (pCItemRec->szAbleLink[i] == slot){
+			if (IsItemRecordKeyValue(pCItemRec->szAbleLink[i]))
+				break;
+			if (IsValidEquipLinkIndex(static_cast<Char>(slot)) && pCItemRec->szAbleLink[i] == slot){
 				chEquipPos = slot;
 				break;
 			}
@@ -845,7 +1221,7 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
     if (KbPopItem(false, false, &SGridCont, sKbGrid, sKbPage) != enumKBACT_SUCCESS) 
 		return enumITEMOPT_ERROR_NONE;
 
-	if (pCItemRec->szNeedLink[0] == -1)
+	if (IsItemRecordKeyValue(pCItemRec->szNeedLink[0]))
 	{
 		Short	sUnfixNum = 0;
 		sUnfixRet = Cmd_UnfixItem(chEquipPos, &sUnfixNum, 1, 0, -1, false, false);
@@ -856,9 +1232,14 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 		Short	sUnfixNum = 0;
 		for (int i = 0; i < enumEQUIP_NUM; i++)
 		{
-			chNeedL = pCItemRec->szNeedLink[i];
-			if (chNeedL == cchItemRecordKeyValue)
+			if (IsItemRecordKeyValue(pCItemRec->szNeedLink[i]))
 				break;
+			chNeedL = pCItemRec->szNeedLink[i];
+			if (!IsValidEquipLinkIndex(chNeedL))
+			{
+				RollbackEquipUse("Cmd_UseEquipItem invalid need link");
+				return enumITEMOPT_ERROR_NONE;
+			}
 			sUnfixRet = Cmd_UnfixItem(chNeedL, &sUnfixNum, 1, 0, -1, false, false);
 			if (sUnfixRet != enumITEMOPT_SUCCESS)
 				break;
@@ -866,9 +1247,9 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 	}
 	if (sUnfixRet == enumITEMOPT_SUCCESS)
 	{		
-		if (pCItemRec->szNeedLink[0] != -1)
+		if (!IsItemRecordKeyValue(pCItemRec->szNeedLink[0]))
 		{
-			Short	sVal;
+			Short	sVal = chEquipPos;
 			if (chEquipPos == enumEQUIP_LHAND || chEquipPos == enumEQUIP_RHAND)
 				sVal = enumEQUIP_BOTH_HAND;
 			else if (chEquipPos == enumEQUIP_BODY)
@@ -876,9 +1257,11 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 			char	chNeedL;
 			for (int i = 0; i < enumEQUIP_NUM; i++)
 			{
-				chNeedL = pCItemRec->szNeedLink[i];
-				if (chNeedL == cchItemRecordKeyValue)
+				if (IsItemRecordKeyValue(pCItemRec->szNeedLink[i]))
 					break;
+				chNeedL = pCItemRec->szNeedLink[i];
+				if (!IsValidEquipLinkIndex(chNeedL))
+					return enumITEMOPT_ERROR_NONE;
 				m_SChaPart.SLink[chNeedL].sID = sVal;
 				m_SChaPart.SLink[chNeedL].SetChange();
 			}
@@ -887,15 +1270,21 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 		m_SChaPart.SLink[chEquipPos].SetChange();
 		ChangeItem(true, &SGridCont, chEquipPos);
 	} else {
-		// Add item back if equip fails.
-		KbPushItem(true, false, &SGridCont, sKbGrid);
+		RollbackEquipUse("Cmd_UseEquipItem unfix failed");
+		return sUnfixRet;
 	}
 
 	if (bRefresh)
 	{
-		GetPlyMainCha()->m_CSkillBag.SetChangeFlag(false);
-		GetPlyCtrlCha()->SkillRefresh();
-		GetPlyMainCha()->SynSkillBag(enumSYN_SKILLBAG_MODI);
+		CCharacter* pCMainCha = GetPlyMainCha();
+		if (!pCMainCha)
+			return enumITEMOPT_ERROR_KBLOCK;
+		CCharacter* pCCtrlCha = GetPlyCtrlCha();
+		if (!pCCtrlCha)
+			return enumITEMOPT_ERROR_KBLOCK;
+		pCMainCha->m_CSkillBag.SetChangeFlag(false);
+		pCCtrlCha->SkillRefresh();
+		pCMainCha->SynSkillBag(enumSYN_SKILLBAG_MODI);
 
 		SynSkillStateToEyeshot();
 
@@ -907,11 +1296,7 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 		SynKitbagNew(enumSYN_KITBAG_EQUIP);
 
 		g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
-		if (GetPlayer())
-		{
-			GetPlayer()->RefreshBoatAttr();
-			SyncBoatAttr(enumATTRSYN_ITEM_EQUIP);
-		}
+		RefreshBoatAttrsIfPlayer(this, enumATTRSYN_ITEM_EQUIP);
 		SynAttrToSelf(enumATTRSYN_ITEM_EQUIP);
 	}
 
@@ -925,13 +1310,12 @@ Short CCharacter::Cmd_UseEquipItem(Short sKbPage, Short sKbGrid, bool bRefresh, 
 //=============================================================================
 Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPage, Short sTarKbGrid, bool bRefresh)
 {
-	static DWORD dwLastTime = GetTickCount();
 	DWORD dwCurTime = GetTickCount();
-	if( dwCurTime - dwLastTime < 200 )
+	if( dwCurTime - m_dwLastUseExpendItemTick < kItemUseCooldownMs )
 	{
 		return enumITEMOPT_SUCCESS;
 	}
-	dwLastTime = dwCurTime;
+	m_dwLastUseExpendItemTick = dwCurTime;
 
 	if (!GetActControl(enumACTCONTROL_ITEM_OPT))
 		return enumITEMOPT_ERROR_STATE;
@@ -954,8 +1338,11 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 	if (!pCItemRec)
 		return enumITEMOPT_ERROR_NONE;
 	if (pCItemRec->sType == enumItemTypeScroll)
-		if (GetPlyCtrlCha()->IsBoat()) // 
+	{
+		CCharacter* pCCtrlCha = GetPlyCtrlCha();
+		if (pCCtrlCha && pCCtrlCha->IsBoat()) // 
 			return enumITEMOPT_ERROR_UNUSE;
+	}
 
 	//	2007-11-22 add begin!
 	//	.
@@ -967,10 +1354,45 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 	//	2007-11-22 add end!
 
 
-	// 
+	//
 	bool	bUseSuccess;
-	if (pCItemRec->szAttrEffect == "0")
+	const bool bConsumeItem = pCItemRec->sType != enumItemTypeScroll;
+	bool bItemConsumed = false;
+	SItemGrid SGridCont;
+	CKitbag originalUseBag = m_CKitbag;
+	CKitbag originalUseTmpBag;
+	const bool hasOriginalUseTmpBag = m_pCKitbagTmp != nullptr;
+	if (hasOriginalUseTmpBag)
+		originalUseTmpBag = *m_pCKitbagTmp;
+	auto RollbackConsumedItemUse = [&]() {
+		if (!bItemConsumed)
+			return;
+		m_CKitbag = originalUseBag;
+		m_CKitbag.SetSingleChangeFlag(sKbGrid, sKbPage);
+		if (hasOriginalUseTmpBag && m_pCKitbagTmp)
+		{
+			*m_pCKitbagTmp = originalUseTmpBag;
+			m_pCKitbagTmp->SetChangeFlag(true);
+		}
+	};
+	auto MarkConsumedItemChanged = [&]() {
+		if (bItemConsumed && !m_CKitbag.IsSingleChange(sKbGrid, sKbPage))
+			m_CKitbag.SetSingleChangeFlag(sKbGrid, sKbPage);
+	};
+
+	if (!IsValidLuaGlobalName(pCItemRec->szAttrEffect))
 	{
+		if (pCItemRec->szAttrEffect != "0")
+		{
+			ToLogService("lua", LogLevel::Error, "use item rejected: invalid Lua effect name. item_id={}, effect='{}'",
+				pSGridCont->sID, pCItemRec->szAttrEffect);
+		}
+		bUseSuccess = false;
+	}
+	else if (!g_luaAPI.HasFunction(pCItemRec->szAttrEffect))
+	{
+		ToLogService("lua", LogLevel::Error, "use item rejected: Lua effect function not found. item_id={}, effect='{}'",
+			pSGridCont->sID, pCItemRec->szAttrEffect);
 		bUseSuccess = false;
 	}
 	else
@@ -983,23 +1405,45 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 			m_CKitbag.SetChangeFlag(false, sKbPage);
 		}
 
-		g_chUseItemFailed[0] = 0;
-		
-		// Add by lark.li 20080721 begin
-		g_chUseItemGiveMission[0] = 0;
-		// End
+		if (bConsumeItem)
+		{
+			SGridCont.sNum = 1;
+			if (KbPopItem(false, false, &SGridCont, sKbGrid, sKbPage) != enumKBACT_SUCCESS)
+				return enumITEMOPT_ERROR_NONE;
 
-		g_luaAPI.Call(pCItemRec->szAttrEffect.c_str(), static_cast<CCharacter*>(this), pSGridCont, pSTarGridCont);
+			pSGridCont = &SGridCont;
+			bItemConsumed = true;
+		}
+
+		CUseItemLuaScope useItemScope;
+		ResetUseItemLuaContext();
+
+		if (!g_luaAPI.Call(pCItemRec->szAttrEffect.c_str(), static_cast<CCharacter*>(this), pSGridCont, pSTarGridCont))
+		{
+			RollbackConsumedItemUse();
+			if (bRefresh)
+			{
+				SynKitbagNew(enumSYN_KITBAG_SYSTEM);
+				if (hasOriginalUseTmpBag && m_pCKitbagTmp)
+					SynKitbagTmpNew(enumSYN_KITBAG_SYSTEM);
+			}
+			return enumITEMOPT_ERROR_UNUSE;
+		}
 		
-		if (g_chUseItemFailed[0] == 1) // 
+		if (HasUseItemLuaFailed())
 			bUseSuccess = false;
 		else
 			bUseSuccess = true;
 
 		// Add by lark.li 20080721 begin
 		// 
-		if (g_chUseItemGiveMission[0] == 1)
+		if (HasUseItemLuaGiveMission())
 		{
+			if (bRefresh)
+			{
+				MarkConsumedItemChanged();
+				SynKitbagNew(enumSYN_KITBAG_SYSTEM);
+			}
 			return enumITEMOPT_SUCCESS;
 		}
 		// End
@@ -1007,6 +1451,13 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 
 	if (!bUseSuccess)
 	{
+		RollbackConsumedItemUse();
+		if (bRefresh)
+		{
+			SynKitbagNew(enumSYN_KITBAG_SYSTEM);
+			if (hasOriginalUseTmpBag && m_pCKitbagTmp)
+				SynKitbagTmpNew(enumSYN_KITBAG_SYSTEM);
+		}
 		//ColourNotice(0xBC0000, "Failed to use %s", pCItemRec->szName);
 		return enumITEMOPT_ERROR_UNUSE;
 	}
@@ -1014,20 +1465,13 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 	if (pCItemRec->sType == enumItemTypeScroll)
 		return enumITEMOPT_SUCCESS;
 
-	SItemGrid	SGridCont;
-	SGridCont.sNum = 1;
-	if (KbPopItem(false, false, &SGridCont, sKbGrid, sKbPage) != enumKBACT_SUCCESS) // 
-		return enumITEMOPT_ERROR_NONE;
-
 	//
 	RefreshNeedItem( SGridCont.sID );
 
 	char	szPlyName[100];
-	if (IsBoat()) {
-		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", GetPlyMainCha()->GetName(), ")") < 0) szPlyName[0] = '\0';
-	} else {
-		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s", GetName()) < 0) szPlyName[0] = '\0';
-	}
+	CCharacter* pCMainCha = GetPlyMainCha();
+	if (!BuildCharacterLogName(this, pCMainCha, szPlyName, sizeof(szPlyName)))
+		return enumITEMOPT_ERROR_KBLOCK;
 	char	szMsg[128];
 	if (_snprintf_s(szMsg, sizeof(szMsg), _TRUNCATE, RES_STRING(GM_CHARACTERCMD_CPP_00001), pCItemRec->szName.c_str(), SGridCont.sID, SGridCont.sNum) < 0) szMsg[0] = '\0';
 	ToLogService("trade", "[CHA_EXPEND] {} : {}", szPlyName, szMsg);
@@ -1038,15 +1482,12 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 		SynSkillStateToEyeshot();
 
 		// 
+		MarkConsumedItemChanged();
 		SynKitbagNew(enumSYN_KITBAG_SYSTEM);
 
 		// 
 		g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
-		if (GetPlayer())
-		{
-			GetPlayer()->RefreshBoatAttr();
-			SyncBoatAttr(enumATTRSYN_ITEM_MEDICINE);
-		}
+		RefreshBoatAttrsIfPlayer(this, enumATTRSYN_ITEM_MEDICINE);
 		SynAttrToSelf(enumATTRSYN_ITEM_MEDICINE);
 	}
 
@@ -1063,6 +1504,9 @@ Short CCharacter::Cmd_UseExpendItem(Short sKbPage, Short sKbGrid, Short sTarKbPa
 //=============================================================================
 Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Long lParam1, Long lParam2, bool bPriority, bool bRefresh, bool bForcible)
 {
+	if (!psItemNum)
+		return enumITEMOPT_ERROR_NONE;
+
 	//mothannakh cooldown	//this cooldown needed since the spam of this packet crash all players clients 
 	//DWORD dwLastTime = GetTickCount();	//static 
 	//if (GetPlyMainCha()->SwitchItemColD > dwLastTime)
@@ -1072,7 +1516,10 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 	//}
 	//cooldown end end
 	//fix if invnetory full delete the switch item @mothannakh
-	if (GetPlyMainCha()->m_CKitbag.IsFull())
+	CCharacter* pCMainCha = GetPlyMainCha();
+	if (!pCMainCha)
+		return enumITEMOPT_ERROR_KBLOCK;
+	if (pCMainCha->m_CKitbag.IsFull())
 	{
 		BickerNotice("Please Make Sure You Have 5 slots Empty ! ");
 		return enumITEMOPT_ERROR_KBFULL;
@@ -1102,10 +1549,16 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 	{
 		chLinkID = enumEQUIP_BODY;
 	}
+	if (!IsValidEquipLinkIndex(chLinkID))
+		return enumITEMOPT_ERROR_NONE;
 
 	Short	sItemID = m_SChaPart.SLink[chLinkID].sID;
 	CItemRecord	*pCItemRec = GetItemRecordInfo(sItemID);
 	if (!pCItemRec)
+		return enumITEMOPT_ERROR_NONE;
+	if (!ValidateEquipLinkList(pCItemRec->szAbleLink, "Cmd_UnfixItem szAbleLink"))
+		return enumITEMOPT_ERROR_NONE;
+	if (!IsItemRecordKeyValue(pCItemRec->szNeedLink[0]) && !ValidateEquipLinkList(pCItemRec->szNeedLink, "Cmd_UnfixItem szNeedLink"))
 		return enumITEMOPT_ERROR_NONE;
 
 	if (bPriority)// 
@@ -1113,9 +1566,11 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 		char	chAbleL;
 		for (int i = 0; i < enumEQUIP_NUM; i++)
 		{
-			chAbleL = pCItemRec->szAbleLink[i];
-			if (chAbleL == cchItemRecordKeyValue)
+			if (IsItemRecordKeyValue(pCItemRec->szAbleLink[i]))
 				break;
+			chAbleL = pCItemRec->szAbleLink[i];
+			if (!IsValidEquipLinkIndex(chAbleL))
+				return enumITEMOPT_ERROR_NONE;
 			if (m_SChaPart.SLink[chAbleL].sID != 0)
 				chLinkID = chAbleL;
 		}
@@ -1137,11 +1592,13 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 	SItemGrid	SUnfixCont = m_SChaPart.SLink[chLinkID];
 	SUnfixCont.sNum = *psItemNum;
 
-	CCharacter	*pCCtrlCha = GetPlyCtrlCha(), *pCMainCha = GetPlyMainCha();
-    if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //,
+	CCharacter	*pCCtrlCha = GetPlyCtrlCha();
+	if (!pCCtrlCha && (chDir == 0 || bRefresh))
+		return enumITEMOPT_ERROR_KBLOCK;
+    if (pCMainCha->m_CKitbag.IsPwdLocked()) //,
         return enumITEMOPT_ERROR_KBLOCK;
 	//add by ALLEN 2007-10-16
-		if (GetPlyMainCha()->IsReadBook()) //,
+		if (pCMainCha->IsReadBook()) //,
         return enumITEMOPT_ERROR_KBLOCK;
 	if (chDir == 1) // 
 	{
@@ -1175,7 +1632,7 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 
 		char	szPlyName[100];
 		if (IsBoat()) {
-			if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", GetPlyMainCha()->GetName(), ")") < 0) szPlyName[0] = '\0';
+			if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", pCMainCha->GetName(), ")") < 0) szPlyName[0] = '\0';
 		} else {
 			if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s", GetName()) < 0) szPlyName[0] = '\0';
 		}
@@ -1192,7 +1649,7 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 		ChangeItem(0, &m_SChaPart.SLink[chLinkID], chLinkID);
 
 		// Link
-		if (pCItemRec->szNeedLink[0] == -1)
+		if (IsItemRecordKeyValue(pCItemRec->szNeedLink[0]))
 		{
 			m_SChaPart.SLink[chLinkID].sID = 0;
 			m_SChaPart.SLink[chLinkID].SetChange();
@@ -1202,9 +1659,11 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 			char	chNeedL;
 			for (int i = 0; i < enumEQUIP_NUM; i++)
 			{
-				chNeedL = pCItemRec->szNeedLink[i];
-				if (chNeedL == cchItemRecordKeyValue)
+				if (IsItemRecordKeyValue(pCItemRec->szNeedLink[i]))
 					break;
+				chNeedL = pCItemRec->szNeedLink[i];
+				if (!IsValidEquipLinkIndex(chNeedL))
+					return enumITEMOPT_ERROR_NONE;
 				m_SChaPart.SLink[chNeedL].sID = 0;
 				m_SChaPart.SLink[chNeedL].SetChange();
 			}
@@ -1218,9 +1677,9 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 
 	if (bRefresh)
 	{
-		GetPlyMainCha()->m_CSkillBag.SetChangeFlag(false);
-		GetPlyCtrlCha()->SkillRefresh(); // 
-		GetPlyMainCha()->SynSkillBag(enumSYN_SKILLBAG_MODI);
+		pCMainCha->m_CSkillBag.SetChangeFlag(false);
+		pCCtrlCha->SkillRefresh(); // 
+		pCMainCha->SynSkillBag(enumSYN_SKILLBAG_MODI);
 
 		// 
 		SynSkillStateToEyeshot();
@@ -1233,11 +1692,7 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 
 		// 
 		g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
-		if (GetPlayer())
-		{
-			GetPlayer()->RefreshBoatAttr();
-			SyncBoatAttr(enumATTRSYN_ITEM_EQUIP);
-		}
+		RefreshBoatAttrsIfPlayer(this, enumATTRSYN_ITEM_EQUIP);
 		SynAttrToSelf(enumATTRSYN_ITEM_EQUIP);
 
 		// 
@@ -1246,7 +1701,13 @@ Short CCharacter::Cmd_UnfixItem(Char chLinkID, Short *psItemNum, Char chDir, Lon
 	}
 	//if all went fine add our cooldown
 		//GetPlyMainCha()->SwitchItemColD = dwLastTime + 100;
-		game_db.SavePlayer(GetPlayer(), enumSAVE_TYPE_TIMER);
+	if (bRefresh)
+	{
+		CPlayer* pPlayer = GetPlayer();
+		if (pPlayer && !game_db.SavePlayer(pPlayer, enumSAVE_TYPE_TIMER))
+			ToLogService("trade", LogLevel::Error, "Cmd_UnfixItem SavePlayer failed. cha={}, link={}, item_id={}",
+				GetName(), static_cast<int>(chLinkID), static_cast<int>(sItemID));
+	}
 	//cooldown end 
 	return enumITEMOPT_SUCCESS;
 }
@@ -1275,7 +1736,12 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 		return enumITEMOPT_ERROR_UNPICKUP;
 
 	CCharacter	*pCCtrlCha = GetPlyCtrlCha(), *pCMainCha = GetPlyMainCha();
-	// 
+	if (!pCCtrlCha || !pCMainCha)
+		return enumITEMOPT_ERROR_KBLOCK;
+	CPlayer* pCPlayer = GetPlayer();
+	if (!pCPlayer)
+		return enumITEMOPT_ERROR_KBLOCK;
+	//
 	SubMap	*pCMap = pCCtrlCha->GetSubMapFar();
 	if (!pCMap)
 		return enumITEMOPT_ERROR_KBLOCK;
@@ -1291,7 +1757,9 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 			return enumITEMOPT_ERROR_DISTANCE;
 		if (pItem->chPickTo == enumITEM_PICKTO_KITBAG) // 
 		{
-			pKitbagCha = GetPlayer()->GetMainCha();
+			pKitbagCha = pCPlayer->GetMainCha();
+			if (!pKitbagCha)
+				return enumITEMOPT_ERROR_KBLOCK;
 			pCKitbag = &pKitbagCha->m_CKitbag;
 		}
 	}
@@ -1299,11 +1767,11 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 	if (pCKitbag->IsLock())
 		return enumITEMOPT_ERROR_KBLOCK;
 
-    if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
+    if (pCMainCha->m_CKitbag.IsPwdLocked()) //
         return enumITEMOPT_ERROR_KBLOCK;
 
 	//add by ALLEN 2007-10-16
-	if (GetPlyMainCha()->IsReadBook()) //
+	if (pCMainCha->IsReadBook()) //
         return enumITEMOPT_ERROR_KBLOCK;
 
 	if (pCItem->GetProtChaID() != 0) // 
@@ -1316,8 +1784,11 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 			Entity	*pBelongEnt = g_pGameApp->IsLifeEntity(pCItem->GetProtChaID(), pCItem->GetProtChaHandle());
 			if (pBelongEnt)
 			{
-				CPlayer	*pBelongPlayer = pBelongEnt->IsCharacter()->GetPlayer();
-				if (pBelongPlayer && (!pBelongPlayer->getTeamLeaderID() || pBelongPlayer->getTeamLeaderID() != GetPlayer()->getTeamLeaderID()))
+				CCharacter* pBelongCha = pBelongEnt->IsCharacter();
+				if (!pBelongCha)
+					return enumITEMOPT_ERROR_PROTECT;
+				CPlayer	*pBelongPlayer = pBelongCha->GetPlayer();
+				if (pBelongPlayer && (!pBelongPlayer->getTeamLeaderID() || pBelongPlayer->getTeamLeaderID() != pCPlayer->getTeamLeaderID()))
 				{
 					return enumITEMOPT_ERROR_PROTECT;
 				}
@@ -1328,7 +1799,7 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 	// 
 	if( pItem->sType == enumItemTypeBoat )
 	{
-		if( GetPlayer()->IsBoatFull() )
+		if( pCPlayer->IsBoatFull() )
 		{
 			//SystemNotice( "%s!", pItem->szName );
 			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00003), pItem->szName.c_str() );
@@ -1339,6 +1810,9 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 	if (!IsRangePoint(pCEnt->GetPos(), defPICKUP_DISTANCE))
 		return enumITEMOPT_ERROR_DISTANCE;
 
+	const bool bBoatItem = pItem->sType == enumItemTypeBoat;
+	CKitbag originalPickupBag = *pCKitbag;
+	SItemGrid originalGroundItem = pCItem->m_SGridContent;
 	pCKitbag->SetChangeFlag(false, 0);
 	Short	sPickupNum = pCItem->m_SGridContent.sNum;
 	Short sPushPos = defKITBAG_DEFPUSH_POS;
@@ -1360,33 +1834,48 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 	}
 
 	// 
-	if( pItem->sType == enumItemTypeBoat )
+	if( bBoatItem )
 	{
-		DWORD dwBoatID = pCItem->m_SGridContent.GetDBParam( enumITEMDBP_INST_ID );
-		// 
-		if (SaveAssets())
+		DWORD dwBoatID = originalGroundItem.GetDBParam( enumITEMDBP_INST_ID );
+		if (!game_db.BeginTran())
 		{
-			if( !game_db.SaveBoatTempData( dwBoatID, this->GetPlayer()->GetDBChaId() ) )
-			{
-				//LG( "", "%sID[0x%X]!ID[0x%X]", 
-				ToLogService("errors", LogLevel::Error, "character{}ID[0x{:X}]pick up captain provebut boat data storage failed!boat data ID[0x{:X}]", 
-					this->GetName(), this->GetPlayer()->GetDBChaId(), dwBoatID );
-			}
-		}
-		else
-		{
-			//LG( "", "%sID[0x%X]!ID[0x%X]", 
-			ToLogService("errors", LogLevel::Error, "character{}ID[0x{:X}]pick up captain provebut kitbag data storage failed!boat data ID[0x{:X}]", 
-				this->GetName(), this->GetPlayer()->GetDBChaId(), dwBoatID );
+			*pCKitbag = originalPickupBag;
+			pCItem->m_SGridContent = originalGroundItem;
+			pKitbagCha->SynKitbagNew(enumSYN_KITBAG_PICK);
+			ToLogService("errors", LogLevel::Error, "pickup boat failed: BeginTran rejected. character={}, boat_id={}", GetName(), dwBoatID);
+			return enumITEMOPT_ERROR_NONE;
 		}
 
-		if( !BoatAdd( dwBoatID ) )
+		bool saved = pKitbagCha->SaveAssets() && game_db.SaveBoatTempData(dwBoatID, pCPlayer->GetDBChaId(), 0);
+		if (saved)
+			saved = BoatAdd(dwBoatID) != FALSE;
+		if (!saved)
 		{
-			//SystemNotice( "!ID[0x%X]", dwBoatID );
+			CCharacter* pAddedBoat = pCPlayer->DetachBoat(dwBoatID, true);
+			if (pAddedBoat)
+				pAddedBoat->Free();
+			game_db.RollBack();
+			*pCKitbag = originalPickupBag;
+			pCItem->m_SGridContent = originalGroundItem;
+			pKitbagCha->SynKitbagNew(enumSYN_KITBAG_PICK);
 			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00004), dwBoatID );
-			//LG( "", "%sID[0x%X]!ID[0x%X]", 
-			ToLogService("errors", LogLevel::Error, "character{}ID[0x{:X}]pick up captain proveadd boat failed!boat dataID[0x{:X}]", 
-				this->GetName(), this->GetPlayer()->GetDBChaId(), dwBoatID );
+			ToLogService("errors", LogLevel::Error, "pickup boat transaction failed before commit. character={}, owner_id={}, boat_id={}",
+				this->GetName(), pCPlayer->GetDBChaId(), dwBoatID);
+			return enumITEMOPT_ERROR_NONE;
+		}
+		if (!game_db.CommitTran())
+		{
+			CCharacter* pAddedBoat = pCPlayer->DetachBoat(dwBoatID, true);
+			if (pAddedBoat)
+				pAddedBoat->Free();
+			game_db.RollBack();
+			*pCKitbag = originalPickupBag;
+			pCItem->m_SGridContent = originalGroundItem;
+			pKitbagCha->SynKitbagNew(enumSYN_KITBAG_PICK);
+			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00004), dwBoatID );
+			ToLogService("errors", LogLevel::Error, "pickup boat transaction commit failed. character={}, owner_id={}, boat_id={}",
+				this->GetName(), pCPlayer->GetDBChaId(), dwBoatID);
+			return enumITEMOPT_ERROR_NONE;
 		}
 	}
 
@@ -1395,7 +1884,7 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 
 	char	szPlyName[100];
 	if (IsBoat()) {
-		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", GetPlyMainCha()->GetName(), ")") < 0) szPlyName[0] = '\0';
+		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", pCMainCha->GetName(), ")") < 0) szPlyName[0] = '\0';
 	} else {
 		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s", GetName()) < 0) szPlyName[0] = '\0';
 	}
@@ -1418,7 +1907,7 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 
 	//  :      
 	auto WtPk = net::msg::serialize(net::msg::McSysInfoMessage{ szTeamMsg });
-	SENDTOCLIENT2(WtPk, GetPlayer()->GetTeamMemberCnt(), GetPlayer()->_Team);
+	SENDTOCLIENT2(WtPk, pCPlayer->GetTeamMemberCnt(), pCPlayer->_Team);
 
 	if (sPushRet == enumKBACT_SUCCESS)
 		pCItem->Free();
@@ -1433,12 +1922,12 @@ Short CCharacter::Cmd_PickupItem(uLong ulID, Long lHandle)
 //(sSrcGrid:   sSrcNum:   sTarGrid:)
 Short CCharacter::Cmd_DragItem(Short sSrcGrid, Short sSrcNum, Short sTarGrid)
 {
-    if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
-        return enumITEMOPT_ERROR_KBLOCK;
-
-	//add by ALLEN 2007-10-16
-	if (GetPlyMainCha()->IsReadBook()) //
-        return enumITEMOPT_ERROR_KBLOCK;
+	CCharacter* pCMainCha = nullptr;
+	Short sStateRet = CheckCharacterItemState(this, &pCMainCha, false, false, false);
+	if (sStateRet != enumITEMOPT_SUCCESS)
+		return sStateRet;
+	if (!m_pCKitbagTmp)
+		return enumITEMOPT_ERROR_KBLOCK;
 
     USHORT sItemID = m_pCKitbagTmp->GetID(sSrcGrid, 0);
     if (sItemID <= 0)
@@ -1449,11 +1938,12 @@ Short CCharacter::Cmd_DragItem(Short sSrcGrid, Short sSrcNum, Short sTarGrid)
 
     SItemGrid Grid;
     Grid.sNum = sSrcNum;
-    m_pCKitbagTmp->Pop(&Grid, sSrcGrid);
+    if (m_pCKitbagTmp->Pop(&Grid, sSrcGrid) != enumKBACT_SUCCESS)
+		return enumITEMOPT_ERROR_NONE;
 
-    m_CKitbag.Push(&Grid, sTarGrid);
+    Short sPushRet = m_CKitbag.Push(&Grid, sTarGrid);
     SynKitbagNew(enumSYN_KITBAG_SWITCH);
-    if(Grid.sNum > 0)
+    if(sPushRet != enumKBACT_SUCCESS || Grid.sNum > 0)
     {
        // SystemNotice("!");
 		 SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00007));
@@ -1471,20 +1961,12 @@ Short CCharacter::Cmd_DragItem(Short sSrcGrid, Short sSrcNum, Short sTarGrid)
 // psThrowNum 0
 Short CCharacter::Cmd_ThrowItem(Short sKbPage, Short sKbGrid, Short *psThrowNum, Long lPosX, Long lPosY, bool bRefresh, bool bForcible)
 {
-    if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
-        return enumITEMOPT_ERROR_KBLOCK;
-
-	//add by ALLEN 2007-10-16
-    if (GetPlyMainCha()->IsReadBook()) //
-        return enumITEMOPT_ERROR_KBLOCK;
-
-	if (!bForcible)
-	{
-		if (!GetActControl(enumACTCONTROL_ITEM_OPT))
-			return enumITEMOPT_ERROR_STATE;
-		if (m_CKitbag.IsLock()) // 
-			return enumITEMOPT_ERROR_KBLOCK;
-	}
+	CCharacter *pCMainCha = nullptr;
+	Short sStateRet = CheckCharacterItemState(this, &pCMainCha, !bForcible, !bForcible, false);
+	if (sStateRet != enumITEMOPT_SUCCESS)
+		return sStateRet;
+	if (!psThrowNum)
+		return enumITEMOPT_ERROR_NONE;
 
 	Point	STarP = {lPosX, lPosY};
 	if (!IsRangePoint(STarP, defTHROW_DISTANCE))
@@ -1504,34 +1986,46 @@ Short CCharacter::Cmd_ThrowItem(Short sKbPage, Short sKbGrid, Short *psThrowNum,
         }
     }
 
-	if(pItem->chIsThrow != 1 || !m_CKitbag.GetGridContByID(sKbGrid)->GetInstAttr(ITEMATTR_TRADABLE)) // 
+	SItemGrid*	grid	=	m_CKitbag.GetGridContByID(	sKbGrid		);
+	if (!grid)
+		return enumITEMOPT_ERROR_NONE;
+
+	if(pItem->chIsThrow != 1 || !grid->GetInstAttr(ITEMATTR_TRADABLE)) // 
 		return enumITEMOPT_ERROR_UNTHROW;
 
-	SItemGrid*	grid	=	m_CKitbag.GetGridContByID(	sKbGrid		);
 	if(	grid	&&	grid->dwDBID	)
 	{
 		return	enumITEMOPT_ERROR_UNTHROW;
 	};
 
-	// 
+	DWORD dwBoatID = 0;
+	CPlayer* pPlayer = nullptr;
+	CCharacter* pBoatToThrow = nullptr;
 	if( pItem->sType == enumItemTypeBoat )
 	{
-		DWORD dwBoatID = m_CKitbag.GetDBParam( enumITEMDBP_INST_ID, sKbGrid ); 
-		CCharacter* pBoat = this->GetPlayer()->GetBoat( dwBoatID );
-		if( pBoat )
+		pPlayer = GetPlayer();
+		if (!pPlayer)
+			return enumITEMOPT_ERROR_KBLOCK;
+		dwBoatID = m_CKitbag.GetDBParam( enumITEMDBP_INST_ID, sKbGrid );
+		pBoatToThrow = pPlayer->GetBoat( dwBoatID );
+		if( pBoatToThrow )
 		{
-			game_db.SaveBoat( *pBoat, enumSAVE_TYPE_TIMER );
+			if (!game_db.SaveBoat( *pBoatToThrow, enumSAVE_TYPE_TIMER ))
+			{
+				ToLogService("trade", LogLevel::Error, "Cmd_ThrowItem rejected: boat save failed before detach. character={}, boat_id={}", GetName(), dwBoatID);
+				return enumITEMOPT_ERROR_UNUSE;
+			}
 		}
-
-		if( !BoatClear( dwBoatID ) )
+		else
 		{
-			//SystemNotice( "%s!", pItem->szName );
 			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00008), pItem->szName.c_str() );
 			return enumITEMOPT_ERROR_UNUSE;
 		}
 	}
 
-	CCharacter	*pCCtrlCha = GetPlyCtrlCha(), *pCMainCha = GetPlyMainCha();
+	CCharacter	*pCCtrlCha = GetPlyCtrlCha();
+	if (!pCCtrlCha)
+		return enumITEMOPT_ERROR_KBLOCK;
 	SubMap	*pCMap = pCCtrlCha->GetSubMapFar();
 	if (!pCMap)
 		return enumITEMOPT_ERROR_KBLOCK;
@@ -1547,7 +2041,10 @@ Short CCharacter::Cmd_ThrowItem(Short sKbPage, Short sKbGrid, Short *psThrowNum,
 		if (*psThrowNum > sCurNum)
 			*psThrowNum = sCurNum;
 	}
+	if (pItem->sType == enumItemTypeBoat)
+		*psThrowNum = 1;
 
+	CKitbag originalBag = m_CKitbag;
 	if (bRefresh)
 		m_CKitbag.SetChangeFlag(false, sKbPage);
 	SItemGrid GridCont;
@@ -1557,7 +2054,22 @@ Short CCharacter::Cmd_ThrowItem(Short sKbPage, Short sKbGrid, Short *psThrowNum,
 		return enumITEMOPT_ERROR_NONE;
 	*psThrowNum = GridCont.sNum;
 
-	// 
+	if( pItem->sType == enumItemTypeBoat )
+	{
+		CCharacter* pDetachedBoat = pPlayer->DetachBoat(dwBoatID, true);
+		if (!pDetachedBoat)
+		{
+			m_CKitbag = originalBag;
+			if (bRefresh)
+				SynKitbagNew(enumSYN_KITBAG_THROW);
+			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00008), pItem->szName.c_str() );
+			ToLogService("trade", LogLevel::Error, "Cmd_ThrowItem boat detach failed after pop. character={}, boat_id={}", GetName(), dwBoatID);
+			return enumITEMOPT_ERROR_UNUSE;
+		}
+		pDetachedBoat->Free();
+	}
+
+	//
 	RefreshNeedItem( sItemID );
 
 	//
@@ -1565,16 +2077,13 @@ Short CCharacter::Cmd_ThrowItem(Short sKbPage, Short sKbGrid, Short *psThrowNum,
 		SynKitbagNew(enumSYN_KITBAG_THROW);
 
 	char	szPlyName[100];
-	if (IsBoat()) {
-		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", GetPlyMainCha()->GetName(), ")") < 0) szPlyName[0] = '\0';
-	} else {
-		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s", GetName()) < 0) szPlyName[0] = '\0';
-	}
+	if (!BuildCharacterLogName(this, pCMainCha, szPlyName, sizeof(szPlyName)))
+		return enumITEMOPT_ERROR_KBLOCK;
 	char	szMsg[128];
 	if (_snprintf_s(szMsg, sizeof(szMsg), _TRUNCATE, RES_STRING(GM_CHARACTERCMD_CPP_00009), pItem->szName.c_str(), GridCont.sID, GridCont.sNum) < 0) szMsg[0] = '\0';
 	ToLogService("trade", "[CHA_SYS] {} : {}", szPlyName, szMsg);
 
-	pCMap->ItemSpawn(&GridCont, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle(), 10 * 1000); // 10
+	pCMap->ItemSpawn(&GridCont, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle(), kDroppedItemProtectionMs);
 
 	LogAssets(enumLASSETS_THROW);
 
@@ -1584,18 +2093,10 @@ Short CCharacter::Cmd_ThrowItem(Short sKbPage, Short sKbGrid, Short *psThrowNum,
 // .
 Short CCharacter::Cmd_ItemSwitchPos(Short sKbPage, Short sSrcGrid, Short sSrcNum, Short sTarGrid)
 {
-	if (!GetActControl(enumACTCONTROL_ITEM_OPT))
-		return enumITEMOPT_ERROR_STATE;
-
-	if (m_CKitbag.IsLock()) // 
-		return enumITEMOPT_ERROR_KBLOCK;
-
-    if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
-        return enumITEMOPT_ERROR_KBLOCK;
-
-	//add by ALLEN 2007-10-16
-	if (GetPlyMainCha()->IsReadBook()) //
-        return enumITEMOPT_ERROR_KBLOCK;
+	CCharacter* pCMainCha = nullptr;
+	Short sStateRet = CheckCharacterItemState(this, &pCMainCha, true, true, false);
+	if (sStateRet != enumITEMOPT_SUCCESS)
+		return sStateRet;
 
 	m_CKitbag.SetChangeFlag(false, sKbPage);
 	Short	sKbOptRet = KbRegroupItem(true, true, sSrcGrid, sSrcNum, sTarGrid);
@@ -1613,25 +2114,21 @@ Short CCharacter::Cmd_ItemSwitchPos(Short sKbPage, Short sSrcGrid, Short sSrcNum
 // psThrowNum 0
 Short CCharacter::Cmd_DelItem(Short sKbPage, Short sKbGrid, dbc::Short *psThrowNum, bool bRefresh, bool bForcible)
 {
+	CCharacter *pCMainCha = nullptr;
 	if (!bForcible)
-	{	
-		//	2008-9-8	yangyinyu	add	begin!
-		//		<>	
-		if(	GetPlyMainCha()->m_CKitbag.IsLock()	)
-			return	enumITEMOPT_ERROR_KBLOCK;
-		//	2008-9-8	yangyinyu	add	end!
-
-		if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
-			return enumITEMOPT_ERROR_KBLOCK;
-
-		if (!GetActControl(enumACTCONTROL_ITEM_OPT))
-			return enumITEMOPT_ERROR_STATE;
-		//add by ALLEN 2007-10-16
-		if (GetPlyMainCha()->IsReadBook()) //
-			return enumITEMOPT_ERROR_KBLOCK;
-		if (m_CKitbag.IsLock()) // 
+	{
+		Short sStateRet = CheckCharacterItemState(this, &pCMainCha, true, true, true);
+		if (sStateRet != enumITEMOPT_SUCCESS)
+			return sStateRet;
+	}
+	else
+	{
+		pCMainCha = GetPlyMainCha();
+		if (!pCMainCha)
 			return enumITEMOPT_ERROR_KBLOCK;
 	}
+	if (!psThrowNum)
+		return enumITEMOPT_ERROR_NONE;
 
 	USHORT sItemID = m_CKitbag.GetID(sKbGrid, sKbPage);
 	USHORT sItemNum = m_CKitbag.GetNum(sKbGrid, sKbPage);
@@ -1655,14 +2152,23 @@ Short CCharacter::Cmd_DelItem(Short sKbPage, Short sKbGrid, dbc::Short *psThrowN
 	//if(pItem->sType == enumItemTypeMission)
 	//	return enumITEMOPT_ERROR_UNTHROW;
 
-	DWORD dwBoatID;
-	// 
+	DWORD dwBoatID = 0;
+	CPlayer* pPlayer = nullptr;
+	CCharacter* pBoatToDelete = nullptr;
 	if( pItem->sType == enumItemTypeBoat )
 	{
+		pPlayer = GetPlayer();
+		if (!pPlayer)
+			return enumITEMOPT_ERROR_KBLOCK;
 		dwBoatID = m_CKitbag.GetDBParam( enumITEMDBP_INST_ID, sKbGrid );
-		if( !BoatClear( dwBoatID ) )
+		if (pPlayer->GetLuanchID() == dwBoatID)
 		{
-			//SystemNotice( "%s!", pItem->szName );
+			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00010), pItem->szName.c_str() );
+			return enumITEMOPT_ERROR_UNUSE;
+		}
+		pBoatToDelete = pPlayer->GetBoat(dwBoatID);
+		if (!pBoatToDelete)
+		{
 			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00010), pItem->szName.c_str() );
 			return enumITEMOPT_ERROR_UNUSE;
 		}
@@ -1676,12 +2182,17 @@ Short CCharacter::Cmd_DelItem(Short sKbPage, Short sKbGrid, dbc::Short *psThrowN
 		if (*psThrowNum > sCurNum)
 			*psThrowNum = sCurNum;
 	}
+	if (pItem->sType == enumItemTypeBoat)
+		*psThrowNum = 1;
 
+	CKitbag originalBag = m_CKitbag;
 	if (bRefresh)
 		m_CKitbag.SetChangeFlag(false, sKbPage);
 
-	CKitbag& Bag = GetPlyMainCha()->m_CKitbag;
+	CKitbag& Bag = pCMainCha->m_CKitbag;
 	SItemGrid* pGridCont = Bag.GetGridContByID( sKbGrid );
+	if (!pGridCont)
+		return enumITEMOPT_ERROR_NONE;
 	if(	pGridCont->dwDBID )
 	{
 		//SystemNotice( "Item is bind, cannot be traded!" );
@@ -1695,24 +2206,43 @@ Short CCharacter::Cmd_DelItem(Short sKbPage, Short sKbGrid, dbc::Short *psThrowN
 		return enumITEMOPT_ERROR_NONE;
 	*psThrowNum = GridCont.sNum;
 
-	// 
+	CCharacter* pDetachedBoat = nullptr;
+	if( pItem->sType == enumItemTypeBoat )
+	{
+		pDetachedBoat = pPlayer->DetachBoat(dwBoatID, true);
+		if (!pDetachedBoat)
+		{
+			m_CKitbag = originalBag;
+			if (bRefresh)
+				SynKitbagNew(enumSYN_KITBAG_THROW);
+			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00010), pItem->szName.c_str() );
+			ToLogService("trade", LogLevel::Error, "Cmd_DelItem boat detach failed after staged pop. character={}, boat_id={}", GetName(), dwBoatID);
+			return enumITEMOPT_ERROR_UNUSE;
+		}
+		if (!PersistAssetsAndBoatFlag(*this, dwBoatID, pPlayer->GetDBChaId(), 1, "Cmd_DelItem"))
+		{
+			if (!pPlayer->AttachBoat(*pDetachedBoat, true))
+			{
+				ToLogService("errors", LogLevel::Error, "Cmd_DelItem rollback failed to reattach boat. character={}, boat_id={}", GetName(), dwBoatID);
+			}
+			m_CKitbag = originalBag;
+			if (bRefresh)
+				SynKitbagNew(enumSYN_KITBAG_THROW);
+			SystemNotice( RES_STRING(GM_CHARACTERCMD_CPP_00010), pItem->szName.c_str() );
+			return enumITEMOPT_ERROR_UNUSE;
+		}
+		pDetachedBoat->Free();
+	}
+
+	//
 	RefreshNeedItem( sItemID );
 
 	if (bRefresh)
 		SynKitbagNew(enumSYN_KITBAG_THROW);
 
-	if( pItem->sType == enumItemTypeBoat )
-	{
-		// 
-		if (SaveAssets())
-		{
-			game_db.SaveBoatTempData( dwBoatID, this->GetPlayer()->GetDBChaId(), 1 );
-		}
-	}
-
 	char	szPlyName[100];
 	if (IsBoat()) {
-		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", GetPlyMainCha()->GetName(), ")") < 0) szPlyName[0] = '\0';
+		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", pCMainCha->GetName(), ")") < 0) szPlyName[0] = '\0';
 	} else {
 		if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s", GetName()) < 0) szPlyName[0] = '\0';
 	}
@@ -1725,101 +2255,101 @@ Short CCharacter::Cmd_DelItem(Short sKbPage, Short sKbGrid, dbc::Short *psThrowN
 	return enumITEMOPT_SUCCESS;
 }
 
-Short CCharacter::Cmd_GuildBankOper(Char chSrcType, Short sSrcGridID, Short sSrcNum, Char chTarType, Short sTarGridID){
-	CKitbag	pCSrcBag, pCTarBag;
-	CCharacter	*pCMainCha = GetPlyMainCha();
+Short CCharacter::Cmd_GuildBankOper(Char chSrcType, Short sSrcGridID, Short sSrcNum, Char chTarType, Short sTarGridID)
+{
+	CCharacter* pCMainCha = GetPlyMainCha();
+	if (!pCMainCha)
+		return enumITEMOPT_ERROR_KBLOCK;
+	CPlayer* pPlayer = GetPlayer();
+	if (!pPlayer)
+		return enumITEMOPT_ERROR_KBLOCK;
+
+	if ((chSrcType != 0 && chSrcType != 1) || (chTarType != 0 && chTarType != 1) || sSrcNum <= 0)
+		return enumITEMOPT_ERROR_NONE;
+	if (chSrcType == 0 && chTarType == 0)
+		return enumITEMOPT_ERROR_NONE;
 
 	int guildID = pCMainCha->GetGuildID();
-	if (guildID == 0){
-		return enumITEMOPT_ERROR_KBLOCK; // todo, different ret code.
-	}
-	
-	int canTake = (emGldPermTakeBank&pCMainCha->guildPermission);
-	int canGive = (emGldPermDepoBank&pCMainCha->guildPermission);
-
-	if (chSrcType != 0 && canTake != emGldPermTakeBank){
+	if (guildID == 0)
 		return enumITEMOPT_ERROR_KBLOCK;
-	}
-	else if (chTarType != 0 && canGive != emGldPermDepoBank){
+
+	int canTake = (emGldPermTakeBank & pCMainCha->guildPermission);
+	int canGive = (emGldPermDepoBank & pCMainCha->guildPermission);
+
+	if (chSrcType != 0 && canTake != emGldPermTakeBank)
 		return enumITEMOPT_ERROR_KBLOCK;
-	}
-
-	if (chSrcType == 0){
-		pCSrcBag = pCMainCha->m_CKitbag;
-	}else{
-		game_db.GetGuildBank(guildID, &pCSrcBag);
-	}
-	if (chSrcType == chTarType){
-		pCTarBag = pCSrcBag;
-	}else{
-		if (chTarType == 0){
-			pCTarBag = pCMainCha->m_CKitbag;
-		}
-		else{
-			game_db.GetGuildBank(guildID, &pCTarBag); 
-		}
-	}
-
-	if (pCSrcBag.IsLock() || pCTarBag.IsLock() || pCSrcBag.IsPwdLocked() || pCMainCha->IsReadBook()){
+	if (chTarType != 0 && canGive != emGldPermDepoBank)
 		return enumITEMOPT_ERROR_KBLOCK;
+
+	CKitbag guildBank;
+	if (!game_db.GetGuildBank(guildID, &guildBank))
+		return enumITEMOPT_ERROR_NONE;
+
+	CKitbag originalMainBag = pCMainCha->m_CKitbag;
+	CKitbag srcSnapshot = (chSrcType == 0) ? pCMainCha->m_CKitbag : guildBank;
+	CKitbag tarSnapshot = (chTarType == 0) ? pCMainCha->m_CKitbag : guildBank;
+
+	if (srcSnapshot.IsLock() || tarSnapshot.IsLock() || srcSnapshot.IsPwdLocked() || pCMainCha->IsReadBook())
+		return enumITEMOPT_ERROR_KBLOCK;
+
+	srcSnapshot.SetChangeFlag(false);
+	tarSnapshot.SetChangeFlag(false);
+
+	Short sSrcItemID = srcSnapshot.GetID(sSrcGridID);
+	CItemRecord* pItem = GetItemRecordInfo(sSrcItemID);
+	if (!pItem)
+		return enumITEMOPT_ERROR_NONE;
+
+	bool addBankLog = chSrcType != chTarType;
+	CTableGuild::BankLog bankLog{};
+	if (addBankLog)
+	{
+		bankLog.time = time(0);
+		bankLog.quantity = sSrcNum;
+		bankLog.userID = static_cast<short>(pCMainCha->m_ID);
+		bankLog.type = (chTarType == 0) ? 2 : 3;
+		bankLog.parameter = static_cast<unsigned long long>(sSrcItemID);
 	}
-	//else if (!GetPlayer()->GetBankNpc()){
-	//	return enumITEMOPT_ERROR_DISTANCE;
-	//}
 
-	pCSrcBag.SetChangeFlag(false);
-	pCTarBag.SetChangeFlag(false);
-
+	Short sOpRet = enumKBACT_SUCCESS;
+	CKitbag* pGuildBankToPersist = nullptr;
 	if (chSrcType == chTarType)
 	{
-		if (chSrcType == 0)
-		{
-			if (!pCMainCha->KbRegroupItem(true, true, sSrcGridID, sSrcNum, sTarGridID) == enumKBACT_SUCCESS) 
-				return enumITEMOPT_ERROR_NONE;
-		}
-		else
-		{
-			if (!pCSrcBag.Regroup(sSrcGridID, sSrcNum, sTarGridID) == enumKBACT_SUCCESS)
-				return enumITEMOPT_ERROR_NONE;
-		}
+		if (guildBank.Regroup(sSrcGridID, sSrcNum, sTarGridID) != enumKBACT_SUCCESS)
+			return enumITEMOPT_ERROR_NONE;
+		pGuildBankToPersist = &guildBank;
 	}
 	else
 	{
-		Short	sSrcItemID = pCSrcBag.GetID(sSrcGridID);
-
-		CItemRecord* pItem = GetItemRecordInfo(sSrcItemID);
-		if (pItem == NULL)
-			return enumITEMOPT_ERROR_NONE;
-		if (chSrcType == 0 && chTarType == 1){
-			// kong@pkodev.net 09.22.2017
-			SItemGrid *pGridCont = pCSrcBag.GetGridContByID(sSrcGridID);
-			if (pGridCont->dwDBID){
+		if (chSrcType == 0 && chTarType == 1)
+		{
+			SItemGrid* pGridCont = pCMainCha->m_CKitbag.GetGridContByID(sSrcGridID);
+			if (!pGridCont)
+				return enumITEMOPT_ERROR_NONE;
+			if (pGridCont->dwDBID)
 				return enumITEMOPT_ERROR_TYPE;
-			}
-			if (auto ret = g_luaAPI.CallR<int>("OnBankItem", pCMainCha, pGridCont)) {
-				if (!ret.value())
-					return enumITEMOPT_ERROR_TYPE;
-			}
-			if (!pItem->chIsTrade || !pCSrcBag.GetGridContByID(sSrcGridID)->GetInstAttr(ITEMATTR_TRADABLE)){
+			if (!g_luaAPI.HasFunction("OnBankItem"))
 				return enumITEMOPT_ERROR_TYPE;
-			}
+			auto ret = g_luaAPI.CallR<int>("OnBankItem", pCMainCha, pGridCont);
+			if (!ret.value_or(0))
+				return enumITEMOPT_ERROR_TYPE;
+			if (!pItem->chIsTrade || !pGridCont->GetInstAttr(ITEMATTR_TRADABLE))
+				return enumITEMOPT_ERROR_TYPE;
 		}
 
-		Short	sLeftNum;
-		Short	sOpRet;
-		SItemGrid	SPopItem;
+		SItemGrid SPopItem;
 		SPopItem.sNum = sSrcNum;
 		if (chSrcType == 0)
 			sOpRet = pCMainCha->KbPopItem(true, true, &SPopItem, sSrcGridID);
 		else
-			sOpRet = pCSrcBag.Pop(&SPopItem, sSrcGridID);
+			sOpRet = guildBank.Pop(&SPopItem, sSrcGridID);
 		if (sOpRet != enumKBACT_SUCCESS)
 			return enumITEMOPT_ERROR_NONE;
+
 		if (chTarType == 0)
 			sOpRet = pCMainCha->KbPushItem(true, true, &SPopItem, sTarGridID);
 		else
-			sOpRet = pCTarBag.Push(&SPopItem, sTarGridID);
-		sLeftNum = sSrcNum - SPopItem.sNum;
+			sOpRet = guildBank.Push(&SPopItem, sTarGridID);
 		if (sOpRet != enumKBACT_SUCCESS)
 		{
 			if (sOpRet == enumKBACT_ERROR_FULL)
@@ -1827,7 +2357,7 @@ Short CCharacter::Cmd_GuildBankOper(Char chSrcType, Short sSrcGridID, Short sSrc
 				if (chSrcType == 0)
 					pCMainCha->KbPushItem(true, true, &SPopItem, sSrcGridID);
 				else
-					pCSrcBag.Push(&SPopItem, sSrcGridID);
+					guildBank.Push(&SPopItem, sSrcGridID);
 			}
 			else
 			{
@@ -1835,37 +2365,30 @@ Short CCharacter::Cmd_GuildBankOper(Char chSrcType, Short sSrcGridID, Short sSrc
 				if (chSrcType == 0)
 					pCMainCha->KbPushItem(true, true, &SPopItem, sSrcGridID);
 				else
-					pCSrcBag.Push(&SPopItem, sSrcGridID);
+					guildBank.Push(&SPopItem, sSrcGridID);
 				return enumITEMOPT_ERROR_NONE;
 			}
 		}
+		pGuildBankToPersist = &guildBank;
 	}
 
-	if (chSrcType == 0)
-		SynKitbagNew(enumSYN_KITBAG_BANK);
-	else
+	if (!pGuildBankToPersist || !game_db.UpdateGuildBankAndAppendLog(guildID, pGuildBankToPersist, addBankLog ? &bankLog : nullptr))
 	{
-		GetPlayer()->SynGuildBank(&pCSrcBag, enumSYN_KITBAG_BANK);
-		GetPlayer()->SetBankSaveFlag(0);
-	}
-	if (chSrcType != chTarType)
-	{
-		if (chTarType == 0)
-			SynKitbagNew(enumSYN_KITBAG_BANK);
-		else
+		if (chSrcType == 0 || chTarType == 0)
 		{
-			GetPlayer()->SynGuildBank(&pCTarBag, enumSYN_KITBAG_BANK);
-			GetPlayer()->SetBankSaveFlag(0);
+			pCMainCha->m_CKitbag = originalMainBag;
+			SynKitbagNew(enumSYN_KITBAG_BANK);
 		}
+		ToLogService("trade", LogLevel::Error, "Guild bank item operation rolled back after persistence failure. cha={}, guild_id={}, src_type={}, tar_type={}, item_id={}, num={}",
+			GetName(), guildID, static_cast<int>(chSrcType), static_cast<int>(chTarType), static_cast<int>(sSrcItemID), static_cast<int>(sSrcNum));
+		return enumITEMOPT_ERROR_NONE;
 	}
 
-	if (chSrcType != 0){
-		game_db.UpdateGuildBank(guildID, &pCSrcBag);
-	}
-	else{
-		game_db.UpdateGuildBank(guildID, &pCTarBag);
-	}
-	
+	if (chSrcType == 0 || chTarType == 0)
+		SynKitbagNew(enumSYN_KITBAG_BANK);
+	pPlayer->SynGuildBank(pGuildBankToPersist, enumSYN_KITBAG_BANK);
+	pPlayer->SetBankSaveFlag(0);
+
 	auto WtPk = net::msg::serialize(net::msg::MmUpdateGuildBankMessage{
 		static_cast<int64_t>(guildID)
 	});
@@ -1877,12 +2400,24 @@ Short CCharacter::Cmd_GuildBankOper(Char chSrcType, Short sSrcGridID, Short sSrc
 // ..
 Short CCharacter::Cmd_BankOper(Char chSrcType, Short sSrcGridID, Short sSrcNum, Char chTarType, Short sTarGridID)
 {
-	CKitbag	*pCSrcBag, *pCTarBag;
 	CCharacter	*pCMainCha = GetPlyMainCha();
+	if (!pCMainCha)
+		return enumITEMOPT_ERROR_KBLOCK;
+	CPlayer* pPlayer = GetPlayer();
+	if (!pPlayer)
+		return enumITEMOPT_ERROR_KBLOCK;
+	if ((chSrcType != 0 && chSrcType != 1) || (chTarType != 0 && chTarType != 1) || sSrcNum < 0)
+		return enumITEMOPT_ERROR_NONE;
+
+	CKitbag* pBank = pPlayer->GetBank();
+	if (!pBank)
+		return enumITEMOPT_ERROR_KBLOCK;
+
+	CKitbag	*pCSrcBag = NULL, *pCTarBag = NULL;
 	if (chSrcType == 0)
 		pCSrcBag = &pCMainCha->m_CKitbag;
 	else
-		pCSrcBag = GetPlayer()->GetBank();
+		pCSrcBag = pBank;
 	if (chSrcType == chTarType)
 		pCTarBag = pCSrcBag;
 	else
@@ -1890,8 +2425,11 @@ Short CCharacter::Cmd_BankOper(Char chSrcType, Short sSrcGridID, Short sSrcNum, 
 		if (chTarType == 0)
 			pCTarBag = &pCMainCha->m_CKitbag;
 		else
-			pCTarBag = GetPlayer()->GetBank();
+			pCTarBag = pBank;
 	}
+	if (!pCSrcBag || !pCTarBag)
+		return enumITEMOPT_ERROR_KBLOCK;
+
 	if (pCSrcBag->IsLock() || pCTarBag->IsLock()) // 
 		return enumITEMOPT_ERROR_KBLOCK;
 
@@ -1902,80 +2440,75 @@ Short CCharacter::Cmd_BankOper(Char chSrcType, Short sSrcGridID, Short sSrcNum, 
         return enumITEMOPT_ERROR_KBLOCK;
 
 	// 
-	if (!GetPlayer()->GetBankNpc())
+	if (!pPlayer->GetBankNpc())
 		return enumITEMOPT_ERROR_DISTANCE;
 
-	pCSrcBag->SetChangeFlag(false);
-	pCTarBag->SetChangeFlag(false);
-
-	if (pCSrcBag == pCTarBag) // 
+	if (chSrcType == 0 && chTarType == 1)
 	{
-		if (pCSrcBag == &pCMainCha->m_CKitbag)
-		{
-			if (!pCMainCha->KbRegroupItem(true, true, sSrcGridID, sSrcNum, sTarGridID) == enumKBACT_SUCCESS) // 
-				return enumITEMOPT_ERROR_NONE;
-		}
-		else
-		{
-			if (!pCSrcBag->Regroup(sSrcGridID, sSrcNum, sTarGridID) == enumKBACT_SUCCESS) // 
-				return enumITEMOPT_ERROR_NONE;
-		}
+		SItemGrid *pGridCont = pCSrcBag->GetGridContByID(sSrcGridID);
+		if (!pGridCont)
+			return enumITEMOPT_ERROR_NONE;
+		if (!GetItemRecordInfo(pGridCont->sID))
+			return enumITEMOPT_ERROR_NONE;
+		if (!g_luaAPI.HasFunction("OnBankItem"))
+			return enumITEMOPT_ERROR_TYPE;
+		auto ret = g_luaAPI.CallR<int>("OnBankItem", pCMainCha, pGridCont);
+		if (!ret.value_or(0))
+			return enumITEMOPT_ERROR_TYPE;
 	}
-	else
-	{
-		Short	sSrcItemID = pCSrcBag->GetID(sSrcGridID);
 
-		CItemRecord* pItem = GetItemRecordInfo(sSrcItemID);
+	const bool bTouchesBank = (chSrcType != 0 || chTarType != 0);
+	const bool bOriginalBankWillSave = pPlayer->BankWillSave(0);
+	CKitbag originalMainBag = pCMainCha->m_CKitbag;
+	CKitbag originalBank = *pBank;
+	CKitbag stagedMainBag = originalMainBag;
+	CKitbag stagedBank = originalBank;
+	CKitbag* pStagedSrcBag = (chSrcType == 0) ? &stagedMainBag : &stagedBank;
+	CKitbag* pStagedTarBag = (chTarType == 0) ? &stagedMainBag : &stagedBank;
+	if (chSrcType == chTarType)
+		pStagedTarBag = pStagedSrcBag;
+
+	pStagedSrcBag->SetChangeFlag(false);
+	pStagedTarBag->SetChangeFlag(false);
+
+	Short sSrcItemID = pStagedSrcBag->GetID(sSrcGridID);
+	CItemRecord* pItem = nullptr;
+	if (pStagedSrcBag != pStagedTarBag)
+	{
+		pItem = GetItemRecordInfo(sSrcItemID);
 		if(pItem == NULL)
 			return enumITEMOPT_ERROR_NONE;
-		if (chSrcType == 0 && chTarType == 1) // 
+	}
+
+	Short sMovedNum = 0;
+	const Short sStageRet = StageKitbagTransfer(pCMainCha, *pStagedSrcBag, *pStagedTarBag,
+		chTarType == 0, sSrcGridID, sSrcNum, sTarGridID, sMovedNum);
+	if (sStageRet != enumKBACT_SUCCESS)
+		return KitbagActionToItemOpt(sStageRet);
+
+	pCMainCha->m_CKitbag = stagedMainBag;
+	*pBank = stagedBank;
+	if (bTouchesBank)
+	{
+		pPlayer->SetBankSaveFlag(0);
+		if (!game_db.SavePlayer(pPlayer, enumSAVE_TYPE_TRADE))
 		{
-			//if(pItem->sType == enumItemTypeBoat || pItem->sType == enumItemTypeTrade || pItem->sType == enumItemTypeBravery) // d?3h?hj??3A?hj???????h
-				//return enumITEMOPT_ERROR_TYPE;
-
-			// kong@pkodev.net 09.22.2017
-			SItemGrid *pGridCont = pCSrcBag->GetGridContByID(sSrcGridID);
-			if (auto ret = g_luaAPI.CallR<int>("OnBankItem", pCMainCha, pGridCont)) {
-				if (!ret.value())
-					return enumITEMOPT_ERROR_TYPE;
-			}
-		}
-
-		Short	sLeftNum;
-		Short	sOpRet;
-		SItemGrid	SPopItem;
-		SPopItem.sNum = sSrcNum;
-		if (pCSrcBag == &pCMainCha->m_CKitbag)
-			sOpRet = pCMainCha->KbPopItem(true, true, &SPopItem, sSrcGridID);
-		else
-			sOpRet = pCSrcBag->Pop(&SPopItem, sSrcGridID);
-		if (sOpRet != enumKBACT_SUCCESS)
+			pCMainCha->m_CKitbag = originalMainBag;
+			*pBank = originalBank;
+			pPlayer->SetBankSaveFlag(0, bOriginalBankWillSave);
+			SynKitbagNew(enumSYN_KITBAG_BANK);
+			pPlayer->SynBank(0, enumSYN_KITBAG_BANK);
+			ToLogService("trade", LogLevel::Error,
+				"Bank item operation rolled back after SavePlayer failure. cha={}, src_type={}, tar_type={}, src_grid={}, tar_grid={}, item_id={}, num={}",
+				GetName(), static_cast<int>(chSrcType), static_cast<int>(chTarType),
+				static_cast<int>(sSrcGridID), static_cast<int>(sTarGridID),
+				static_cast<int>(sSrcItemID), static_cast<int>(sMovedNum));
 			return enumITEMOPT_ERROR_NONE;
-		if (pCTarBag == &pCMainCha->m_CKitbag)
-			sOpRet = pCMainCha->KbPushItem(true, true, &SPopItem, sTarGridID);
-		else
-			sOpRet = pCTarBag->Push(&SPopItem, sTarGridID);
-		sLeftNum = sSrcNum - SPopItem.sNum;
-		if (sOpRet != enumKBACT_SUCCESS)
-		{
-			if (sOpRet == enumKBACT_ERROR_FULL)
-			{
-				if (pCSrcBag == &pCMainCha->m_CKitbag)
-					pCMainCha->KbPushItem(true, true, &SPopItem, sSrcGridID);
-				else
-					pCSrcBag->Push(&SPopItem, sSrcGridID);
-			}
-			else
-			{
-				SPopItem.sNum = sSrcNum;
-				if (pCSrcBag == &pCMainCha->m_CKitbag)
-					pCMainCha->KbPushItem(true, true, &SPopItem, sSrcGridID);
-				else
-					pCSrcBag->Push(&SPopItem, sSrcGridID);
-				return enumITEMOPT_ERROR_NONE;
-			}
 		}
+	}
 
+	if (pItem)
+	{
 		char	szPlyName[100];
 		if (IsBoat()) {
 			if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s%s%s%s", GetName(), "(", pCMainCha->GetName(), ")") < 0) szPlyName[0] = '\0';
@@ -1983,39 +2516,25 @@ Short CCharacter::Cmd_BankOper(Char chSrcType, Short sSrcGridID, Short sSrcNum, 
 			if (_snprintf_s(szPlyName, sizeof(szPlyName), _TRUNCATE, "%s", GetName()) < 0) szPlyName[0] = '\0';
 		}
 		char	szMsg[128];
-		if (_snprintf_s(szMsg, sizeof(szMsg), _TRUNCATE, RES_STRING(GM_CHARACTERCMD_CPP_00012), chSrcType == 0 ? RES_STRING(GM_CHARACTERCMD_CPP_00013) : RES_STRING(GM_CHARACTERCMD_CPP_00014), chTarType == 0 ? RES_STRING(GM_CHARACTERCMD_CPP_00013) : RES_STRING(GM_CHARACTERCMD_CPP_00014), pItem->szName.c_str(), sSrcItemID, sLeftNum) < 0) szMsg[0] = '\0';
+		if (_snprintf_s(szMsg, sizeof(szMsg), _TRUNCATE, RES_STRING(GM_CHARACTERCMD_CPP_00012), chSrcType == 0 ? RES_STRING(GM_CHARACTERCMD_CPP_00013) : RES_STRING(GM_CHARACTERCMD_CPP_00014), chTarType == 0 ? RES_STRING(GM_CHARACTERCMD_CPP_00013) : RES_STRING(GM_CHARACTERCMD_CPP_00014), pItem->szName.c_str(), sSrcItemID, sMovedNum) < 0) szMsg[0] = '\0';
 		ToLogService("trade", "[CHA_BANK] {} : {}", szPlyName, szMsg);
 	}
 
-	if (chSrcType == 0)
+	if (chSrcType == 0 || chTarType == 0)
 		SynKitbagNew(enumSYN_KITBAG_BANK);
-	else
-	{
-		GetPlayer()->SynBank(0, enumSYN_KITBAG_BANK);
-		GetPlayer()->SetBankSaveFlag(0);
-	}
-	if (chSrcType != chTarType)
-	{
-		if (chTarType == 0)
-			SynKitbagNew(enumSYN_KITBAG_BANK);
-		else
-		{
-			GetPlayer()->SynBank(0, enumSYN_KITBAG_BANK);
-			GetPlayer()->SetBankSaveFlag(0);
-		}
-	}
+	if (bTouchesBank)
+		pPlayer->SynBank(0, enumSYN_KITBAG_BANK);
 
 	return enumITEMOPT_SUCCESS;
 }
 
 void CCharacter::Cmd_ReassignAttr(const net::msg::CmSynAttrMessage& msg)
 {
-	m_CChaAttr.ResetChangeFlag();
-	SetBoatAttrChangeFlag(false);
-
-	const char chAttrNum = static_cast<char>(msg.attrs.size());
-	if (chAttrNum <= 0 || chAttrNum > 6)
+	const size_t attrNum = msg.attrs.size();
+	if (attrNum == 0 || attrNum > 6)
 	{
+		ToLogService("errors", LogLevel::Error, "Cmd_ReassignAttr rejected: invalid attr count. cha_id={}, attr_count={}",
+			GetID(), attrNum);
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00015));
 		return;
 	}
@@ -2031,30 +2550,50 @@ void CCharacter::Cmd_ReassignAttr(const net::msg::CmSynAttrMessage& msg)
 		(long)m_CChaAttr.GetAttrMaxVal(ATTR_BLUK) - (long)m_CChaAttr.GetAttr(ATTR_BLUK)
 	};
 	Long	lAttrPoint = 0;
-	bool	bSetCorrect = true;
+	bool	bSeenAttr[ATTR_LUK - ATTR_STR + 1] = {false};
 	Short	sAttrID{}, sAttrOppID{};
-	for (char i = 0; i < chAttrNum; i++)
+	for (size_t i = 0; i < attrNum; i++)
 	{
 		sAttrID = static_cast<Short>(msg.attrs[i].attrId);
 		if (sAttrID < ATTR_STR || sAttrID > ATTR_LUK)
-			continue;
+		{
+			ToLogService("errors", LogLevel::Error, "Cmd_ReassignAttr rejected: invalid attr id. cha_id={}, attr_index={}, attr_id={}",
+				GetID(), i, static_cast<int>(msg.attrs[i].attrId));
+			SystemNotice("wrong attribute assignment scheme");
+			return;
+		}
 		sAttrOppID = sAttrID - ATTR_STR;
+		if (bSeenAttr[sAttrOppID])
+		{
+			ToLogService("errors", LogLevel::Error, "Cmd_ReassignAttr rejected: duplicate attr id. cha_id={}, attr_index={}, attr_id={}",
+				GetID(), i, static_cast<int>(sAttrID));
+			SystemNotice("wrong attribute assignment scheme");
+			return;
+		}
+		bSeenAttr[sAttrOppID] = true;
 		lBaseAttr[sAttrOppID] = static_cast<Long>(msg.attrs[i].value);
 		if (lBaseAttr[sAttrOppID] < 0) // 0
 		{
-			bSetCorrect = false;
-			break;
+			ToLogService("errors", LogLevel::Error, "Cmd_ReassignAttr rejected: negative attr value. cha_id={}, attr_index={}, attr_id={}, value={}",
+				GetID(), i, static_cast<int>(sAttrID), lBaseAttr[sAttrOppID]);
+			SystemNotice("wrong attribute assignment scheme");
+			return;
 		}
 		if (lBaseAttr[sAttrOppID] > lBaseAttrBalanceVal[sAttrOppID]) // 
 			lBaseAttr[sAttrOppID] = lBaseAttrBalanceVal[sAttrOppID];
 
 		lAttrPoint += lBaseAttr[sAttrOppID];
 	}
-	if (!bSetCorrect || lAttrPoint > m_CChaAttr.GetAttr(ATTR_AP))
+	if (lAttrPoint > m_CChaAttr.GetAttr(ATTR_AP))
 	{
+		ToLogService("errors", LogLevel::Error, "Cmd_ReassignAttr rejected: insufficient AP. cha_id={}, required={}, available={}",
+			GetID(), lAttrPoint, m_CChaAttr.GetAttr(ATTR_AP));
 		SystemNotice("wrong attribute assignment scheme");
 		return;
 	}
+
+	m_CChaAttr.ResetChangeFlag();
+	SetBoatAttrChangeFlag(false);
 
 	setAttr(ATTR_AP, m_CChaAttr.GetAttr(ATTR_AP) - lAttrPoint);
 	for (short i = ATTR_BSTR; i <= ATTR_BLUK; i++)
@@ -2065,11 +2604,7 @@ void CCharacter::Cmd_ReassignAttr(const net::msg::CmSynAttrMessage& msg)
 		}
 	}
 	g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
-	if (GetPlayer())
-	{
-		GetPlayer()->RefreshBoatAttr();
-		SyncBoatAttr(enumATTRSYN_REASSIGN);
-	}
+	RefreshBoatAttrsIfPlayer(this, enumATTRSYN_REASSIGN);
 
 	SynAttr(enumATTRSYN_REASSIGN);
 }
@@ -2082,30 +2617,31 @@ void CCharacter::Cmd_ReassignAttr(const net::msg::CmSynAttrMessage& msg)
 // bForcible
 Short CCharacter::Cmd_RemoveItem(Long lItemID, Long lItemNum, Char chFromType, Short sFromID, Char chToType, Short sToID, bool bRefresh, bool bForcible)
 {
-    
-    
+	CCharacter* pCMainCha = nullptr;
 	if (!bForcible)
-	{	
-		//	2008-9-8	yangyinyu	add	begin!
-		//		<>	
-		if(	GetPlyMainCha()->m_CKitbag.IsLock()	)
-			return	enumITEMOPT_ERROR_KBLOCK;
-		//	2008-9-8	yangyinyu	add	end!
-
-		if (GetPlyMainCha()->m_CKitbag.IsPwdLocked()) //
-			 return enumITEMOPT_ERROR_KBLOCK;
-
-		//add by ALLEN 2007-10-16
-		if (GetPlyMainCha()->IsReadBook()) //
-        return enumITEMOPT_ERROR_KBLOCK;
-
-		if (!GetActControl(enumACTCONTROL_ITEM_OPT))
-			return enumITEMOPT_ERROR_STATE;
-		if (m_CKitbag.IsLock()) // 
+	{
+		Short sStateRet = CheckCharacterItemState(this, &pCMainCha, true, true, true);
+		if (sStateRet != enumITEMOPT_SUCCESS)
+			return sStateRet;
+	}
+	else
+	{
+		pCMainCha = GetPlyMainCha();
+		if (!pCMainCha)
 			return enumITEMOPT_ERROR_KBLOCK;
+	}
+	if (lItemNum < 0 || lItemNum > kMaxItemStackSize)
+		return enumITEMOPT_ERROR_NONE;
+	if ((chFromType != 0 && chFromType != 1 && chFromType != 2) ||
+		(chToType != 0 && chToType != 1 && chToType != 2))
+	{
+		ToLogService("trade", LogLevel::Error, "Cmd_RemoveItem rejected invalid route. cha={}, item_id={}, item_num={}, from_type={}, to_type={}, forcible={}",
+			GetName(), lItemID, lItemNum, static_cast<int>(chFromType), static_cast<int>(chToType), bForcible ? 1 : 0);
+		return enumITEMOPT_ERROR_NONE;
 	}
 
 	bool	bEquipChange = false;
+	bool	bAnyItemRemoved = false;
 
 	if (bRefresh)
 	{
@@ -2139,6 +2675,7 @@ Short CCharacter::Cmd_RemoveItem(Long lItemID, Long lItemNum, Char chFromType, S
 			sOptRet = Cmd_UnfixItem((Char)sFromID, &sOptNum, chToType, lParam1, lParam2, true, false, bForcible);
 			if (sOptRet == enumITEMOPT_SUCCESS)
 			{
+				bAnyItemRemoved = true;
 				bEquipChange = true;
 				if (lItemNum != 0)
 				{
@@ -2160,6 +2697,7 @@ Short CCharacter::Cmd_RemoveItem(Long lItemID, Long lItemNum, Char chFromType, S
 					sOptRet = Cmd_UnfixItem(i, &sOptNum, chToType, lParam1, lParam2, true, false, bForcible);
 					if (sOptRet == enumITEMOPT_SUCCESS)
 					{
+						bAnyItemRemoved = true;
 						bEquipChange = true;
 						if (lItemNum != 0)
 						{
@@ -2188,6 +2726,7 @@ Short CCharacter::Cmd_RemoveItem(Long lItemID, Long lItemNum, Char chFromType, S
 				sOptRet = Cmd_DelItem(0, sFromID, &sOptNum, false, bForcible);
 			if (sOptRet == enumITEMOPT_SUCCESS)
 			{
+				bAnyItemRemoved = true;
 				if (lItemNum != 0)
 				{
 					if (lItemNum > sOptNum)
@@ -2219,6 +2758,7 @@ Short CCharacter::Cmd_RemoveItem(Long lItemID, Long lItemNum, Char chFromType, S
 							sOptRet = Cmd_DelItem(0, sPosID, &sOptNum, false, bForcible);
 						if (sOptRet == enumITEMOPT_SUCCESS)
 						{
+							bAnyItemRemoved = true;
 							if (lItemNum != 0)
 							{
 								if (lItemNum > sOptNum)
@@ -2234,13 +2774,19 @@ Short CCharacter::Cmd_RemoveItem(Long lItemID, Long lItemNum, Char chFromType, S
 	}
 
 ItemRemoveEnd:
+	if (!bAnyItemRemoved)
+		return sOptRet == enumITEMOPT_SUCCESS ? enumITEMOPT_ERROR_NONE : sOptRet;
+
 	if (bRefresh)
 	{
 		if (bEquipChange)
 		{
-			GetPlyMainCha()->m_CSkillBag.SetChangeFlag(false);
-			GetPlyCtrlCha()->SkillRefresh(); // 
-			GetPlyMainCha()->SynSkillBag(enumSYN_SKILLBAG_MODI);
+			CCharacter* pCCtrlCha = GetPlyCtrlCha();
+			if (!pCCtrlCha)
+				return enumITEMOPT_ERROR_KBLOCK;
+			pCMainCha->m_CSkillBag.SetChangeFlag(false);
+			pCCtrlCha->SkillRefresh(); // 
+			pCMainCha->SynSkillBag(enumSYN_SKILLBAG_MODI);
 
 			// 
 			SynSkillStateToEyeshot();
@@ -2253,11 +2799,7 @@ ItemRemoveEnd:
 
 			// 
 			g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
-			if (GetPlayer())
-			{
-				GetPlayer()->RefreshBoatAttr();
-				SyncBoatAttr(enumATTRSYN_ITEM_EQUIP);
-			}
+			RefreshBoatAttrsIfPlayer(this, enumATTRSYN_ITEM_EQUIP);
 			SynAttrToSelf(enumATTRSYN_ITEM_EQUIP);
 		}
 		// 
@@ -2314,7 +2856,7 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 		return;
 	}
 
-	if (!IsRangePoint(pCTarCha->GetPos(), 6 * 100))
+	if (!IsRangePoint(pCTarCha->GetPos(), kFightAskDistance))
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00022));
@@ -2379,6 +2921,8 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 
 	// :            
 	auto addPlayer = [&](CCharacter* pCha) {
+		if (!pCha)
+			return;
 		net::msg::TeamFightPlayerEntry entry;
 		entry.name = pCha->GetName();
 		entry.lv = static_cast<int64_t>((Char)pCha->getAttr(ATTR_LV));
@@ -2391,11 +2935,22 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 	};
 
 	Char	chObjStart = 2;
+	const int nMaxChallengeObj = MAX_TEAM_MEMBER * 2;
+	auto getChallengeObjCount = [&]() -> int {
+		return (static_cast<int>(chObjStart) - 2) / 2;
+	};
+	auto appendChallengeObj = [&](CPlayer* pObjPly) -> bool {
+		if (!pObjPly || getChallengeObjCount() >= nMaxChallengeObj)
+			return false;
+		if (!pCPly->SetChallengeParam(chObjStart++, pObjPly->GetID()))
+			return false;
+		return pCPly->SetChallengeParam(chObjStart++, pObjPly->GetHandle());
+	};
 	//  
 	Char	chSrcObjNum = 0;
 	pCPly->SetChallengeType(chType);
-	pCPly->SetChallengeParam(chObjStart++, pCPly->GetID());
-	pCPly->SetChallengeParam(chObjStart++, pCPly->GetHandle());
+	if (!appendChallengeObj(pCPly))
+		return;
 	pCPly->StartChallengeTimer();
 	addPlayer(this);
 	chSrcObjNum++;
@@ -2407,6 +2962,8 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 		while (pCTeamMem = pCPly->GetNextTeamPly())
 		{
 			pCTeamCha = pCTeamMem->GetCtrlCha();
+			if (!pCTeamCha)
+				continue;
 			if (pCTeamMem->HasChallengeObj())
 			{
 				//pCTeamCha->SystemNotice("!");
@@ -2424,6 +2981,10 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 				if (!ret.value())
 					continue;
 			}
+			if (getChallengeObjCount() >= nMaxChallengeObj - 1)
+				break;
+			if (!appendChallengeObj(pCTeamMem))
+				break;
 
 			pCTeamMem->SetChallengeType(chType);
 			pCTeamMem->SetChallengeParam(0, 1);
@@ -2432,9 +2993,6 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 			pCTeamMem->StartChallengeTimer();
 			addPlayer(pCTeamCha);
 			chSrcObjNum++;
-
-			pCPly->SetChallengeParam(chObjStart++, pCTeamMem->GetID());
-			pCPly->SetChallengeParam(chObjStart++, pCTeamMem->GetHandle());
 		}
 	}
 
@@ -2455,6 +3013,8 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 		while (pCTeamMem = pCTarPly->GetNextTeamPly())
 		{
 			pCTeamCha = pCTeamMem->GetCtrlCha();
+			if (!pCTeamCha)
+				continue;
 			if (pCTeamMem->HasChallengeObj())
 			{
 				//pCTeamCha->SystemNotice("!");
@@ -2472,6 +3032,10 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 				if (!ret.value())
 					continue;
 			}
+			if (getChallengeObjCount() >= nMaxChallengeObj - 1)
+				break;
+			if (!appendChallengeObj(pCTeamMem))
+				break;
 
 			pCTeamMem->SetChallengeType(chType);
 			pCTeamMem->SetChallengeParam(0, 1);
@@ -2480,13 +3044,10 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 			pCTeamMem->StartChallengeTimer();
 			addPlayer(pCTeamCha);
 			chTarObjNum++;
-
-			pCPly->SetChallengeParam(chObjStart++, pCTeamMem->GetID());
-			pCPly->SetChallengeParam(chObjStart++, pCTeamMem->GetHandle());
 		}
 	}
-	pCPly->SetChallengeParam(chObjStart++, pCTarPly->GetID());
-	pCPly->SetChallengeParam(chObjStart++, pCTarPly->GetHandle());
+	if (!appendChallengeObj(pCTarPly))
+		return;
 
 	// :    count-first
 	fightMsg.srcCount = chSrcObjNum;
@@ -2508,6 +3069,8 @@ void CCharacter::Cmd_FightAsk(dbc::Char chType, dbc::Long lTarID, dbc::Long lTar
 void CCharacter::Cmd_FightAnswer(bool bFight)
 {
 	CPlayer	*pCPly = GetPlayer();
+	if (!pCPly)
+		return;
 	if (!pCPly->HasChallengeObj())
 	{
 		//SystemNotice("!");
@@ -2528,8 +3091,19 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00031));
 		return;
 	}
-	Char	chObjNum = (Char)pCSrcPly->GetChallengeParam(0);
-	pCTarPly = g_pGameApp->IsValidPlayer(pCSrcPly->GetChallengeParam(2 + (chObjNum -1) * 2), pCSrcPly->GetChallengeParam(2 + (chObjNum -1) * 2 + 1));
+	CCharacter* pCSrcCtrlCha = pCSrcPly->GetCtrlCha();
+	if (!pCSrcCtrlCha)
+		return;
+
+	const int nMaxFightEntrants = MAX_TEAM_MEMBER * 2;
+	int nChallengeCount = static_cast<int>(pCSrcPly->GetChallengeParam(0));
+	if (nChallengeCount <= 0 || nChallengeCount > nMaxFightEntrants)
+	{
+		pCSrcPly->ClearChallengeObj();
+		return;
+	}
+
+	pCTarPly = g_pGameApp->IsValidPlayer(pCSrcPly->GetChallengeParam(2 + (nChallengeCount - 1) * 2), pCSrcPly->GetChallengeParam(2 + (nChallengeCount - 1) * 2 + 1));
 	if (!pCTarPly || !pCTarPly->HasChallengeObj())
 	{
 		//SystemNotice("!");
@@ -2539,10 +3113,7 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 
 	// 
 	bool	bHasPly = false;
-	Char	chLoop = (Char)pCSrcPly->GetChallengeParam(0);
-	if (chLoop > MAX_TEAM_MEMBER * 2)
-		chLoop = MAX_TEAM_MEMBER * 2;
-	for (Char i = 0; i < chLoop; i++)
+	for (int i = 0; i < nChallengeCount; i++)
 	{
 		if (pCSrcPly->GetChallengeParam(i * 2 + 2) == pCPly->GetID() && pCSrcPly->GetChallengeParam(i * 2 + 2 + 1) == pCPly->GetHandle())
 			bHasPly = true;
@@ -2561,7 +3132,7 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 		strNoti += RES_STRING(GM_CHARACTERCMD_CPP_00033);
 		//  :    PK-
 		auto WtPk = net::msg::serialize(net::msg::McSysInfoMessage{ strNoti });
-		pCSrcPly->GetCtrlCha()->ReflectINFof(this, WtPk);
+		pCSrcCtrlCha->ReflectINFof(this, WtPk);
 		if (lFightType == enumFIGHT_TEAM)
 		{
 			SENDTOCLIENT2(WtPk, pCPly->GetTeamMemberCnt(), pCPly->_Team);
@@ -2582,7 +3153,7 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 		std::string	strNoti = RES_STRING(GM_CHARACTERCMD_CPP_00034);
 		//  : PK-  
 		auto WtPk = net::msg::serialize(net::msg::McSysInfoMessage{ strNoti });
-		pCSrcPly->GetCtrlCha()->ReflectINFof(this, WtPk);
+		pCSrcCtrlCha->ReflectINFof(this, WtPk);
 		if (lFightType == enumFIGHT_TEAM)
 		{
 			SENDTOCLIENT2(WtPk, pCPly->GetTeamMemberCnt(), pCPly->_Team);
@@ -2603,7 +3174,7 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 		//  :   
 		auto WtPk = net::msg::serialize(net::msg::McSysInfoMessage{ strNoti });
 		ReflectINFof(this, WtPk);
-		pCSrcPly->GetCtrlCha()->ReflectINFof(this, WtPk);
+		pCSrcCtrlCha->ReflectINFof(this, WtPk);
 		if (lFightType == enumFIGHT_TEAM)
 		{
 			SENDTOCLIENT2(WtPk, pCPly->GetTeamMemberCnt(), pCPly->_Team);
@@ -2613,14 +3184,14 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 		pCSrcPly->ClearChallengeObj();
 		return;
 	}
-	if (!pCMCpyCell->HasFreePlyCount((Short)pCSrcPly->GetChallengeParam(0))) // 
+	if (!pCMCpyCell->HasFreePlyCount(static_cast<Short>(nChallengeCount))) // 
 	{
 		//std::string	strNoti = "!";
 		std::string	strNoti = RES_STRING(GM_CHARACTERCMD_CPP_00036);
 		//  :  
 		auto WtPk = net::msg::serialize(net::msg::McSysInfoMessage{ strNoti });
 		ReflectINFof(this, WtPk);
-		pCSrcPly->GetCtrlCha()->ReflectINFof(this, WtPk);
+		pCSrcCtrlCha->ReflectINFof(this, WtPk);
 		if (lFightType == enumFIGHT_TEAM)
 		{
 			SENDTOCLIENT2(WtPk, pCPly->GetTeamMemberCnt(), pCPly->_Team);
@@ -2646,19 +3217,20 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 	strScript2 += pCTeamFightEntry->GetTMapName();
 
 	bool	bSide1 = false, bSide2 = false;
-	CCharacter	*pCEnterCha[MAX_TEAM_MEMBER * 2];
-	Long	lEnterChaNum = 0;
+	std::vector<CCharacter*> enterChas;
+	enterChas.reserve(nChallengeCount);
 	pCSrcPly->ClearChallengeObj();
-	for (Char i = 0; i < chLoop; i++)
+	for (int i = 0; i < nChallengeCount; i++)
 	{
 		pCFightMem = g_pGameApp->IsValidPlayer(pCSrcPly->GetChallengeParam(i * 2 + 2), pCSrcPly->GetChallengeParam(i * 2 + 2 + 1));
 		if (!pCFightMem)
 			continue;
 		pCFightCha = pCFightMem->GetCtrlCha();
-		if (!pCFightCha->IsLiveing())
+		if (!pCFightCha || !pCFightCha->IsLiveing())
 		{
 			//pCFightCha->SystemNotice("PK");
-			pCFightCha->SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00037));
+			if (pCFightCha)
+				pCFightCha->SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00037));
 			continue;
 		}
 		if (!pCFightCha->GetSubMap() || !(pCFightCha->GetSubMap()->GetAreaAttr(pCFightCha->GetPos()) & enumAREA_TYPE_FIGHT_ASK))
@@ -2699,38 +3271,39 @@ void CCharacter::Cmd_FightAnswer(bool bFight)
 			}
 		}
 
-		pCEnterCha[lEnterChaNum] = pCFightCha;
-		lEnterChaNum++;
+		if (enterChas.size() >= static_cast<size_t>(nMaxFightEntrants))
+			break;
+		enterChas.push_back(pCFightCha);
 	}
 
 	if (!(bSide1 & bSide2)) // 
 	{
-		for (Long i = 0; i < lEnterChaNum; i++)
+		for (CCharacter* pEnterCha : enterChas)
 			//pCEnterCha[i]->SystemNotice("PK!");
-			pCEnterCha[i]->SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00041));
+			pEnterCha->SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00041));
 		pCTeamFightEntry->ReleaseCopy(pCMCpyCell);
 		return;
 	}
-	for (Long i = 0; i < lEnterChaNum; i++)
-		g_luaAPI.Call(strScript.c_str(), pCEnterCha[i], pCMCpyCell);
-	pCMCpyCell->AddCurPlyNum((Short)lEnterChaNum);
+	for (CCharacter* pEnterCha : enterChas)
+		g_luaAPI.Call(strScript.c_str(), pEnterCha, pCMCpyCell);
+	pCMCpyCell->AddCurPlyNum(static_cast<Short>(enterChas.size()));
 
 	// temp for test
 	std::string	strPrint = "";
 	strPrint = RES_STRING(GM_CHARACTERCMD_CPP_00042);
 	char szPrint[16];
-	_snprintf_s(szPrint, sizeof(szPrint), sizeof(szPrint) - 1, "%d", pCMCpyCell->GetPosID());
+	if (_snprintf_s(szPrint, sizeof(szPrint), _TRUNCATE, "%d", pCMCpyCell->GetPosID()) < 0) szPrint[0] = '\0';
 	strPrint += szPrint;
 	strPrint += ".";
 	//strPrint += "";
 	strPrint += RES_STRING(GM_CHARACTERCMD_CPP_00043);
-	_snprintf_s(szPrint, sizeof(szPrint), sizeof(szPrint) - 1, "%ld", lEnterChaNum);
+	if (_snprintf_s(szPrint, sizeof(szPrint), _TRUNCATE, "%zu", enterChas.size()) < 0) szPrint[0] = '\0';
 	strPrint += szPrint;
 	strPrint += ".";
 	//LG("", "%s\n", strPrint.c_str());
 	ToLogService("common", "{}", strPrint.c_str());
 	//
-	pCTeamFightEntry->SynCopyRun((Short)pCMCpyCell->GetPosID(), enumMAPCOPY_START_CDT_PLYNUM, lEnterChaNum);
+	pCTeamFightEntry->SynCopyRun((Short)pCMCpyCell->GetPosID(), enumMAPCOPY_START_CDT_PLYNUM, static_cast<Long>(enterChas.size()));
 
 	return;
 }
@@ -2751,7 +3324,7 @@ void CCharacter::Cmd_ItemRepairAsk(dbc::Char chPosType, dbc::Char chPosID)
 	CCharacter	*pCRepairman = pCPly->GetRepairman();
 	if (!pCRepairman)
 		return;
-	if (!IsRangePoint(pCRepairman->GetPos(), 6 * 100))
+	if (!IsRangePoint(pCRepairman->GetPos(), kNpcInteractionDistance))
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00045));
@@ -2763,7 +3336,13 @@ void CCharacter::Cmd_ItemRepairAsk(dbc::Char chPosType, dbc::Char chPosID)
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00046));
 		return;
 	}
-	CItemRecord	*pCItemRec = GetItemRecordInfo(pCPly->GetRepairItem()->sID);
+	SItemGrid* pRepairItem = pCPly->GetRepairItem();
+	if (!pRepairItem)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00046));
+		return;
+	}
+	CItemRecord	*pCItemRec = GetItemRecordInfo(pRepairItem->sID);
 	if (!pCItemRec)
 	{
 		//SystemNotice("!");
@@ -2772,7 +3351,7 @@ void CCharacter::Cmd_ItemRepairAsk(dbc::Char chPosType, dbc::Char chPosID)
 	}
 	if (g_luaAPI.HasFunction("can_repair_item"))
 	{
-		auto ret = g_luaAPI.CallR<int>("can_repair_item", pCRepairman, static_cast<CCharacter*>(this), pCPly->GetRepairItem());
+		auto ret = g_luaAPI.CallR<int>("can_repair_item", pCRepairman, static_cast<CCharacter*>(this), pRepairItem);
 		if (ret.value_or(0) == 0)
 			return;
 	}
@@ -2782,7 +3361,7 @@ void CCharacter::Cmd_ItemRepairAsk(dbc::Char chPosType, dbc::Char chPosID)
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00047));
 		return;
 	}
-	auto repairMoney = g_luaAPI.CallR<int>("get_item_repair_money", pCPly->GetRepairItem());
+	auto repairMoney = g_luaAPI.CallR<int>("get_item_repair_money", pRepairItem);
 
 	//  :
 	auto WtPk = net::msg::serialize(net::msg::McItemRepairAskMcMessage{
@@ -2811,7 +3390,7 @@ void CCharacter::Cmd_ItemRepairAnswer(bool bRepair)
 		CCharacter	*pCRepairman = pCPly->GetRepairman();
 		if (!pCRepairman)
 			goto EndItemRepair;
-		if (!IsRangePoint(pCRepairman->GetPos(), 6 * 100))
+		if (!IsRangePoint(pCRepairman->GetPos(), kNpcInteractionDistance))
 		{
 			//SystemNotice("!");
 			SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00045));
@@ -2823,9 +3402,12 @@ void CCharacter::Cmd_ItemRepairAnswer(bool bRepair)
 			SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00049));
 			goto EndItemRepair;
 		}
+		SItemGrid* pRepairItem = pCPly->GetRepairItem();
+		if (!pRepairItem)
+			goto EndItemRepair;
 		if (g_luaAPI.HasFunction("can_repair_item"))
 		{
-			auto ret = g_luaAPI.CallR<int>("can_repair_item", pCRepairman, static_cast<CCharacter*>(this), pCPly->GetRepairItem());
+			auto ret = g_luaAPI.CallR<int>("can_repair_item", pCRepairman, static_cast<CCharacter*>(this), pRepairItem);
 			if (ret.value_or(0) == 0)
 				goto EndItemRepair;
 		}
@@ -2837,7 +3419,7 @@ void CCharacter::Cmd_ItemRepairAnswer(bool bRepair)
 		}
 		else
 		{
-			bEquipValid = pCPly->GetRepairItem()->IsValid();
+			bEquipValid = pRepairItem->IsValid();
 			m_CSkillBag.SetChangeFlag(false);
 			m_CChaAttr.ResetChangeFlag();
 			SetBoatAttrChangeFlag(false);
@@ -2846,10 +3428,10 @@ void CCharacter::Cmd_ItemRepairAnswer(bool bRepair)
 		}
 		if (g_luaAPI.HasFunction("begin_repair_item"))
 		{
-			g_luaAPI.Call("begin_repair_item", pCRepairman, static_cast<CCharacter*>(this), pCPly->GetRepairItem());
+			g_luaAPI.Call("begin_repair_item", pCRepairman, static_cast<CCharacter*>(this), pRepairItem);
 			if (!pCPly->IsRepairEquipPos())
 			{
-				CheckItemValid(pCPly->GetRepairItem());
+				CheckItemValid(pRepairItem);
 				SynKitbagNew(enumSYN_KITBAG_EQUIP);
 				SynAttrToSelf(enumATTRSYN_ITEM_EQUIP);
 			}
@@ -2860,8 +3442,7 @@ void CCharacter::Cmd_ItemRepairAnswer(bool bRepair)
 				g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
 				SynSkillBag(enumSYN_SKILLBAG_MODI);
 				SynSkillStateToEyeshot();
-				GetPlayer()->RefreshBoatAttr();
-				SyncBoatAttr(enumATTRSYN_ITEM_EQUIP);
+				RefreshBoatAttrsIfPlayer(this, enumATTRSYN_ITEM_EQUIP);
 				SynAttrToSelf(enumATTRSYN_ITEM_EQUIP);
 
 				if (g_Config.m_bBlindChaos && IsPlayerCha() && IsPKSilver())
@@ -2879,7 +3460,13 @@ EndItemRepair:
 // 
 void CCharacter::Cmd_ItemForgeAsk(dbc::Char chType, SForgeItem *pSItem)
 {
+	CCharacter* pCMainCha = NULL;
 	CPlayer	*pCPly = GetPlayer();
+	if (!pCPly)
+		goto EndItemForgeAsk;
+	pCMainCha = pCPly->GetMainCha();
+	if (!pCMainCha)
+		goto EndItemForgeAsk;
 
     if(m_CKitbag.IsPwdLocked())
     {
@@ -2906,7 +3493,7 @@ void CCharacter::Cmd_ItemForgeAsk(dbc::Char chType, SForgeItem *pSItem)
 		goto EndItemForgeAsk;
 	}
 
-	if( pCPly->GetStallData() || pCPly->GetMainCha()->GetTradeData() )
+	if( pCPly->GetStallData() || pCMainCha->GetTradeData() )
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00053));
@@ -2917,7 +3504,7 @@ void CCharacter::Cmd_ItemForgeAsk(dbc::Char chType, SForgeItem *pSItem)
 	CCharacter	*pCForgeman = pCPly->GetForgeman();
 	if (!pCForgeman)
 		goto EndItemForgeAsk;
-	if (!IsRangePoint(pCForgeman->GetPos(), 6 * 100))
+	if (!IsRangePoint(pCForgeman->GetPos(), kNpcInteractionDistance))
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00045));
@@ -2933,18 +3520,17 @@ void CCharacter::Cmd_ItemForgeAsk(dbc::Char chType, SForgeItem *pSItem)
 
 	pCPly->SetForgeInfo(chType, pSItem);
 
-		SItemGrid* sig_ = NULL;
 		for (int i = 0; i < defMAX_ITEM_FORGE_GROUP; i++)
 		{
-			if (pSItem->SGroup[i].sGridNum)
+			for (int j = 0; j < pSItem->SGroup[i].sGridNum; j++)
 			{
-				sig_ = pCPly->GetMainCha()->m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid->sGridID);
-			};
-			if (sig_ && sig_->dwDBID)
-			{
-				SystemNotice("Item is locked, operation failed!");
-				goto	EndItemForgeAsk;
-			};
+				SItemGrid* sig_ = pCMainCha->m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid[j].sGridID);
+				if (!sig_ || sig_->dwDBID)
+				{
+					SystemNotice("Item is locked, operation failed!");
+					goto	EndItemForgeAsk;
+				}
+			}
 		};
 
 		const char* szCheckCanScript;
@@ -3043,14 +3629,14 @@ void CCharacter::Cmd_ItemForgeAsk(dbc::Char chType, SForgeItem *pSItem)
 			SItemGrid* sig = NULL;
 			for (int i = 0; i < defMAX_ITEM_FORGE_GROUP; i++)
 			{
-				if (pSItem->SGroup[i].sGridNum)
+				for (int j = 0; j < pSItem->SGroup[i].sGridNum; j++)
 				{
-					sig = pCPly->GetMainCha()->m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid->sGridID);
-				};
+					sig = pCMainCha->m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid[j].sGridID);
+					if (sig)
+						break;
+				}
 				if (sig)
-				{
 					break;
-				};
 			};
 		}
 		return;
@@ -3071,12 +3657,16 @@ void CCharacter::Cmd_ItemLotteryAsk(SLotteryItem *pSItem)
 {
 	CPlayer	*pCPly = GetPlayer();
 
-	if (!pSItem)
+	if (!pCPly || !pSItem)
 		goto EndItemLotteryAsk;
 
 	{
 		SItemGrid* pItemGrid = NULL;
-		SItemGrid* pItemLottery = this->m_CKitbag.GetGridContByID(pSItem->SGroup[0].SGrid[0].sGridID);;
+		if (pSItem->SGroup[0].sGridNum <= 0)
+			goto EndItemLotteryAsk;
+		SItemGrid* pItemLottery = this->m_CKitbag.GetGridContByID(pSItem->SGroup[0].SGrid[0].sGridID);
+		if (!pItemLottery || pItemLottery->sID != kLotteryTicketItemID)
+			goto EndItemLotteryAsk;
 
 		{
 			char buffer[defMAX_ITEM_LOTTERY_GROUP - 1][2];
@@ -3084,39 +3674,61 @@ void CCharacter::Cmd_ItemLotteryAsk(SLotteryItem *pSItem)
 
 			for (int i = 1; i < defMAX_ITEM_LOTTERY_GROUP; i++)
 			{
+				if (pSItem->SGroup[i].sGridNum <= 0)
+					goto EndItemLotteryAsk;
 				pItemGrid = this->m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid[0].sGridID);
+				if (!pItemGrid || pItemGrid->sNum <= 0)
+					goto EndItemLotteryAsk;
 
-				if (pItemGrid->sID == 5839)
+				if (pItemGrid->sID == kLotteryWildcardItemID)
 					buffer[i - 1][0] = 'X';
 				else
 				{
-					// AUD-038: clamp to [0,15] to prevent itoa buffer overflow (buffer is [2])
-					int hexVal = pItemGrid->sID - 5829;
+					int hexVal = pItemGrid->sID - kLotteryDigitBaseItemID;
 					if (hexVal < 0) hexVal = 0;
 					if (hexVal > 15) hexVal = 15;
-					_snprintf_s(buffer[i - 1], sizeof(buffer[i - 1]), sizeof(buffer[i - 1]) - 1, "%X", hexVal);
+					buffer[i - 1][0] = "0123456789ABCDEF"[hexVal];
 				}
 			}
 
-			if (pItemLottery->sID = 5828)
+			if (pItemLottery->sID == kLotteryTicketItemID)
 			{
 				int issue = this->GetLotteryIssue();
-
-				pItemLottery->sInstAttr[0][0] = ITEMATTR_VAL_STR;
-				pItemLottery->sInstAttr[0][1] = 10000 + issue;	// 4 1-3
+				if (issue < 0 || issue > kMaxInstAttrValue - kLotteryIssueBase)
+				{
+					ToLogService("errors", LogLevel::Error, "Cmd_ItemLotteryAsk rejected: lottery issue out of range. cha_id={}, issue={}",
+						GetID(), issue);
+					goto EndItemLotteryAsk;
+				}
+				const Short issueAttr = static_cast<Short>(kLotteryIssueBase + issue);
 				time_t t = time(0);
 				tm* nowTm = localtime(&t);
+				if (!nowTm)
+					goto EndItemLotteryAsk;
+				if (nowTm->tm_mday < 1 || nowTm->tm_mday > 31 || nowTm->tm_hour < 0 || nowTm->tm_hour > 23)
+					goto EndItemLotteryAsk;
 
-				pItemLottery->sInstAttr[1][0] = ITEMATTR_VAL_AGI;
-				pItemLottery->sInstAttr[1][1] = nowTm->tm_mday * 100 + nowTm->tm_hour;	// 12 34		2210
+				const Short timestampAttr = static_cast<Short>(nowTm->tm_mday * kLotteryTimestampScale + nowTm->tm_hour);	// 12 34		2210
 
 				// 0112 X11
+				Short encodedLotteryChars[3] = {0};
+				if (!TryEncodeLotteryChars(static_cast<uint8_t>(buffer[0][0]), static_cast<uint8_t>(buffer[1][0]), encodedLotteryChars[0]))
+					goto EndItemLotteryAsk;
+				if (!TryEncodeLotteryChars(static_cast<uint8_t>(buffer[2][0]), static_cast<uint8_t>(buffer[3][0]), encodedLotteryChars[1]))
+					goto EndItemLotteryAsk;
+				if (!TryEncodeLotteryChars(static_cast<uint8_t>(buffer[4][0]), static_cast<uint8_t>(buffer[5][0]), encodedLotteryChars[2]))
+					goto EndItemLotteryAsk;
+
+				pItemLottery->sInstAttr[0][0] = ITEMATTR_VAL_STR;
+				pItemLottery->sInstAttr[0][1] = issueAttr;	// 4 1-3
+				pItemLottery->sInstAttr[1][0] = ITEMATTR_VAL_AGI;
+				pItemLottery->sInstAttr[1][1] = timestampAttr;
 				pItemLottery->sInstAttr[2][0] = ITEMATTR_VAL_DEX;
-				pItemLottery->sInstAttr[2][1] = buffer[0][0] * 100 + buffer[1][0];	// 121 342	
+				pItemLottery->sInstAttr[2][1] = encodedLotteryChars[0];	// 121 342	
 				pItemLottery->sInstAttr[3][0] = ITEMATTR_VAL_CON;
-				pItemLottery->sInstAttr[3][1] = buffer[2][0] * 100 + buffer[3][0];	// 123 344	
+				pItemLottery->sInstAttr[3][1] = encodedLotteryChars[1];	// 123 344	
 				pItemLottery->sInstAttr[4][0] = ITEMATTR_VAL_STA;
-				pItemLottery->sInstAttr[4][1] = buffer[4][0] * 100 + buffer[5][0];	// 125 346	
+				pItemLottery->sInstAttr[4][1] = encodedLotteryChars[2];	// 125 346	
 
 				game_db.AddLotteryTicket(this, issue, buffer);
 			}
@@ -3124,6 +3736,8 @@ void CCharacter::Cmd_ItemLotteryAsk(SLotteryItem *pSItem)
 			for (int i = 1; i < defMAX_ITEM_LOTTERY_GROUP; i++)
 			{
 				pItemGrid = this->m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid[0].sGridID);
+				if (!pItemGrid)
+					goto EndItemLotteryAsk;
 
 				KbPopItem(true, true, pItemGrid, pSItem->SGroup[i].SGrid[0].sGridID);
 			}
@@ -3173,6 +3787,11 @@ void CCharacter::Cmd_LifeSkillItemAsk(long dwType, SLifeSkillItem *pSItem)
 	{
 		return;
 	}
+	CCharacter* pCMainCha = pCPly->GetMainCha();
+	if (!pCMainCha)
+	{
+		return;
+	}
 
 	string& strLifeSkillinfo = GetPlayer()->GetLifeSkillinfo();
 
@@ -3191,7 +3810,7 @@ void CCharacter::Cmd_LifeSkillItemAsk(long dwType, SLifeSkillItem *pSItem)
 	}
 
 
-	if( pCPly->GetStallData() || pCPly->GetMainCha()->GetTradeData() )
+	if( pCPly->GetStallData() || pCMainCha->GetTradeData() )
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00053));
@@ -3290,6 +3909,9 @@ void CCharacter::Cmd_LifeSkillItemAsR(long dwType, SLifeSkillItem *pSItem)
 	CPlayer	*pCPly = GetPlayer();
 	if(pCPly == NULL || pSItem == NULL)
 		return;
+	CCharacter* pCMainCha = pCPly->GetMainCha();
+	if (!pCMainCha)
+		return;
 	long lCheckCan = 0,lOptMoney =-1;
 
 	if (pCPly->IsInLifeSkill())
@@ -3312,9 +3934,22 @@ void CCharacter::Cmd_LifeSkillItemAsR(long dwType, SLifeSkillItem *pSItem)
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00050));
 		return;
 	}
+	if (pSItem->sbagCount < 0 || pSItem->sbagCount > defMAX_ITEM_LIFESKILL_GROUP)
+	{
+		ToLogService("errors", LogLevel::Error, "life skill answer rejected: invalid bag count {}", pSItem->sbagCount);
+		return;
+	}
+	for (int i = 0; i < pSItem->sbagCount; i++)
+	{
+		if (!m_CKitbag.GetGridContByID(pSItem->sGridID[i]))
+		{
+			ToLogService("errors", LogLevel::Error, "life skill answer rejected: invalid grid {}", pSItem->sGridID[i]);
+			return;
+		}
+	}
 
 
-	if( pCPly->GetStallData() || pCPly->GetMainCha()->GetTradeData() )
+	if( pCPly->GetStallData() || pCMainCha->GetTradeData() )
 	{
 		SystemNotice("!");
 		return;
@@ -3339,12 +3974,25 @@ void CCharacter::Cmd_LifeSkillItemAsR(long dwType, SLifeSkillItem *pSItem)
 		case 3:
 			cszFunc =  "begin_manufacture2_item";
 			break;
+		default:
+			ToLogService("errors", LogLevel::Error, "life skill answer rejected: invalid type {}", dwType);
+			return;
 	}
 
+	LuaExecutionGuard luaExec(cszFunc);
+	if (!luaExec.Entered())
+		return;
+	if (!g_pLuaState)
+	{
+		ToLogService("lua", LogLevel::Error, "{} skipped because Lua state is null", cszFunc);
+		return;
+	}
+
+	const int luaTop = lua_gettop(g_pLuaState);
+	LuaStackGuard luaGuard(g_pLuaState);
 	lua_getglobal(g_pLuaState,cszFunc);
 	if(!lua_isfunction(g_pLuaState,-1))
 	{
-		lua_pop(g_pLuaState,1);
 		SystemNotice("begin_manufacture_item");
 		return ;
 	}
@@ -3367,12 +4015,26 @@ void CCharacter::Cmd_LifeSkillItemAsR(long dwType, SLifeSkillItem *pSItem)
 	int nState = lua_pcall(g_pLuaState, nParamNum, LUA_MULTRET, 0);
 	if (nState != 0)
 	{
-		ToLogService("lua", LogLevel::Error, "DoString {}", cszFunc);
+		std::string gridIds;
+		for (int i = 0; i < pSItem->sbagCount; i++)
+		{
+			if (!gridIds.empty())
+				gridIds += ",";
+			gridIds += std::to_string(pSItem->sGridID[i]);
+		}
+		const char* luaError = lua_tostring(g_pLuaState, -1);
+		ToLogService("lua", LogLevel::Error, "life skill Lua call failed: func={}, state={}, error='{}', dwType={}, bagCount={}, return={}, grids=[{}]",
+			cszFunc, nState, luaError ? luaError : "", dwType, pSItem->sbagCount, pSItem->sReturn, gridIds);
 		lua_callalert(g_pLuaState, nState);
-		lua_settop(g_pLuaState, 0);
 		return ;
 	}
 
+	const int nRetCount = lua_gettop(g_pLuaState) - luaTop;
+	if (nRetCount < 2 || !lua_isnumber(g_pLuaState, -2) || !lua_isstring(g_pLuaState, -1))
+	{
+		ToLogService("lua", LogLevel::Error, "{} returned invalid life skill result count/types", cszFunc);
+		return;
+	}
 
 	short stime = (short)lua_tonumber(g_pLuaState, -2);
 	//---------
@@ -3380,9 +4042,12 @@ void CCharacter::Cmd_LifeSkillItemAsR(long dwType, SLifeSkillItem *pSItem)
 	//SystemNotice(time);
 	//----------
 	const char * cszContent = lua_tostring(g_pLuaState,-1);
+	if (!cszContent)
+	{
+		return;
+	}
 	string& strLifeSkillinfo = GetPlayer()->GetLifeSkillinfo();
 	strLifeSkillinfo = cszContent;
-	lua_settop(g_pLuaState, 0);
 		
 	if(stime != 0)
 		pCPly->SetInLifeSkill();
@@ -3405,7 +4070,9 @@ void CCharacter::Cmd_LifeSkillItemAsR(long dwType, SLifeSkillItem *pSItem)
 void CCharacter::Cmd_LockKitbag()
 {
     Char sState;//0: 1:
-    cChar *szPwd = GetPlayer()->GetPassword();
+    CPlayer* pCPlyLock = GetPlayer();
+    if (!pCPlyLock)
+        return;
     if(!m_CKitbag.IsPwdLocked()){ 
 		m_CKitbag.PwdLock();
     }
@@ -3422,9 +4089,17 @@ void CCharacter::Cmd_UnlockKitbag( const char szPassword[] )
     Char sState;//0:  1:
 
     CPlayer	*pCply = GetPlayer();
-    cChar *szPwd2 = pCply->GetPassword();
+    if (!pCply)
+        return;
+    const char *szPwd2 = pCply->GetPassword();
+    if (!szPwd2 || !szPassword)
+        return;
 
-    if((szPwd2[0] == 0) || (!strcmp(szPassword, szPwd2)))
+    if (szPwd2[0] == 0)
+    {
+        ToLogService("errors", LogLevel::Warning, "Cmd_UnlockKitbag rejected: empty account password. cha_id={}", GetID());
+    }
+    else if(!strcmp(szPassword, szPwd2))
     {
         m_CKitbag.PwdUnlock();
     }
@@ -3521,8 +4196,15 @@ CCharacter* CCharacter::FindVolunteer(const char *szName)
 // 
 void CCharacter::Cmd_ItemForgeAnswer(bool bForge)
 {
+	CCharacter* pCMainCha = NULL;
 	CPlayer	*pCPly = GetPlayer();
-	Char	chType = pCPly->GetForgeType();
+	Char	chType = 0;
+	if (!pCPly)
+		goto EndItemForge;
+	chType = pCPly->GetForgeType();
+	pCMainCha = pCPly->GetMainCha();
+	if (!pCMainCha)
+		goto EndItemForge;
 
     if(m_CKitbag.IsPwdLocked())
     {
@@ -3546,7 +4228,7 @@ void CCharacter::Cmd_ItemForgeAnswer(bool bForge)
 		goto EndItemForge;
 	}
 
-	if( pCPly->GetStallData() || pCPly->GetMainCha()->GetTradeData() )
+	if( pCPly->GetStallData() || pCMainCha->GetTradeData() )
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00060));
@@ -3559,7 +4241,7 @@ void CCharacter::Cmd_ItemForgeAnswer(bool bForge)
 		{
 			goto EndItemForge;
 		}
-		if (!IsRangePoint(pCForgeman->GetPos(), 6 * 100))
+		if (!IsRangePoint(pCForgeman->GetPos(), kNpcInteractionDistance))
 		{
 			//SystemNotice("!");
 			SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00045));
@@ -3685,6 +4367,12 @@ EndItemForge:
 void CCharacter::Cmd_Garner2_Reorder(short index)
 {
 	SItemGrid *pSGridCont =  m_CKitbag.GetGridContByID(index);
+	CPlayer* pPlayer = GetPlayer();
+	if (!pSGridCont || !pPlayer)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTERCMD_CPP_00061));
+		return;
+	}
 	if(3849 != pSGridCont->sID)
 	{
 		//SystemNotice(",,.");
@@ -3693,10 +4381,10 @@ void CCharacter::Cmd_Garner2_Reorder(short index)
 	else
 	{
 		auto pk = net::msg::serialize(net::msg::MpGarner2UpdateMessage{
-			static_cast<int64_t>(GetPlayer()->GetDBChaId()),
+			static_cast<int64_t>(pPlayer->GetDBChaId()),
 			std::string(GetName()),
 			static_cast<int64_t>(GetLevel()),
-			std::string(g_szJobName[getAttr( ATTR_JOB )]),
+			std::string(g_GetJobName(static_cast<Short>(getAttr(ATTR_JOB)))),
 			static_cast<int64_t>(pSGridCont->GetInstAttr(ITEMATTR_MAXENERGY))
 		});
 		ReflectINFof(this,pk);

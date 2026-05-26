@@ -78,7 +78,10 @@ long CChaSpawn::Load(SubMap *pCMap)
 	Char szSpawnError[512] = "Cha born error";
 
 	Char	szMap[512];
-	_snprintf_s(szMap, sizeof(szMap), _TRUNCATE, "spawn mum %s", pCMap->GetName());
+	if (_snprintf_s(szMap, sizeof(szMap), _TRUNCATE, "spawn mum %s", pCMap->GetName()) < 0)
+	{
+		szMap[0] = '\0';
+	}
 	Long	lNum;
 	const Rect	&area = pCMap->GetRange();
 	//LG(szSpawnError, "123120\n\n\n");
@@ -244,8 +247,11 @@ bool CNpcSpawn::Init( char *szSpawnTable, long lRecordNum )
 {
 	if( lRecordNum <= 0 || szSpawnTable == NULL ) 
 	{
-		char szTemp[128];
-		_snprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, RES_STRING(GM_ENTITYSPAWN_CPP_00007), szSpawnTable, lRecordNum);
+		char szTemp[128] = "";
+		if (_snprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, RES_STRING(GM_ENTITYSPAWN_CPP_00007), szSpawnTable, lRecordNum) < 0)
+		{
+			szTemp[0] = '\0';
+		}
 		THROW_EXCP( excpArr, szTemp );
 	}
 
@@ -271,9 +277,12 @@ void CNpcSpawn::Clear()
 
 mission::CNpc* CNpcSpawn::FindNpc( const char szName[] )
 {
+	if (!szName)
+		return NULL;
+
 	for( int i = 0; i < m_sNumNpc; i++ )
 	{
-		if( strcmp( m_NpcList[i]->GetNpcName(), szName ) == 0 )
+		if( m_NpcList[i] && strcmp( m_NpcList[i]->GetNpcName(), szName ) == 0 )
 			return m_NpcList[i];
 	}
 	return NULL;
@@ -364,6 +373,9 @@ CNpcRecord* CNpcSpawn::GetNpcInfo( USHORT sNpcID )
 
 BOOL CNpcSpawn::SummonNpc( const char szNpc[], USHORT sAreaID, USHORT sTime )
 {
+	if (!szNpc)
+		return FALSE;
+
 	for( USHORT i = 0; i < m_sNumNpc; i++ )
 	{
 		if( m_NpcList[i] && m_NpcList[i]->GetIslandID() == sAreaID && strcmp( m_NpcList[i]->GetName(), szNpc ) == 0 )

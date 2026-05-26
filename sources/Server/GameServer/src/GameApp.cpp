@@ -51,8 +51,34 @@
 #include "CharBoat.h"
 #include "MapEntry.h"
 
+#include <algorithm>
+#include <mutex>
+
 using namespace std;
 _DBC_USING;
+
+namespace
+{
+	constexpr DWORD kPendingPlayerSaveRetryIntervalMs = 10 * 1000;
+	constexpr DWORD kPendingPlayerSaveShutdownRetryDelayMs = 5 * 1000;
+	constexpr std::size_t kChaStateScratchCount = 2;
+
+	thread_local std::string g_chaStateScratch[kChaStateScratchCount];
+
+	std::size_t ToChaStateScratchIndex(EChaStateScratchSlot slot)
+	{
+		switch (slot)
+		{
+		case EChaStateScratchSlot::Main:
+			return 0;
+		case EChaStateScratchSlot::Boat:
+			return 1;
+		}
+
+		ToLogService("errors", LogLevel::Error, "invalid character state scratch slot {}", static_cast<int>(slot));
+		return 0;
+	}
+}
 
 bool		g_bLogEntity = false;
 
@@ -60,12 +86,11 @@ std::unordered_map<int, CItemRecordAttr> g_itemAttrMap;
 CCharacter*	g_pCSystemCha = NULL;
 SubMap*		g_pScriptMap = NULL;		// 
 long		g_lDeftMMaskLight = 21;
-string		g_strChaState[2];
 
 
 // cha
-uLong		g_ulCurID = defINVALID_CHA_ID;
-Long		g_lCurHandle = defINVALID_CHA_HANDLE;
+thread_local SCurrentEntityContext g_defaultCurrentEntityContext;
+thread_local SCurrentEntityContext* g_currentEntityContext = &g_defaultCurrentEntityContext;
 //
 
 
@@ -81,9 +106,50 @@ char		szChaLifeLvUpName[256]		= "lifelvup";
 char		szItemInfoName[256]			= "ItemInfo";
 char		szHairInfoName[64]			= "Hairs";		//
 
+std::string& GetChaStateScratch(EChaStateScratchSlot slot)
+{
+	return g_chaStateScratch[ToChaStateScratchIndex(slot)];
+}
+
+void SetChaStateScratch(EChaStateScratchSlot slot, std::string value)
+{
+	g_chaStateScratch[ToChaStateScratchIndex(slot)] = std::move(value);
+}
+
+void ClearChaStateScratch(EChaStateScratchSlot slot)
+{
+	g_chaStateScratch[ToChaStateScratchIndex(slot)].clear();
+}
+
+CCurrentEntityScope::CCurrentEntityScope(uLong id, Long handle)
+{
+	_previous = g_currentEntityContext ? g_currentEntityContext : &g_defaultCurrentEntityContext;
+	_context._id = id;
+	_context._handle = handle;
+	g_currentEntityContext = &_context;
+}
+
+CCurrentEntityScope::~CCurrentEntityScope()
+{
+	g_currentEntityContext = _previous ? _previous : &g_defaultCurrentEntityContext;
+}
+
+SCurrentEntityContext GetCurrentEntityContext()
+{
+	if (!g_currentEntityContext)
+		g_currentEntityContext = &g_defaultCurrentEntityContext;
+	return *g_currentEntityContext;
+}
+
+bool HasCurrentEntityContext()
+{
+	const SCurrentEntityContext context = GetCurrentEntityContext();
+	return context._id != defINVALID_CHA_ID && context._handle != defINVALID_CHA_HANDLE;
+}
+
 void ChaException(uLong ulCurID, Long lCurHandle)
 {
-	if(g_ulCurID == defINVALID_CHA_ID || g_lCurHandle == defINVALID_CHA_HANDLE)
+	if (!HasCurrentEntityContext())
 	{
 		ToLogService("errors", LogLevel::Error, "unknown (ID:{}, Handle:{})occur abnormity", ulCurID, lCurHandle);
 		return ;
@@ -106,14 +172,16 @@ void ChaException(uLong ulCurID, Long lCurHandle)
 
 	try
 	{
-		//LG("exception3", "[%s] [%s], \n", pCurCha->GetLogName(), pCurCha->GetPlyMainCha()->GetLogName());
-		ToLogService("errors", LogLevel::Error, "character[{}] [{}]occur abnormity, will be kick out game", pCurCha->GetLogName(), pCurCha->GetPlyMainCha()->GetLogName());
+		CCharacter* pMainCha = pCurCha->GetPlyMainCha();
+		const char* pszMainLogName = pMainCha ? pMainCha->GetLogName() : "<null-main-cha>";
+		//LG("exception3", "[%s] [%s], \n", pCurCha->GetLogName(), pszMainLogName);
+		ToLogService("errors", LogLevel::Error, "character[{}] [{}]occur abnormity, will be kick out game", pCurCha->GetLogName(), pszMainLogName);
 		// ....
 		CPlayer	*pCPlayer = pCurCha->GetPlayer();
 		if (pCPlayer)
 		{
-			//LG("exception3", "[%s] [%s], [GoOutGame]\n", pCurCha->GetLogName(), pCurCha->GetPlyMainCha()->GetLogName());
-			ToLogService("errors", LogLevel::Error, "player character[{}] [{}]occur abnormity, [GoOutGame]", pCurCha->GetLogName(), pCurCha->GetPlyMainCha()->GetLogName());
+			//LG("exception3", "[%s] [%s], [GoOutGame]\n", pCurCha->GetLogName(), pszMainLogName);
+			ToLogService("errors", LogLevel::Error, "player character[{}] [{}]occur abnormity, [GoOutGame]", pCurCha->GetLogName(), pszMainLogName);
 			KICKPLAYER(pCPlayer, 0);
 			ToLogService("errors", LogLevel::Error, "End [KICKPLAYER], Begin[GoOutGame]");
 			g_pGameApp->GoOutGame(pCPlayer, true);
@@ -132,7 +200,7 @@ void ChaException(uLong ulCurID, Long lCurHandle)
 	catch (...)
 	{
 		//LG("exception3", ", , [%s]\n", pCurCha->GetName());
-		ToLogService("errors", LogLevel::Error, "when character loop occur abnormity, the process kick character occur abnormity again, [{}]", pCurCha->GetName());
+		ToLogService("errors", LogLevel::Error, "when character loop occur abnormity, the process kick character occur abnormity again, [{}]", pCurCha ? pCurCha->GetName() : "<null-character>");
 	}
 }
 
@@ -160,11 +228,19 @@ DWORD WINAPI g_GameLogicProcess(LPVOID lpParameter)
 		DWORD	dwInterval = 50; //
 
 		//lua_FrameMove();
+#ifdef WIN32_DLG
 		if(g_pGameApp->m_bExecLuaCmd)
 		{
-			luaL_dofile(g_pLuaState, "tmp.txt");
+			g_luaAPI.DoFile("tmp.txt", "SystemDialog");
 			g_pGameApp->m_bExecLuaCmd = FALSE;
 		}
+#else
+		if(g_pGameApp->m_bExecLuaCmd)
+		{
+			ToLogService("security", LogLevel::Warning, "Ignored debug Lua execution request because SystemDialog is disabled");
+			g_pGameApp->m_bExecLuaCmd = FALSE;
+		}
+#endif
 
 		// Legacy logging block removed
 
@@ -332,8 +408,8 @@ CGameApp::CGameApp()
 	m_pCEntSpace = 0;
 	m_pCPlySpace = 0;
 	m_PicSet = NULL;
-	m_fGlobalDropRate = 0;
-	m_fGlobalExpRate = 0;
+	m_fGlobalDropRate = 1.0f;
+	m_fGlobalExpRate = 1.0f;
 	ChaAttrMaxValInit(false);
 }
 
@@ -365,6 +441,11 @@ CGameApp::~CGameApp()
 const char* GetResPath(const char *pszRes)
 {
 	static char g_szTableName[255];
+	if (!pszRes)
+	{
+		ToLogService("errors", LogLevel::Error, "GetResPath received null resource name");
+		return NULL;
+	}
 	string str = g_Config.m_szResDir;
 	if(str.size() > 0)
 	{
@@ -377,8 +458,19 @@ const char* GetResPath(const char *pszRes)
 
 BOOL LoadTable(CRawDataSet *pTable, const char *pszTableName)
 {
+	if (!pTable || !pszTableName)
+	{
+		ToLogService("errors", LogLevel::Error, "LoadTable received invalid arguments: pTable={}, pszTableName={}",
+			static_cast<const void*>(pTable), static_cast<const void*>(pszTableName));
+		return FALSE;
+	}
 	g_bBinaryTable = FALSE;
-	string str = GetResPath(pszTableName);
+	const char* pszResPath = GetResPath(pszTableName);
+	if (!pszResPath)
+	{
+		return FALSE;
+	}
+	string str = pszResPath;
 	if(pTable->LoadRawDataInfo(str.c_str())==FALSE)
 	{
 		//LG("error", "msg[%s]\n", str.c_str());
@@ -419,7 +511,13 @@ BOOL CGameApp::Init()
 	// End
 
 	ChaAttrMaxValInit(false);
-	if( !CTextFilter::LoadFile( GetResPath("ChaNameFilter.txt" )) )
+	const char* pszChaNameFilterPath = GetResPath("ChaNameFilter.txt");
+	if (!pszChaNameFilterPath)
+	{
+		ToLogService("common", "character name filter path resolve failed!");
+		return FALSE;
+	}
+	if( !CTextFilter::LoadFile( pszChaNameFilterPath ) )
 	{
 		//LG( "init", "msg!\n" );
 		g_logManager.InternalLog(LogLevel::Debug, "common", RES_STRING(GM_GAMEAPP_CPP_00004) );
@@ -448,6 +546,11 @@ BOOL CGameApp::Init()
 		return FALSE;
 	}
 	g_pCSystemCha = GetNewCharacter();
+	if (!g_pCSystemCha)
+	{
+		ToLogService("common", "failed to allocate system character during GameApp init");
+		return FALSE;
+	}
 	g_pCSystemCha->SetID(m_Ident.GetID());
 	//g_pCSystemCha->SetName("");
 	g_pCSystemCha->SetName(RES_STRING(GM_GAMEAPP_CPP_00018));
@@ -487,7 +590,12 @@ BOOL CGameApp::Init()
 
 	ToLogService("common", "Loading LuaJIT {}", LUAJIT_VERSION);
 
-	InitLuaScript();
+	if (!InitLuaScript())
+	{
+		ToLogService("common", "Lua script initialization failed!");
+		return FALSE;
+	}
+	ToLogService("common", "Lua script initialization succeeded.");
 
 	if(InitMap()==FALSE)
 	{
@@ -558,8 +666,18 @@ void CGameApp::Run(DWORD dwCurTime)
 
 	t.Begin();
 	m_dwRunStep = 103;
-	game_db.GetMapMaskTable()->HandleSaveList();
+	CTableMapMask* pMapMaskTable = game_db.GetMapMaskTable();
+	if (!pMapMaskTable)
+	{
+		ToLogService("errors", LogLevel::Error, "Run skipped map-mask save list flush because map-mask table is null");
+	}
+	else
+	{
+		pMapMaskTable->HandleSaveList();
+	}
 	DWORD	dwMapMaskSaveTime = t.End();
+
+	ProcessPendingPlayerSaves(dwCurTime, false);
 
 	DWORD	dwGameRunTime = t1.End();
 
@@ -581,7 +699,13 @@ void CGameApp::Run(DWORD dwCurTime)
 		m_ulLeftSec--;
 		if (m_ulLeftSec == 0) // 
 		{
-			SaveAllPlayer();
+			if (!SaveAllPlayer())
+			{
+				ToLogService("errors", LogLevel::Error, "Game reset delayed because one or more player saves failed; retrying before shutdown");
+				m_ulLeftSec = 1;
+				m_CTimerReset.Begin(kPendingPlayerSaveShutdownRetryDelayMs);
+				return;
+			}
 		    m_dwRunStep = 502;
 			g_bGameEnd = true;
 			return;
@@ -629,6 +753,13 @@ void CGameApp::Run(DWORD dwCurTime)
 
 void CGameApp::MgrUnitRun(DWORD dwCurTime)
 {
+	if (!m_pCPlySpace || !m_pCEntSpace)
+	{
+		ToLogService("errors", LogLevel::Error, "MgrUnitRun skipped due to missing runtime allocators: player={}, entity={}",
+			static_cast<const void*>(m_pCPlySpace), static_cast<const void*>(m_pCEntSpace));
+		return;
+	}
+
 	SubMap		*pCSubMap;
 
 	m_dwChaCnt = m_dwPlayerCnt;
@@ -645,17 +776,14 @@ void CGameApp::MgrUnitRun(DWORD dwCurTime)
 			m_pCEntSpace->GetHoldTNpcNum(), m_pCEntSpace->GetMaxHoldTNpcNum(), m_pCEntSpace->GetAllocTNpcNum());
 	}
 
-	CEyeshotCell	*pCMgrUnit;
-	CStateCell		*pCStateCell;
-	Entity			*pCEnt, *pCFlagEnt;
 	Short			sMapCpyNum;
 	DWORD			dwActMgrCellNum;
 
-	MPTimer			t, t1, t2;
+	MPTimer			t, t1;
 	DWORD			dwPartRunTime[8]{};
 	Char			chPartCount;
 	CCharacter		*pCLongTimeCha;
-	DWORD			dwTempTick1, dwTempTick2;
+	DWORD			dwTempTick1;
 	static std::vector<DWORD> dwMapRunTick(m_mapnum, 0);
 	static std::vector<Long> lMapLogTime(m_mapnum, 0);
 	bool			bLogRun;
@@ -663,7 +791,8 @@ void CGameApp::MgrUnitRun(DWORD dwCurTime)
 
 	for (short i = 0; i < m_mapnum; i++)
 	{
-		if (!m_MapList[i]->IsOpen()) continue;
+		CMapRes* pMap = m_MapList[i];
+		if (!pMap || !pMap->IsOpen()) continue;
 
 		t1.Begin();
 		dwActMgrCellNum = 0;
@@ -671,10 +800,10 @@ void CGameApp::MgrUnitRun(DWORD dwCurTime)
 		dwTempTick1 = 0;
 		chPartCount = 0;
 
-		sMapCpyNum = m_MapList[i]->GetCopyNum();
+		sMapCpyNum = pMap->GetCopyNum();
 		for (short j = 0; j < sMapCpyNum; j++)
 		{
-			pCSubMap = m_MapList[i]->GetCopy(j);
+			pCSubMap = pMap->GetCopy(j);
 			if (!pCSubMap)
 				continue;
 			pCSubMap->CheckRun();
@@ -685,7 +814,7 @@ void CGameApp::MgrUnitRun(DWORD dwCurTime)
 			g_pScriptMap = pCSubMap; // AI, 
 
 			m_dwChaCnt += pCSubMap->GetMonsterNum();
-			dwActMgrCellNum += pCSubMap->m_CEyeshotCellL.GetActiveNum();
+			dwActMgrCellNum += pCSubMap->GetActiveEyeshotCellNum();
 
 			chPartCount = 0;
 
@@ -696,48 +825,11 @@ void CGameApp::MgrUnitRun(DWORD dwCurTime)
 			m_dwRunStep++;
 			
 			t.Begin();
-			pCSubMap->m_CEyeshotCellL.BeginGet();
-			while (pCMgrUnit = pCSubMap->m_CEyeshotCellL.GetNext())
-			{
-				pCEnt = pCMgrUnit->m_pCChaL;
-				while (pCEnt)
-				{
-					g_ulCurID = pCEnt->GetID();
-					g_lCurHandle = pCEnt->GetHandle();
-
-					t2.Begin();
-					pCEnt->Run(dwCurTime);
-					dwTempTick2 = t2.End();
-					if (dwTempTick2 > dwTempTick1)
-					{
-						pCLongTimeCha = pCEnt->IsCharacter();
-						dwTempTick1 = dwTempTick2;
-					}
-
-					pCFlagEnt = pCEnt;
-					pCEnt = pCEnt->m_pCEyeshotCellNext;
-					((CCharacter *)pCFlagEnt)->RunEnd( dwCurTime );
-				}
-
-				g_ulCurID = defINVALID_CHA_ID;
-				g_lCurHandle = defINVALID_CHA_HANDLE;
-			}
+			pCSubMap->RunActiveCharacters(dwCurTime, pCLongTimeCha, dwTempTick1);
 			dwPartRunTime[chPartCount++] = t.End();
 
 			t.Begin();
-			long	lActCount = 0;
-			long	lTarNum = pCSubMap->m_CStateCellL.GetActiveNum();
-			pCSubMap->m_CStateCellL.BeginGet();
-			while (pCStateCell = pCSubMap->m_CStateCellL.GetNext())
-			{
-				if (++lActCount > lTarNum)
-				{
-					//LG("", " %d\n", lTarNum);
-					ToLogService("errors", LogLevel::Error, "fact activation number {}", lTarNum);
-					break;
-				}
-				pCStateCell->StateRun(dwCurTime, pCSubMap);
-			}
+			pCSubMap->RunActiveStateCells(dwCurTime);
 			dwPartRunTime[chPartCount++] = t.End();
 		}
 		m_dwActiveMgrUnit += dwActMgrCellNum;
@@ -773,10 +865,10 @@ void CGameApp::MgrUnitRun(DWORD dwCurTime)
 			{
 				if (dwMMgrRunTime >= dwRTimeKey)
 					ToLogService("common", "!!!{}({}) expend = {} ms, WeatherRun = {}, CharacterRun = {}, StateRun = {}, ActiveMgrUnitNum = {}",
-						m_MapList[i]->GetName(), static_cast<int>(sMapCpyNum), dwMMgrRunTime, dwPartRunTime[0], dwPartRunTime[1], dwPartRunTime[2], dwActMgrCellNum);
+						pMap->GetName(), static_cast<int>(sMapCpyNum), dwMMgrRunTime, dwPartRunTime[0], dwPartRunTime[1], dwPartRunTime[2], dwActMgrCellNum);
 				else
 					ToLogService("common", "...{}({})expend = {} ms, WeatherRun = {}, CharacterRun = {}, StateRun = {}, ActiveMgrUnitNum = {}",
-						m_MapList[i]->GetName(), static_cast<int>(sMapCpyNum), dwMMgrRunTime, dwPartRunTime[0], dwPartRunTime[1], dwPartRunTime[2], dwActMgrCellNum);
+						pMap->GetName(), static_cast<int>(sMapCpyNum), dwMMgrRunTime, dwPartRunTime[0], dwPartRunTime[1], dwPartRunTime[2], dwActMgrCellNum);
 
 				if (pCLongTimeCha)
 				{
@@ -800,6 +892,12 @@ void CGameApp::GameItemRun(DWORD dwCurTime)
 	if (!m_CTimerItem.IsOK(dwCurTime))
 		return;
 
+	if (!m_pCEntSpace)
+	{
+		ToLogService("errors", LogLevel::Error, "GameItemRun skipped due to missing entity allocator");
+		return;
+	}
+
 	m_pCEntSpace->BeginGetItem();
 	CItem	*pCCur;
 	while (pCCur = m_pCEntSpace->GetNextItem())
@@ -813,6 +911,8 @@ void CGameApp::MapMgrRun(DWORD dwCurTime)
 	for (short i = 0; i < m_mapnum; i++)
 	{
 		pCMap = m_MapList[i];
+		if (!pCMap)
+			continue;
 		if (!pCMap->IsValid()) continue;
 
 		pCMap->Run(dwCurTime);
@@ -821,59 +921,32 @@ void CGameApp::MapMgrRun(DWORD dwCurTime)
 
 void CGameApp::SetEntityEnableLog(bool bValid)
 {
-	SubMap			*pCSubMap;
-	//CEyeshotCell	*pUnit;
-	Entity			*pCEnt;
-
 	if (g_bLogEntity == bValid)
 		return;
 
 	g_bLogEntity = bValid;
-	short	sMapCpyNum;
-	for (short i = 0; i < m_mapnum; i++)
-	{
-		if (!m_MapList[i]->IsValid()) continue;
-		sMapCpyNum = m_MapList[i]->GetCopyNum();
-		for (short j = 0; j < sMapCpyNum; j++)
-		{
-			pCSubMap = m_MapList[i]->GetCopy(j);
-			if (!pCSubMap)
-				continue;
-
-			for (short m = 0; m < pCSubMap->GetEyeshotCellLin(); m++)
-			{
-				for (short n = 0; n < pCSubMap->GetEyeshotCellCol(); n++)
-				{
-					pCEnt = pCSubMap->m_pCEyeshotCell[m][n].m_pCChaL;
-					while (pCEnt)
-					{
-						pCEnt = pCEnt->m_pCEyeshotCellNext;
-					}
-					pCEnt = pCSubMap->m_pCEyeshotCell[m][n].m_pCItemL;
-					while (pCEnt)
-					{
-						pCEnt = pCEnt->m_pCEyeshotCellNext;
-					}
-				}
-			}
-		}
-	}
 }
 
 // 
 CPlayer* CGameApp::GetNewPlayer()
 {
+	if (!m_pCPlySpace)
+		return 0;
 	return m_pCPlySpace->GetNewPly();
 }
 
 // 
 CPlayer* CGameApp::GetPlayer(long lHandle)
 {
+	if (!m_pCPlySpace)
+		return 0;
 	return m_pCPlySpace->GetPly(lHandle);
 }
 
 CPlayer* CGameApp::IsValidPlayer(long lID, long lHandle)
 {
+	if (!m_pCPlySpace)
+		return 0;
 	CPlayer	*pCPly = m_pCPlySpace->GetPly(lHandle);
 	if (!pCPly)
 		return 0;
@@ -883,21 +956,245 @@ CPlayer* CGameApp::IsValidPlayer(long lID, long lHandle)
 	return pCPly;
 }
 
+bool CGameApp::SaveReleasedPlayerState(CPlayer* pPlayer, SubMap* pSaveMap, bool bSavePositionSeparately, const Point& SSavePos)
+{
+	if (!pPlayer || !pPlayer->IsValid())
+	{
+		ToLogService("errors", LogLevel::Error, "SaveReleasedPlayerState rejected invalid player context");
+		return false;
+	}
+
+	CCharacter* pSaveCha = pPlayer->GetCtrlCha();
+	if (!pSaveCha)
+		pSaveCha = pPlayer->GetMainCha();
+	if (!pSaveCha)
+	{
+		ToLogService("errors", LogLevel::Error, "SaveReleasedPlayerState rejected player with no character, dbid={}", pPlayer->GetDBChaId());
+		return false;
+	}
+
+	SubMap* pOriginalMap = pSaveCha->GetSubMap();
+	Point SOriginalPos = pSaveCha->GetPos();
+
+	if (pSaveMap)
+		pSaveCha->SetSubMap(pSaveMap);
+	if (bSavePositionSeparately)
+		pSaveCha->SetPos(SSavePos);
+
+	const bool bSavedPlayer = game_db.SavePlayer(pPlayer, enumSAVE_TYPE_OFFLINE);
+	bool bSavedPosition = true;
+	if (bSavedPlayer && bSavePositionSeparately)
+		bSavedPosition = game_db.SavePlayerPos(pPlayer);
+
+	pSaveCha->SetSubMap(pOriginalMap);
+	pSaveCha->SetPos(SOriginalPos);
+
+	if (!bSavedPlayer || !bSavedPosition)
+	{
+		ToLogService("map", "SaveReleasedPlayerState failed. dbid={}, player_saved={}, position_saved={}",
+			pPlayer->GetDBChaId(), bSavedPlayer, bSavedPosition);
+		return false;
+	}
+
+	return true;
+}
+
+void CGameApp::DetachReleasedPlayerSession(CPlayer* pPlayer, bool bRemoveIndex)
+{
+	if (!pPlayer)
+		return;
+
+	const auto dbChaId = pPlayer->GetDBChaId();
+	if (bRemoveIndex)
+	{
+		DelPlayerIdx(dbChaId);
+		if (g_pGameApp->m_dwPlayerCnt > 0)
+			g_pGameApp->m_dwPlayerCnt--;
+		else
+			ToLogService("errors", LogLevel::Error, "DetachReleasedPlayerSession found player count already zero, dbid={}", dbChaId);
+	}
+
+	pPlayer->SetCanReceiveRequests(false);
+	pPlayer->OnLogoff();
+	DELPLAYER(pPlayer);
+}
+
+void CGameApp::DetachReleasedPlayerFromWorld(CPlayer* pPlayer)
+{
+	if (!pPlayer)
+		return;
+
+	auto detachCharacter = [](CCharacter* pCha)
+	{
+		if (!pCha)
+			return;
+		SubMap* pMap = pCha->GetSubMap();
+		if (pMap)
+			pMap->GoOut(pCha);
+	};
+
+	CCharacter* pCtrlCha = pPlayer->GetCtrlCha();
+	CCharacter* pMainCha = pPlayer->GetMainCha();
+	detachCharacter(pCtrlCha);
+	if (pMainCha != pCtrlCha)
+		detachCharacter(pMainCha);
+
+	const BYTE byBoatCount = pPlayer->GetNumBoat();
+	for (BYTE byBoat = 0; byBoat < byBoatCount; ++byBoat)
+	{
+		CCharacter* pBoat = pPlayer->GetBoat(byBoat);
+		if (pBoat != pCtrlCha && pBoat != pMainCha)
+			detachCharacter(pBoat);
+	}
+}
+
+void CGameApp::QueuePendingPlayerSave(CPlayer* pPlayer, DWORD dwDBChaId, SubMap* pSaveMap, const Point& SRuntimePos, const Point& SSavePos, bool bSavePositionSeparately)
+{
+	if (!pPlayer || !pPlayer->IsValid() || dwDBChaId == 0)
+		return;
+
+	auto existing = std::find_if(m_PendingPlayerSaves.begin(), m_PendingPlayerSaves.end(),
+		[dwDBChaId](const SPendingPlayerSave& pending)
+		{
+			return pending.dwDBChaId == dwDBChaId;
+		});
+	if (existing != m_PendingPlayerSaves.end())
+	{
+		ToLogService("errors", LogLevel::Error, "QueuePendingPlayerSave found duplicate pending save, dbid={}", dwDBChaId);
+		existing->pPlayer = pPlayer;
+		existing->pSaveMap = pSaveMap;
+		existing->SRuntimePos = SRuntimePos;
+		existing->SSavePos = SSavePos;
+		existing->bSavePositionSeparately = bSavePositionSeparately;
+		return;
+	}
+
+	SPendingPlayerSave pending;
+	pending.pPlayer = pPlayer;
+	pending.dwDBChaId = dwDBChaId;
+	pending.dwFirstTryTick = GetTickCount();
+	pending.dwLastTryTick = pending.dwFirstTryTick;
+	pending.dwAttemptCount = 1;
+	pending.pSaveMap = pSaveMap;
+	pending.SRuntimePos = SRuntimePos;
+	pending.SSavePos = SSavePos;
+	pending.bSavePositionSeparately = bSavePositionSeparately;
+	m_PendingPlayerSaves.push_back(pending);
+
+	ToLogService("errors", LogLevel::Error, "Player save queued for retry/quarantine. dbid={}, pending_count={}",
+		dwDBChaId, m_PendingPlayerSaves.size());
+}
+
+bool CGameApp::TryFlushPendingPlayerSave(DWORD dwDBChaId, const char* pszContext)
+{
+	if (dwDBChaId == 0)
+		return true;
+
+	for (auto it = m_PendingPlayerSaves.begin(); it != m_PendingPlayerSaves.end(); ++it)
+	{
+		if (it->dwDBChaId != dwDBChaId)
+			continue;
+
+		CPlayer* pPlayer = it->pPlayer;
+		if (!pPlayer || !pPlayer->IsValid())
+		{
+			ToLogService("errors", LogLevel::Error, "Pending player save discarded invalid player. dbid={}, context={}",
+				dwDBChaId, pszContext ? pszContext : "");
+			m_PendingPlayerSaves.erase(it);
+			return true;
+		}
+
+		it->dwAttemptCount++;
+		it->dwLastTryTick = GetTickCount();
+		if (SaveReleasedPlayerState(pPlayer, it->pSaveMap, it->bSavePositionSeparately, it->SSavePos))
+		{
+			ToLogService("map", "Pending player save flushed. dbid={}, attempts={}, context={}",
+				dwDBChaId, it->dwAttemptCount, pszContext ? pszContext : "");
+			m_PendingPlayerSaves.erase(it);
+			pPlayer->Free();
+			return true;
+		}
+
+		ToLogService("errors", LogLevel::Error, "Pending player save still failing. dbid={}, attempts={}, context={}",
+			dwDBChaId, it->dwAttemptCount, pszContext ? pszContext : "");
+		return false;
+	}
+
+	return true;
+}
+
+void CGameApp::ProcessPendingPlayerSaves(DWORD dwCurTime, bool bForceAll)
+{
+	for (size_t i = 0; i < m_PendingPlayerSaves.size();)
+	{
+		SPendingPlayerSave& pending = m_PendingPlayerSaves[i];
+		CPlayer* pPlayer = pending.pPlayer;
+		if (!pPlayer || !pPlayer->IsValid())
+		{
+			ToLogService("errors", LogLevel::Error, "Removing invalid pending player save. dbid={}", pending.dwDBChaId);
+			m_PendingPlayerSaves.erase(m_PendingPlayerSaves.begin() + i);
+			continue;
+		}
+
+		if (!bForceAll && (dwCurTime - pending.dwLastTryTick) < kPendingPlayerSaveRetryIntervalMs)
+		{
+			++i;
+			continue;
+		}
+
+		pending.dwAttemptCount++;
+		pending.dwLastTryTick = dwCurTime;
+		if (SaveReleasedPlayerState(pPlayer, pending.pSaveMap, pending.bSavePositionSeparately, pending.SSavePos))
+		{
+			const DWORD dwDBChaId = pending.dwDBChaId;
+			const DWORD dwAttemptCount = pending.dwAttemptCount;
+			m_PendingPlayerSaves.erase(m_PendingPlayerSaves.begin() + i);
+			pPlayer->Free();
+			ToLogService("map", "Pending player save flushed by retry loop. dbid={}, attempts={}, remaining={}",
+				dwDBChaId, dwAttemptCount, m_PendingPlayerSaves.size());
+			continue;
+		}
+
+		ToLogService("errors", LogLevel::Error, "Pending player save retry failed. dbid={}, attempts={}",
+			pending.dwDBChaId, pending.dwAttemptCount);
+		++i;
+	}
+}
+
 // 
 // chType01
 CPlayer* CGameApp::CreateGamePlayer(const char szPassword[], uLong ulChaDBId, uLong ulWorldId, const char *cszMapName, char chType)
 {
+	if (!TryFlushPendingPlayerSave(static_cast<DWORD>(ulChaDBId), "CreateGamePlayer"))
+	{
+		ToLogService("errors", LogLevel::Error, "CreateGamePlayer rejected login until pending save succeeds. dbid={}", ulChaDBId);
+		return NULL;
+	}
+
 	CPlayer	*pCOldPly = GetPlayerByDBID(ulChaDBId);
 	if (pCOldPly)
 	{
+		CCharacter* pOldMainCha = pCOldPly->GetMainCha();
+		CCharacter* pOldCtrlCha = pCOldPly->GetCtrlCha();
 		//LG("", " %s[%u] \n", pCOldPly->GetMainCha()->GetName(), ulChaDBId);
-		ToLogService("common", "when character {}[{}] enterfind it has exist", pCOldPly->GetMainCha()->GetName(), ulChaDBId);
-		pCOldPly->GetCtrlCha()->BreakAction();
+		ToLogService("common", "when character {}[{}] enterfind it has exist", pOldMainCha ? pOldMainCha->GetName() : "<null-main-cha>", ulChaDBId);
+		const bool oldPlayerIsOfflineMode = pOldMainCha && pOldMainCha->IsOfflineMode();
+		if (pOldCtrlCha)
+			pOldCtrlCha->BreakAction();
 		pCOldPly->MisLogout();
 		pCOldPly->MisGooutMap();
 
-		ReleaseGamePlayer( pCOldPly );
-		return NULL;
+		if (oldPlayerIsOfflineMode)
+		{
+			pOldMainCha->_dwStallTick = 0;
+			ToLogService("common", "releasing offline-mode character {}[{}] before reconnect", pOldMainCha->GetName(), ulChaDBId);
+			ReleaseGamePlayer(pCOldPly);
+		}
+		else
+		{
+			ReleaseGamePlayer( pCOldPly );
+			return NULL;
+		}
 	}
 
     CPlayer  *l_player  = GetNewPlayer();
@@ -938,10 +1235,18 @@ CPlayer* CGameApp::CreateGamePlayer(const char szPassword[], uLong ulChaDBId, uL
         return NULL;
     }
 
+	CCharacter* pLoadedMainCha = l_player->GetMainCha();
+	if (!pLoadedMainCha)
+	{
+		ToLogService("common", "Character <null-main-cha>[{}] missing main character after ReadPlayer.", ulChaDBId);
+		l_player->Free();
+		return NULL;
+	}
+
 	// 
-	if(!g_CharBoat.LoadBoat( *l_player->GetMainCha(), chType ))
+	if(!g_CharBoat.LoadBoat( *pLoadedMainCha, chType ))
     {
-        ToLogService("common", "Character {}[{}] Load Boat Failt.", l_player->GetMainCha()->GetName(), ulChaDBId);
+        ToLogService("common", "Character {}[{}] Load Boat Failt.", pLoadedMainCha->GetName(), ulChaDBId);
         l_player->Free();
         return NULL;
     }
@@ -963,11 +1268,28 @@ CPlayer* CGameApp::CreateGamePlayer(const char szPassword[], uLong ulChaDBId, uL
 void CGameApp::ReleaseGamePlayer(CPlayer* pPlayer)
 {
     // 
-    if(pPlayer && pPlayer->IsValid())
+	if(pPlayer)
 	{
-		CCharacter	*pCCha = pPlayer->GetCtrlCha();
-		if (!pCCha)
+		std::unique_lock<std::recursive_mutex> commandLock(pPlayer->GetCommandMutex());
+		if (!pPlayer->IsValid())
 			return;
+
+		CCharacter	*pCCha = pPlayer->GetCtrlCha();
+		CCharacter  *pMainCha = pPlayer->GetMainCha();
+		if (!pCCha)
+		{
+			ToLogService("errors", LogLevel::Error, "ReleaseGamePlayer found null control character, dbid={}, main={}",
+				pPlayer->GetDBChaId(), static_cast<const void*>(pMainCha));
+			pCCha = pMainCha;
+		}
+		if (!pCCha)
+		{
+			const auto dbChaId = pPlayer->GetDBChaId();
+			ToLogService("errors", LogLevel::Error, "ReleaseGamePlayer cleaning player with no character, dbid={}", dbChaId);
+			DetachReleasedPlayerSession(pPlayer, true);
+			pPlayer->Free();
+			return;
+		}
 		bool	bIsDie = !pCCha->IsLiveing();
 		bool	bSavePos = false;
 		SubMap	*pSrcMap = pCCha->GetSubMap();
@@ -987,56 +1309,72 @@ void CGameApp::ReleaseGamePlayer(CPlayer* pPlayer)
 			{
 				pCCha->SetToMainCha(bIsDie);
 
-				pPlayer->GetMainCha()->ResetBirthInfo();
+				if (pMainCha)
+					pMainCha->ResetBirthInfo();
 			}
 			else
 			{
 				pCCha->ResetBirthInfo();
 			}
 		}
+		CCharacter* pSaveCha = pPlayer->GetCtrlCha();
+		if (!pSaveCha)
+			pSaveCha = pMainCha ? pMainCha : pCCha;
+		const Point SSavePos = pSaveCha ? pSaveCha->GetPos() : SSrcPos;
 
 		ToLogService("map", "atorID = {}, begin goout", pPlayer->GetDBChaId());
 
-		if(game_db.SavePlayer(pPlayer, enumSAVE_TYPE_OFFLINE)==false)
-		{
-			//LG("enter_map", "SavePlayer[%s]", pPlayer->GetMainCha()->GetName());
-			ToLogService("map", "SavePlayer[{}] failed", pPlayer->GetMainCha()->GetName());
-		}
+		const bool bNeedsSeparatePosSave = (bIsDie || !bSavePos);
+		const bool bSaved = SaveReleasedPlayerState(pPlayer, pSrcMap, bNeedsSeparatePosSave, SSavePos);
 
 		if (bIsDie || !bSavePos) // 
 		{
-			game_db.SavePlayerPos(pPlayer);
 			pCCha->SetSubMap(pSrcMap);
 			pCCha->SetPos(SSrcPos);
 		}
 
-		DelPlayerIdx(pPlayer->GetDBChaId());
-		g_pGameApp->m_dwPlayerCnt--;
-		pPlayer->Free();
+		const auto dbChaId = pPlayer->GetDBChaId();
+		if (!bSaved)
+		{
+			ToLogService("map", "SavePlayer[{}] failed; keeping player state in pending-save quarantine",
+				(pMainCha ? pMainCha->GetName() : "<null-main-cha>"));
+			DetachReleasedPlayerSession(pPlayer, true);
+			DetachReleasedPlayerFromWorld(pPlayer);
+			QueuePendingPlayerSave(pPlayer, dbChaId, pSrcMap, SSrcPos, SSavePos, bNeedsSeparatePosSave);
+			ToLogService("map", "atorID = {}, goout deferred until pending save succeeds", dbChaId);
+			return;
+		}
 
 		//////////////////////////////////////////////////////////////////////////
 		// gate server
-		pPlayer->OnLogoff();
-		DELPLAYER(pPlayer);
+		DetachReleasedPlayerSession(pPlayer, true);
 		//////////////////////////////////////////////////////////////////////////
+		pPlayer->Free();
 
-		ToLogService("map", "atorID = {}, goout", pPlayer->GetDBChaId());
+		ToLogService("map", "atorID = {}, goout", dbChaId);
 	}
 }
 
 void CGameApp::GoOutGame(CPlayer* pPlayer, bool bOffLine, bool mOffLine)
 {
-    if(pPlayer && pPlayer->IsValid())
+    if(pPlayer)
 	{
+		std::unique_lock<std::recursive_mutex> commandLock(pPlayer->GetCommandMutex());
+		if (!pPlayer->IsValid())
+			return;
+
+		CCharacter* pMainCha = pPlayer->GetMainCha();
+		CCharacter* pCtrlCha = pPlayer->GetCtrlCha();
 		//here there is a bug and this the fix , gotta test the bug first before apply the fix //
 		if (g_Config.m_bOfflineMode && mOffLine) {
 			pPlayer->SetCanReceiveRequests(false);
 			return;
 		}
-		if(pPlayer->GetMainCha()->IsVolunteer()) {
-			pPlayer->GetMainCha()->Cmd_DelVolunteer();
+		if(pMainCha && pMainCha->IsVolunteer()) {
+			pMainCha->Cmd_DelVolunteer();
 		}
-		pPlayer->GetCtrlCha()->BreakAction();
+		if (pCtrlCha)
+			pCtrlCha->BreakAction();
 		if (bOffLine) {
 			pPlayer->MisLogout();
 		}
@@ -1049,11 +1387,12 @@ void CGameApp::GoOutGame(CPlayer* pPlayer, bool bOffLine, bool mOffLine)
 
 void CGameApp::NoticePlayerLogin(CPlayer *pCPlayer)
 {
-	if (!pCPlayer || !pCPlayer->GetCtrlCha())
+	CCharacter* pCtrlCha = pCPlayer ? pCPlayer->GetCtrlCha() : 0;
+	if (!pCPlayer || !pCtrlCha)
 		return;
 
 	//  :     +  trailer
-	auto WtPk = net::msg::serialize(net::msg::MmLoginMessage{pCPlayer->GetCtrlCha()->GetName()});
+	auto WtPk = net::msg::serialize(net::msg::MmLoginMessage{pCtrlCha->GetName()});
 
 	BEGINGETGATE();
 	GateServer	*pGateServer;
@@ -1078,23 +1417,31 @@ void CGameApp::AfterPlayerLogin(const char *cszPlyName)
 // 
 CCharacter* CGameApp::GetNewCharacter()
 {
+	if (!m_pCEntSpace)
+		return 0;
 	return m_pCEntSpace->GetNewCha();
 }
 
 // 
 CItem* CGameApp::GetNewItem()
 {
+	if (!m_pCEntSpace)
+		return 0;
 	return m_pCEntSpace->GetNewItem();
 }
 
 // NPC
 mission::CTalkNpc* CGameApp::GetNewTNpc()
 {
+	if (!m_pCEntSpace)
+		return 0;
 	return m_pCEntSpace->GetNewTNpc();
 }
 
 Entity* CGameApp::GetEntity(long lHandle)
 {
+	if (!m_pCEntSpace)
+		return 0;
 	return m_pCEntSpace->GetEntity(lHandle);
 }
 
@@ -1157,6 +1504,7 @@ BOOL CGameApp::InitMap()
 	ToLogService("common", "initialization map list...");
 	
 	mission::g_WorldEudemon.Load( "Eudemon", g_Config.m_szEqument, -1 );
+	ToLogService("common", "WorldEudemon initialized for equipment [{}].", g_Config.m_szEqument);
 
 	//Map
 	m_mapnum = static_cast<short>(g_Config.m_mapList.size());
@@ -1215,11 +1563,23 @@ BOOL CGameApp::InitMap()
 		//LG("init", "[%s] ok!\n", m_MapList[i]->GetName());
 		ToLogService("common", "map [{}] ok!", m_MapList[i]->GetName());
 	}
+	ToLogService("common", "map resource loop completed. map_count={}, map_list={}", m_mapnum, m_strMapNameList);
 	
-	
-	luaL_dofile(g_pLuaState, GetResPath("script/help/AddHelpNPC.lua"));
-	
-	luaL_dofile(g_pLuaState, GetResPath("script/monster/mlist.lua"));
+	const char* pszAddHelpNpcPath = GetResPath("script/help/AddHelpNPC.lua");
+	if (!pszAddHelpNpcPath)
+	{
+		ToLogService("common", "AddHelpNPC script path resolve failed!");
+		return FALSE;
+	}
+	luaL_dofile(g_pLuaState, pszAddHelpNpcPath);
+
+	const char* pszMonsterListPath = GetResPath("script/monster/mlist.lua");
+	if (!pszMonsterListPath)
+	{
+		ToLogService("common", "monster list script path resolve failed!");
+		return FALSE;
+	}
+	luaL_dofile(g_pLuaState, pszMonsterListPath);
 	
 	return TRUE;
 
@@ -1227,6 +1587,9 @@ BOOL CGameApp::InitMap()
 
 BOOL CGameApp::SummonNpc( BYTE byMapID, USHORT sAreaID, const char szNpc[], USHORT sTime )
 {
+	if (!szNpc)
+		return FALSE;
+
 	CMapRes* pMap = g_MapID.GetMap( byMapID );
 	if( pMap )
 	{
@@ -1247,10 +1610,8 @@ CMapRes *CGameApp::FindMapByName(const char *mapname, bool bIncUnRun)
 	{
 		CMapRes *pMap = m_MapList[i];
 		if(!pMap) continue; // 
-	    //BUG
-		/* if (!bIncUnRun)
+		if (!bIncUnRun)
 			if (!(pMap->IsOpen())) continue;
-		*/
 		if(!strcmp(pMap->GetName(), mapname))
 		{
 			break;
@@ -1312,7 +1673,10 @@ mission::CNpc* CGameApp::FindNpc( const char szName[] )
 	{
 		for(short i=0; i< m_mapnum; i++)
 		{
-			mission::CNpc* pNpc = m_MapList[i]->FindNpc( szName );
+			CMapRes* pMap = m_MapList[i];
+			if (!pMap)
+				continue;
+			mission::CNpc* pNpc = pMap->FindNpc( szName );
 			if( pNpc ) return pNpc;
 		}
 	}
@@ -1323,7 +1687,12 @@ void CGameApp::NotiGameReset(unsigned long ulLeftSec)
 {
 	char	szNotiMsg[1024];
 
-	if (_snprintf_s(szNotiMsg, sizeof(szNotiMsg), _TRUNCATE, RES_STRING(GM_GAMEAPP_CPP_00002), g_Config.m_szName, ulLeftSec, m_strMapNameList.c_str()) < 0) szNotiMsg[0] = '\0';
+	if (_snprintf_s(szNotiMsg, sizeof(szNotiMsg), _TRUNCATE, RES_STRING(GM_GAMEAPP_CPP_00002), g_Config.m_szName, ulLeftSec, m_strMapNameList.c_str()) < 0)
+	{
+		szNotiMsg[0] = '\0';
+		ToLogService("errors", LogLevel::Error, "NotiGameReset message formatting failed");
+		return;
+	}
 
 	//  :
 	auto wpk = net::msg::serialize(net::msg::McSysInfoMessage{szNotiMsg});
@@ -1332,19 +1701,24 @@ void CGameApp::NotiGameReset(unsigned long ulLeftSec)
 
 void CGameApp::BeginGetTNpc(void) 
 {
+	if (!m_pCEntSpace)
+		return;
 	m_pCEntSpace->BeginGetTNpc();
 }
 
 mission::CTalkNpc*	CGameApp::GetNextTNpc(void)
 {
+	if (!m_pCEntSpace)
+		return NULL;
 	return m_pCEntSpace->GetNextTNpc();
 }
 
-void CGameApp::SaveAllPlayer(void)
+bool CGameApp::SaveAllPlayer(void)
 {
 	BEGINGETGATE();
 	CPlayer	*pCPlayer;
 	GateServer	*pGateServer;
+	bool bAllSaved = true;
 	ToLogService("map", "Begin SaveAllPlayer==============================================================");
 	while (pGateServer = GETNEXTGATE())
 	{
@@ -1360,12 +1734,29 @@ void CGameApp::SaveAllPlayer(void)
 				break;
 			}
 			ToLogService("map", "SaveAllPlayer");
-			game_db.SavePlayer(pCPlayer, enumSAVE_TYPE_OFFLINE);
+			std::unique_lock<std::recursive_mutex> commandLock(pCPlayer->GetCommandMutex());
+			if (!game_db.SavePlayer(pCPlayer, enumSAVE_TYPE_OFFLINE))
+			{
+				bAllSaved = false;
+				ToLogService("errors", LogLevel::Error, "SaveAllPlayer failed for dbid={}", pCPlayer ? pCPlayer->GetDBChaId() : 0);
+			}
 			ToLogService("map", "");
 		}
 	}
-	game_db.GetMapMaskTable()->SaveAll(); // , 
-	ToLogService("map", "End SaveAllPlayer################################################################");
+	ProcessPendingPlayerSaves(GetTickCount(), true);
+	if (!m_PendingPlayerSaves.empty())
+		bAllSaved = false;
+	CTableMapMask* pMapMaskTable = game_db.GetMapMaskTable();
+	if (!pMapMaskTable)
+	{
+		ToLogService("errors", LogLevel::Error, "SaveAllPlayer skipped map-mask full save because map-mask table is null");
+	}
+	else
+	{
+		pMapMaskTable->SaveAll(); // , 
+	}
+	ToLogService("map", "End SaveAllPlayer################################################################ result={}, pending={}", bAllSaved, m_PendingPlayerSaves.size());
+	return bAllSaved;
 }
 
 void CGameApp::DataStatistic(void)

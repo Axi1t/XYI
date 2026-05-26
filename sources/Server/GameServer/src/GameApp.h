@@ -28,6 +28,8 @@
 #include "CommFunc.h"
 #include "EntityAlloc.h"
 #include "MapRes.h"
+
+#include <vector>
 #include "PicSet.h"
 
 #define defMAX_CHARINFO_NO 2500
@@ -188,10 +190,17 @@ public:
 	BOOL		SummonNpc( BYTE byMapID, USHORT sAreaID, const char szNpc[], USHORT sTime );
 
 	// 
-	mission::CEventEntity* CreateEntity( BYTE byType ) { return m_pCEntSpace->GetEventEntity( byType ); }
+	mission::CEventEntity* CreateEntity( BYTE byType )
+	{
+		if( !m_pCEntSpace )
+		{
+			return NULL;
+		}
+		return m_pCEntSpace->GetEventEntity( byType );
+	}
 	
 	void		NotiGameReset(unsigned long ulLeftSec);
-	void		SaveAllPlayer(void);
+	bool		SaveAllPlayer(void);
 
 	void		SetEntityEnableLog(bool bValid = true);
 	CSkillTempData*	GetSkillTData(short sSkillNo, char chSkillLv);
@@ -280,6 +289,29 @@ protected:
 	void	GameItemRun(DWORD dwCurTime);
 	void	MapMgrRun(DWORD dwCurTime);
 
+private:
+	struct SPendingPlayerSave
+	{
+		CPlayer* pPlayer;
+		DWORD dwDBChaId;
+		DWORD dwFirstTryTick;
+		DWORD dwLastTryTick;
+		DWORD dwAttemptCount;
+		SubMap* pSaveMap;
+		Point SRuntimePos;
+		Point SSavePos;
+		bool bSavePositionSeparately;
+	};
+
+	bool	SaveReleasedPlayerState(CPlayer* pPlayer, SubMap* pSaveMap, bool bSavePositionSeparately, const Point& SSavePos);
+	void	DetachReleasedPlayerSession(CPlayer* pPlayer, bool bRemoveIndex);
+	void	DetachReleasedPlayerFromWorld(CPlayer* pPlayer);
+	void	QueuePendingPlayerSave(CPlayer* pPlayer, DWORD dwDBChaId, SubMap* pSaveMap, const Point& SRuntimePos, const Point& SSavePos, bool bSavePositionSeparately);
+	bool	TryFlushPendingPlayerSave(DWORD dwDBChaId, const char* pszContext);
+	void	ProcessPendingPlayerSaves(DWORD dwCurTime, bool bForceAll);
+
+	std::vector<SPendingPlayerSave> m_PendingPlayerSaves;
+
 protected:
 	std::vector<CMapRes*> m_MapList;
 	short	 m_mapnum;
@@ -323,6 +355,10 @@ private:
 
 inline CMapRes* CGameApp::GetMap(int no)
 { 
+	if( no < 0 || no >= static_cast<int>(m_MapList.size()) )
+	{
+		return NULL;
+	}
 	return m_MapList[no]; 
 }
 	
@@ -350,7 +386,10 @@ inline void	CGameApp::DelPlayerIdx(DWORD dwDBID)
 
 inline CPlayer* CGameApp::GetPlayerByDBID(DWORD dwDBID)
 {
-	return _PlayerIdx[dwDBID];
+	std::map<DWORD, CPlayer*>::iterator it = _PlayerIdx.find(dwDBID);
+	if (it == _PlayerIdx.end())
+		return NULL;
+	return it->second;
 }
 
 inline	CPlayer*	CGameApp::GetPlayerByMainChaName(	const	char*	sMainChaName	)
@@ -380,6 +419,11 @@ inline	CPlayer*	CGameApp::GetPlayerByMainChaName(	const	char*	sMainChaName	)
 // 
 inline CSkillTempData* CGameApp::GetSkillTData(short sSkillNo, char chSkillLv)
 {
+	if (sSkillNo < 0 || sSkillNo > defMAX_SKILL_NO)
+		return 0;
+	if (chSkillLv < 0 || chSkillLv > defMAX_SKILL_LV)
+		return 0;
+
 	if (!m_pCSkillTData[sSkillNo][chSkillLv])
 	{
 		m_pCSkillTData[sSkillNo][chSkillLv] = m_SkillTDataHeap.Get();
@@ -435,22 +479,34 @@ inline CSkillTempData* CGameApp::GetSkillTData(short sSkillNo, char chSkillLv)
 
 inline void CGameApp::SetSkillTDataRange(short *psRange)
 {
+	if (!psRange)
+		return;
 	if (m_sSkillSetNo < 0 || m_sSkillSetNo > defMAX_SKILL_NO)
 		return;
 	if (m_chSkillSetLv < 0 || m_chSkillSetLv > defMAX_SKILL_LV)
 		return;
 
-	memcpy(m_pCSkillTData[m_sSkillSetNo][m_chSkillSetLv]->sRange, psRange, sizeof(short) * defSKILL_RANGE_EXTEP_NUM);
+	CSkillTempData* pSkillTData = m_pCSkillTData[m_sSkillSetNo][m_chSkillSetLv];
+	if (!pSkillTData)
+		return;
+
+	memcpy(pSkillTData->sRange, psRange, sizeof(short) * defSKILL_RANGE_EXTEP_NUM);
 }
 
 inline void CGameApp::SetSkillTDataState(short *psState)
 {
+	if (!psState)
+		return;
 	if (m_sSkillSetNo < 0 || m_sSkillSetNo > defMAX_SKILL_NO)
 		return;
 	if (m_chSkillSetLv < 0 || m_chSkillSetLv > defMAX_SKILL_LV)
 		return;
 
-	memcpy(m_pCSkillTData[m_sSkillSetNo][m_chSkillSetLv]->sStateParam, psState, sizeof(short) * defSKILL_STATE_PARAM_NUM);
+	CSkillTempData* pSkillTData = m_pCSkillTData[m_sSkillSetNo][m_chSkillSetLv];
+	if (!pSkillTData)
+		return;
+
+	memcpy(pSkillTData->sStateParam, psState, sizeof(short) * defSKILL_STATE_PARAM_NUM);
 }
 
 // 
@@ -476,12 +532,20 @@ inline void CGameApp::InitSStateTraOnTime()
 
 inline long CGameApp::GetSStateTraOnTime(unsigned char uchStateID, unsigned char uchStateLv)
 {
+	if (uchStateID > AREA_STATE_MAXID)
+		return 0;
+	if (uchStateLv > SKILL_STATE_LEVEL)
+		return 0;
+
 	return m_lSStateTraOnTime[uchStateID][uchStateLv];
 }
 
 // 
 inline CCharacter* CGameApp::FindPlayerChaByName(const char* cszChaName)
 {
+	if (!cszChaName)
+		return 0;
+
 	BEGINGETGATE();
 	CPlayer	*pCPlayer;
 	CCharacter	*pCha = 0;
@@ -512,6 +576,9 @@ inline CCharacter* CGameApp::FindPlayerChaByName(const char* cszChaName)
 
 inline CCharacter* CGameApp::FindPlayerChaByNameLua(const char* cszChaName)
 {
+	if (!cszChaName)
+		return 0;
+
 	BEGINGETGATE();
 	CPlayer	*pCPlayer;
 	CCharacter	*pCha = 0;
@@ -533,7 +600,10 @@ inline CCharacter* CGameApp::FindPlayerChaByNameLua(const char* cszChaName)
 
 			if (!pCha)
 				continue;
-			if (!strcmp(pCha->GetPlayer()->GetMainCha()->GetName(), cszChaName)) // 
+			CPlayer* pPlayer = pCha->GetPlayer();
+			if (!pPlayer || !pPlayer->GetMainCha())
+				continue;
+			if (!strcmp(pPlayer->GetMainCha()->GetName(), cszChaName)) // 
 				return pCha;
 		}
 	}
@@ -544,6 +614,11 @@ inline CCharacter* CGameApp::FindPlayerChaByNameLua(const char* cszChaName)
 
 inline int CGameApp::FindPlayerChaByActNameLua(const char* cszChaName, CCharacter* chas[3])
 {
+	if (!cszChaName)
+		return 0;
+	if (!chas)
+		return 0;
+
 	BEGINGETGATE();
 	CPlayer	*pCPlayer;
 	CCharacter	*pCha = 0;
@@ -568,14 +643,24 @@ inline int CGameApp::FindPlayerChaByActNameLua(const char* cszChaName, CCharacte
 
 			if (!pCha)
 				continue;
-			if (!strcmp(pCha->GetPlayer()->GetActName(), cszChaName)) // 
+			CPlayer* pPlayer = pCha->GetPlayer();
+			if (!pPlayer)
+				continue;
+			if (!strcmp(pPlayer->GetActName(), cszChaName)) // 
+			{
+				if (count >= 3)
+					return count;
 				chas[count++] = pCha;
+			}
 		}
 	}
 
 	return count;
 }
 inline bool CGameApp::DealAllInGuild(int guildID, const char* luaFunc, const char* luaParam) {
+	if (!luaFunc)
+		return false;
+
 	BEGINGETGATE();
 	CPlayer* pCPlayer;
 	CCharacter* pCha = 0;
@@ -594,8 +679,11 @@ inline bool CGameApp::DealAllInGuild(int guildID, const char* luaFunc, const cha
 
 			if (!pCha)
 				continue;
-			if (pCha->GetPlayer()->GetMainCha()->GetValidGuildID() == guildID) {
-				if (luaParam != "") {
+			CPlayer* pPlayer = pCha->GetPlayer();
+			if (!pPlayer || !pPlayer->GetMainCha())
+				continue;
+			if (pPlayer->GetMainCha()->GetValidGuildID() == guildID) {
+				if (luaParam && luaParam[0] != '\0') {
 					g_luaAPI.Call(luaFunc, pCha, luaParam);
 				}
 				else {
@@ -699,6 +787,9 @@ inline CCharacter* CGameApp::FindMainPlayerChaByID(unsigned long ulChaID)
 // WorldID
 inline CCharacter* CGameApp::FindChaByID(unsigned long ulChaID)
 {
+	if (!m_pCEntSpace)
+		return 0;
+
 	CCharacter	*pCCha;
 	m_pCEntSpace->BeginGetCha();
 	while (pCCha = m_pCEntSpace->GetNextCha())
@@ -712,6 +803,11 @@ inline CCharacter* CGameApp::FindChaByID(unsigned long ulChaID)
 
 inline CCharacter* CGameApp::FindChaByName(const char* cszChaName)
 {
+	if (!cszChaName)
+		return 0;
+	if (!m_pCEntSpace)
+		return 0;
+
 	CCharacter	*pCCha;
 	m_pCEntSpace->BeginGetCha();
 	while (pCCha = m_pCEntSpace->GetNextCha())
@@ -745,10 +841,40 @@ extern std::unordered_map<int, CItemRecordAttr> g_itemAttrMap;
 extern CCharacter*		g_pCSystemCha;		// 
 extern SubMap *			g_pScriptMap;		// 
 extern long				g_lDeftMMaskLight;	// 
-extern std::string			g_strChaState[2];	// 01
-extern uLong			g_ulCurID;
-extern Long				g_lCurHandle;
 extern HANDLE			hConsole;
+
+enum class EChaStateScratchSlot
+{
+	Main,
+	Boat,
+};
+
+std::string& GetChaStateScratch(EChaStateScratchSlot slot);
+void SetChaStateScratch(EChaStateScratchSlot slot, std::string value);
+void ClearChaStateScratch(EChaStateScratchSlot slot);
+
+struct SCurrentEntityContext
+{
+	uLong _id{0};
+	Long _handle{-1};
+};
+
+class CCurrentEntityScope final
+{
+public:
+	CCurrentEntityScope(uLong id, Long handle);
+	~CCurrentEntityScope();
+
+	CCurrentEntityScope(const CCurrentEntityScope&) = delete;
+	CCurrentEntityScope& operator=(const CCurrentEntityScope&) = delete;
+
+private:
+	SCurrentEntityContext _context{};
+	SCurrentEntityContext* _previous{};
+};
+
+SCurrentEntityContext GetCurrentEntityContext();
+bool HasCurrentEntityContext();
 
 #define C_PRINT(s, ...) \
 	SetConsoleTextAttribute(hConsole, 14); \

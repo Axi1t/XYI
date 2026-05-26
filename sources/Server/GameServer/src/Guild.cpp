@@ -21,6 +21,8 @@ BOOL Guild::lua_CreateGuild(CCharacter* pCha)//,1-,2-
 }
 void Guild::cmd_CreateGuild(CCharacter* pCha, bool confirm, cChar *guildname, cChar *passwd)
 {
+	if (!pCha)
+		return;
 	if(pCha->GetPlayer()->m_GuildState.IsFalse(emGuildGetName))
 	{
 		return;
@@ -173,12 +175,14 @@ void Guild::cmd_GuildLeave(CCharacter* pCha)
 }
 void Guild::cmd_GuildDisband(CCharacter* pCha,cChar *passwd)
 {
-
+	if (!pCha)
+		return;
 	game_db.GuildDisband(pCha,passwd);
 }
 void Guild::cmd_GuildMotto(CCharacter* pCha,cChar *motto)
 {
-
+	if (!pCha)
+		return;
 	game_db.GuildMotto(pCha,motto);
 }
 void Guild::cmd_GuildChallenge( CCharacter* pCha, BYTE byLevel, DWORD dwMoney )

@@ -39,7 +39,7 @@ namespace mission
 		m_sNpcID = 0;
 		m_byShowType = 0;
 		memset( m_szMsgProc, 0, ROLE_MAXSIZE_MSGPROC );
-		memset( m_szName, 0, 128 );
+		memset( m_szName, 0, sizeof(m_szName) );
 	}
 
 	BOOL CNpc::Load( const CNpcRecord& recNpc, const CChaRecord& recChar )
@@ -91,86 +91,45 @@ namespace mission
 	void CTalkNpc::Clear()
 	{
 		m_sTime = 0;
-		m_bSummoned = FALSE;		
+		m_bSummoned = FALSE;
+		m_byNumTrigger = 0;
+		memset(m_Trigger, 0, sizeof(m_Trigger));
 	}
 
 	BOOL CTalkNpc::InitScript( const char szFunc[], const char szName[] )
 	{
-		if( szFunc[0] == '0' ) return TRUE;
+		if( !szFunc || szFunc[0] == '\0' || szFunc[0] == '0' ) return TRUE;
 
-		// NPC
-		lua_getglobal( g_pLuaState, "ResetNpcInfo" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "ResetNpcInfo" );
-			return FALSE;
-		}
+		const char* safeName = szName ? szName : "";
 
-		luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-		lua_pushstring( g_pLuaState, szName );
-
-		int nStatus = lua_pcall( g_pLuaState, 2, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call("ResetNpcInfo", static_cast<mission::CNpc*>(this), safeName) )
 		{
 			//LG( "NpcInit", "npc[%s][ResetNpcInfo]!", szName );
-			ToLogService("common", "npc[{}]'s script init dispose function[ResetNpcInfo]transfer failed!", szName );
+			ToLogService("common", "npc[{}]'s script init dispose function[ResetNpcInfo]transfer failed!", safeName );
 			//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_NPC_CPP_00001), szName); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
-			return FALSE;
-		}
-		lua_settop(g_pLuaState, 0);
-
-		// NPC
-		lua_getglobal( g_pLuaState, szFunc );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			g_logManager.InternalLog(LogLevel::Debug, "common", szFunc );
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_NPC_CPP_00001), safeName) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 			return FALSE;
 		}
 
-		nStatus = lua_pcall( g_pLuaState, 0, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call(szFunc) )
 		{
-			//LG( "NpcInit", "npc[%s][%s]!", szName, szFunc );
-			ToLogService("common", "npc[{}]'s script data dispose function[{}]transfer failed!", szName, szFunc );
+			//LG( "NpcInit", "npc[%s][%s]!", safeName, szFunc );
+			ToLogService("common", "npc[{}]'s script data dispose function[{}]transfer failed!", safeName, szFunc );
 			//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_NPC_CPP_00002), szName, szFunc); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
-			return FALSE;
-		}
-		lua_settop(g_pLuaState, 0);
-
-		// NPC
-		lua_getglobal( g_pLuaState, "GetNpcInfo" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "GetNpcInfo" );
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_NPC_CPP_00002), safeName, szFunc) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 			return FALSE;
 		}
 
-		luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-		lua_pushstring( g_pLuaState, szName );
-
-		nStatus = lua_pcall( g_pLuaState, 2, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call("GetNpcInfo", static_cast<mission::CNpc*>(this), safeName) )
 		{
 			//LG( "NpcInit", "npc[%s][GetNpcInfo]!", szName );
-			ToLogService("common", "npc[{}]'s script init dispose function[GetNpcInfo]transfer failed!", szName );
+			ToLogService("common", "npc[{}]'s script init dispose function[GetNpcInfo]transfer failed!", safeName );
 			//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_NPC_CPP_00003), szName); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_NPC_CPP_00003), safeName) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 			return FALSE;
 		}
-		lua_settop(g_pLuaState, 0);
 
-		strncpy_s(m_szName, sizeof(m_szName), szName ? szName : "", _TRUNCATE);
+		strncpy_s(m_szName, sizeof(m_szName), safeName, _TRUNCATE);
 		return TRUE;
 	}
 
@@ -178,7 +137,7 @@ namespace mission
 	{
 		Clear();
 		// npc
-		SetEyeshotAbility( false );	
+		SetEyeshotAbility( false );
 
 		// npc
 		InitScript( recNpc.szMsgProc, recNpc.szName );
@@ -192,7 +151,7 @@ namespace mission
 
 		m_ID = g_pGameApp->m_Ident.GetID();
 		Char szLogName[defLOG_NAME_LEN] = "";
-		_snprintf_s(szLogName, sizeof(szLogName), _TRUNCATE, "Cha-%s+%u", GetName(), GetID());
+		if (_snprintf_s(szLogName, sizeof(szLogName), _TRUNCATE, "Cha-%s+%u", GetName(), GetID()) < 0) szLogName[0] = '\0';
 		SetLogName(szLogName);
 
 		m_pCChaRecord = (CChaRecord*)&recChar;
@@ -213,16 +172,22 @@ namespace mission
 
 	BOOL CTalkNpc::IsMapNpc( const char szMap[], USHORT sID )
 	{
-		assert( GetSubMap() != NULL );
+		if( !szMap || !GetSubMap() )
+			return FALSE;
 		return strcmp( szMap, GetSubMap()->GetName() ) == 0 && m_sNpcID == sID;
 	}
 
 	HRESULT CTalkNpc::MsgProc( CCharacter& character, net::RPacket& packet )
 	{
+		ToLogService("common", LogLevel::Debug, "CTalkNpc::MsgProc called for npcId={}", GetID());
+
 		//if( m_sScriptID == INVALID_SCRIPT_NPCHANDLE )
 		//	return EN_OK;
-		
-		// 
+
+		if( IsHide() )
+			return EN_FAILER;
+
+		//
 		if( character.GetTradeData() )
 		{
 			//character.SystemNotice( "npc!" );
@@ -266,30 +231,14 @@ namespace mission
 		//	return EN_FAILER;
 		//}
 
-		// NPC
-		lua_getglobal( g_pLuaState, "NpcProc" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "NpcProc" );
-			return FALSE;
-		}
-
-		luabridge::push( g_pLuaState, &character );
-		luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-		luabridge::push( g_pLuaState, &packet );
-		lua_pushnumber( g_pLuaState, m_sScriptID );
-
-		int nStatus = lua_pcall( g_pLuaState, 4, 0, 0 );
-		if( nStatus )
+		ToLogService("common", LogLevel::Debug, "CTalkNpc::MsgProc: calling NpcProc Lua function, scriptID={}, packet={}", m_sScriptID, packet.PrintCommand());
+		if( !g_luaAPI.Call("NpcProc", &character, static_cast<mission::CNpc*>(this), &packet, static_cast<int>(m_sScriptID)) )
 		{
 			//character.SystemNotice( "npc[%s][NpcProc]!", m_name );
 			character.SystemNotice( RES_STRING(GM_NPC_CPP_00009), m_name );
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
+			ToLogService("common", LogLevel::Error, "CTalkNpc::MsgProc: NpcProc Lua call failed");
 			return EN_FAILER;
 		}
-		lua_settop(g_pLuaState, 0);
 
 		return EN_OK;
 	}
@@ -299,31 +248,15 @@ namespace mission
 		if( !m_bHasMission )
 			return TRUE;
 
-		lua_getglobal( g_pLuaState, "NpcState" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "NpcState" );
-			return FALSE;
-		}
-
-		luabridge::push( g_pLuaState, &character );
-		lua_pushnumber( g_pLuaState, GetID() );
-		lua_pushnumber( g_pLuaState, m_sScriptID );
-
-		int nStatus = lua_pcall( g_pLuaState, 3, 1, 0 );
-		if( nStatus )
+		auto result = g_luaAPI.CallR<int>("NpcState", &character, static_cast<int>(GetID()), static_cast<int>(m_sScriptID));
+		if( !result )
 		{
 			//character.SystemNotice( "npc[%s][NpcState]!", m_name );
 			character.SystemNotice( RES_STRING(GM_NPC_CPP_00010), m_name );
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
 			return FALSE;
 		}
 
-		DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-		lua_settop(g_pLuaState, 0);
-		if( dwResult != LUA_TRUE )
+		if( *result != LUA_TRUE )
 		{
 			//character.SystemNotice( "npc[%s][NpcState]!", m_name );
 			character.SystemNotice( RES_STRING(GM_NPC_CPP_00011), m_name );
@@ -353,12 +286,11 @@ namespace mission
 	{
 		if( wIndex >= m_byNumTrigger )
 			return;
-	
-		NPC_TRIGGER_DATA Info[ROLE_MAXNUM_NPCTRIGGER];
-		memset( Info, 0, sizeof(NPC_TRIGGER_DATA)*ROLE_MAXNUM_NPCTRIGGER );
-		memcpy( Info, m_Trigger, sizeof(NPC_TRIGGER_DATA)*m_byNumTrigger );
-		memcpy( m_Trigger, Info + wIndex, sizeof(NPC_TRIGGER_DATA)*wIndex );
-		memcpy( m_Trigger + wIndex, Info + wIndex + 1, sizeof(NPC_TRIGGER_DATA)*(m_byNumTrigger - wIndex - 1) );
+
+		for( WORD j = wIndex; j < m_byNumTrigger - 1; j++ )
+		{
+			m_Trigger[j] = m_Trigger[j + 1];
+		}
 		m_byNumTrigger--;
 	}
 
@@ -409,22 +341,11 @@ namespace mission
 				if( ++m_Trigger[i].wParam4 < m_Trigger[i].wParam2 )
 					continue;
 
-				// lua
-				lua_getglobal( g_pLuaState, "TriggerProc" );
-				if( !lua_isfunction( g_pLuaState, -1 ) )
-				{
-					lua_pop( g_pLuaState, 1 );
-					ToLogService("common", "TriggerProc" );
-					return;
-				}
-
-				luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wTID );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wParam1 );
-				lua_pushnumber( g_pLuaState, m_Trigger[i].wParam2 );
-
-				int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-				if( nStatus )
+				auto result = g_luaAPI.CallR<int>("TriggerProc", static_cast<mission::CNpc*>(this),
+					static_cast<int>(m_Trigger[i].wTID),
+					static_cast<int>(m_Trigger[i].wParam1),
+					static_cast<int>(m_Trigger[i].wParam2));
+				if( !result )
 				{
 #ifdef ROLE_DEBUG_INFO
 					//  printf  
@@ -432,14 +353,10 @@ namespace mission
 #endif
 					//LG( "trigger_error", "CTalkNpc::TimeOut:[TriggerProc]!" );
 					ToLogService("errors", LogLevel::Error, "CTalkNpc::TimeOut:task dispose fuction[TriggerProc]transfer failed!" );
-					lua_callalert( g_pLuaState, nStatus );
-					lua_settop(g_pLuaState, 0);
 					continue;
 				}
 
-				DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-				lua_settop(g_pLuaState, 0);
-				if( dwResult == LUA_TRUE )
+				if( *result == LUA_TRUE )
 				{
 					// 
 					switch( m_Trigger[i].wParam1 )
@@ -463,7 +380,7 @@ namespace mission
 							{
 #ifdef ROLE_DEBUG_INFO
 								ToLogService("common", "CTalkNpc::TimeOut: clear trigger, ID = {}, Num = {}, param1 = {}, param2 = {}, param3 = {}, param4 = {}", 
-									m_Trigger[i].wTID, m_byNumTrigger, m_Trigger[i].wParam1, m_Trigger[i].wParam1,
+									m_Trigger[i].wTID, m_byNumTrigger, m_Trigger[i].wParam1, m_Trigger[i].wParam2,
 									m_Trigger[i].wParam3, m_Trigger[i].wParam4 );
 #endif
 								// 
@@ -476,7 +393,7 @@ namespace mission
 							//LG( "trigger_error", "!" );
 							ToLogService("errors", LogLevel::Error, "unknown time trigger distance taye!" );
 							//  printf    snprintf + InternalLog
-						{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_NPC_CPP_00013), m_Trigger[i].wTID); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
+						{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_NPC_CPP_00013), m_Trigger[i].wTID) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 							ClearTrigger( i-- );
 						}
 						break;
@@ -484,7 +401,7 @@ namespace mission
 
 #ifdef ROLE_DEBUG_INFO
 					ToLogService("common", "CTalkNpc::TimeOut: clear trigger, ID = {}, Num = {}, param1 = {}, param2 = {}, param3 = {}, param4 = {}", 
-						m_Trigger[i].wTID, m_byNumTrigger, m_Trigger[i].wParam1, m_Trigger[i].wParam1,
+						m_Trigger[i].wTID, m_byNumTrigger, m_Trigger[i].wParam1, m_Trigger[i].wParam2,
 						m_Trigger[i].wParam3, m_Trigger[i].wParam4 );
 #endif
 				}
@@ -520,12 +437,14 @@ namespace mission
 
 	BOOL CTradeNpc::Sale( CCharacter& character, net::RPacket& packet )
 	{
-		return TRUE;
+		ToLogService("errors", LogLevel::Warning, "CTradeNpc::Sale called but not implemented for npc[{}]", m_name );
+		return FALSE;
 	}
 
 	BOOL CTradeNpc::Buy( CCharacter& character, net::RPacket& packet )
 	{
-		return TRUE;
+		ToLogService("errors", LogLevel::Warning, "CTradeNpc::Buy called but not implemented for npc[{}]", m_name );
+		return FALSE;
 	}
 
 	//-----------------------------------------------------

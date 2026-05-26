@@ -23,6 +23,31 @@ let private resolveMapName (cfg: Corsairs.GroupServer.Config.GroupServerConfig) 
         | true, map -> map
         | _ -> "garner"
 
+let private normalizeNewCharacterDefaults (character: Character) =
+    let mutable changed = false
+
+    if String.IsNullOrWhiteSpace(character.Job) then
+        character.Job <- "Newbie"
+        changed <- true
+
+    if String.IsNullOrWhiteSpace(character.LoginCha) then
+        character.LoginCha <- "0,0"
+        changed <- true
+
+    if String.IsNullOrWhiteSpace(character.Kitbag) then
+        character.Kitbag <- "0"
+        changed <- true
+
+    if String.IsNullOrWhiteSpace(character.MapMask) then
+        character.MapMask <- "0"
+        changed <- true
+
+    if not character.Imp.HasValue then
+        character.Imp <- Nullable 0
+        changed <- true
+
+    changed
+
 // ══════════════════════════════════════════════════════════
 //  TP_BGNPLAY — Выбор персонажа и вход в игру
 // ══════════════════════════════════════════════════════════
@@ -90,6 +115,13 @@ let handleTpBgnplay (ctx: HandlerContext) (ch: GateServerIO) (sess: uint32) (pla
                 if isNull (box character) then
                     sendErr Commands.ERR_PT_INERR
                 else
+                    let defaultsChanged = normalizeNewCharacterDefaults character
+                    if defaultsChanged then
+                        db.SaveChanges() |> ignore
+                        ctx.Logger.LogWarning(
+                            "TP_BGNPLAY: исправлены стартовые поля персонажа {Name} id={Id}: job={Job}, login_cha={LoginCha}, kitbag={Kitbag}, map_mask={MapMask}, IMP={Imp}",
+                            character.Name, character.Id, character.Job, character.LoginCha, character.Kitbag, character.MapMask, character.Imp)
+
                     // Валидация статов
                     let maxVal = cfg.MaxStatValue
                     if character.Strength > maxVal || character.Dexterity > maxVal
@@ -270,11 +302,17 @@ let handleTpNewcha (ctx: HandlerContext) (ch: GateServerIO) (sess: uint32) (play
                     let newChar = Character()
                     newChar.AccountId <- int auth.ActId
                     newChar.Name <- chaName
-                    newChar.Job <- ""
+                    newChar.Job <- "Newbie"
+                    // degree=0 is the legacy "first enter" marker: GameServer calls NewChaInit().
+                    // Selection packets expose it as level 1 through toCharacterSlot.
                     newChar.Level <- 0s
                     newChar.MapName <- mapName
                     newChar.MainMap <- mapName
+                    newChar.MapMask <- "0"
                     newChar.BirthCity <- birthplace
+                    newChar.LoginCha <- "0,0"
+                    newChar.Kitbag <- "0"
+                    newChar.Imp <- Nullable 0
                     newChar.LookData <- lookData
                     newChar.CreatedAt <- DateTimeOffset.UtcNow
                     newChar.LastLoginAt <- DateTimeOffset.UtcNow

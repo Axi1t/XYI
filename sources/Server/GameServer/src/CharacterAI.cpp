@@ -9,6 +9,7 @@
 
 void CCharacter::SrcFightTar(CFightAble *pTar, dbc::Short sSkillID)
 {
-	Point	Path[2] = {GetShape().centre, pTar->GetShape().centre};
-	Cmd_BeginSkillDirect(sSkillID, pTar);
+	if (!pTar)
+		return;
+	Cmd_BeginSkillByEntity(sSkillID, pTar->GetID(), pTar->GetHandle());
 }

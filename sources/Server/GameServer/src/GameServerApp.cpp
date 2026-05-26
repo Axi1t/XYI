@@ -14,19 +14,40 @@ CLanguageRecord g_oLangRec;
 #include "SubMap.h"
 #include "GameApp.h"
 
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+
 extern BOOL	g_bGameEnd;
 
 namespace {
 bool IsPlayerBoundToGate(const GateServer* gate, const CPlayer* candidate) {
-    if (!gate || !candidate)
+    return gate && candidate && gate->ContainsPlayer(candidate);
+}
+
+CPlayer* FindPlayerByGateAddr(const GateServer* gate, DWORD gateAddr) {
+    if (!gate || gateAddr == 0)
+        return nullptr;
+
+    return dynamic_cast<CPlayer*>(gate->FindPlayerByGateAddr(gateAddr));
+}
+
+bool IsExpectedPlayerDbId(CPlayer* player, int64_t dbCharId) {
+    if (!player || dbCharId <= 0 ||
+        dbCharId > static_cast<int64_t>((std::numeric_limits<DWORD>::max)()))
         return false;
-    GatePlayer* node = gate->m_playerlist;
-    while (node) {
-        if (static_cast<const CPlayer*>(node) == candidate)
-            return true;
-        node = node->Next;
-    }
-    return false;
+
+    return player->GetDBChaId() == static_cast<DWORD>(dbCharId);
+}
+
+std::unique_lock<std::recursive_mutex> LockPlayerCommand(CPlayer* player, const char* context)
+{
+    (void)context;
+    if (!player)
+        return {};
+
+    return std::unique_lock<std::recursive_mutex>(player->GetCommandMutex());
 }
 } // namespace
 
@@ -36,15 +57,28 @@ bool IsPlayerBoundToGate(const GateServer* gate, const CPlayer* candidate) {
 
 void GateHandler::OnPacket(net::RPacket& packet)
 {
-    GateServer* gt = &_app->m_gtarray[_gateIndex];
+    if (!_app)
+        return;
+
+    GateServer* gt = _app->GetGateSlot(_gateIndex);
+    if (!gt)
+        return;
+
     if (!gt->IsValid()) return;
     _app->ProcessData(gt, packet);
 }
 
 void GateHandler::OnDisconnected(int reason)
 {
+    if (!_app || _app->GetGateSlot(_gateIndex) == nullptr)
+        return;
+
     //  recv thread    ,   game thread
-    _app->m_pendingDisconnect.store(_gateIndex);
+    {
+        std::lock_guard<std::mutex> lock(_app->m_eventMutex);
+        _app->m_pendingEvents.push({_gateIndex, false});
+    }
+    _app->m_cv.notify_all();
 }
 
 // 
@@ -64,10 +98,14 @@ GameServerApp::GameServerApp()
     m_gtnum = min(MAX_GATE, g_Config.m_nGateCnt);
     for (int i = 0; i < m_gtnum; ++i)
     {
-        m_gtarray[i].GetIP() = g_Config.m_szGateIP[i];
-        m_gtarray[i].GetPort() = g_Config.m_nGatePort[i];
-        m_gtarray[i].m_playerlist = NULL;
+        GateServer* gate = GetGateSlot(i);
+        if (!gate)
+            continue;
+
+        gate->SetEndpoint(g_Config.m_szGateIP[i], g_Config.m_nGatePort[i]);
+        gate->ClearPlayers();
         m_gateHandlers[i].Init(i, this);
+        std::lock_guard<std::recursive_mutex> lock(m_gateClientMutexes[i]);
         m_gateClients[i].SetHandler(&m_gateHandlers[i]);
     }
 
@@ -81,15 +119,83 @@ GameServerApp::~GameServerApp()
 {
     //
     m_exitFlag.store(true);
+    m_cv.notify_all();
     if (m_connectThread.joinable())
         m_connectThread.join();
 
     //   GateServer'
     for (int i = 0; i < m_gtnum; ++i)
     {
-        m_gateClients[i].Disconnect();
+        std::lock_guard<std::recursive_mutex> lock(m_gateClientMutexes[i]);
         m_gtarray[i].Invalid();
+        m_gateClients[i].Disconnect();
     }
+}
+
+GateServer* GameServerApp::GetGateSlot(int index)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_gateStateMutex);
+    if (index < 0 || index >= m_gtnum)
+        return nullptr;
+
+    return &m_gtarray[index];
+}
+
+std::vector<GateServer*> GameServerApp::SnapshotValidGates()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_gateStateMutex);
+    std::vector<GateServer*> gates;
+    gates.reserve(m_gtnum > 0 ? static_cast<size_t>(m_gtnum) : 0);
+    for (int i = 0; i < m_gtnum; ++i) {
+        if (m_gtarray[i].IsValid())
+            gates.push_back(&m_gtarray[i]);
+    }
+    return gates;
+}
+
+int GameServerApp::GetGateCount() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_gateStateMutex);
+    return m_gtnum;
+}
+
+GameServerApp::GateConnectResult GameServerApp::TryConnectGateClient(int index)
+{
+    GateServer* gate = GetGateSlot(index);
+    if (!gate)
+        return GateConnectResult::Skipped;
+
+    const auto endpoint = gate->GetEndpoint();
+    std::unique_lock<std::recursive_mutex> lock(m_gateClientMutexes[index]);
+    if (m_exitFlag.load() || gate->IsValid() ||
+        m_gateClients[index].IsConnected() || m_gateClients[index].HasPendingDisconnect())
+        return GateConnectResult::Skipped;
+
+    ToLogService("network", "connecting to GateServer {}:{}...", endpoint.ip.c_str(), endpoint.port);
+
+    if (!m_gateClients[index].Connect(endpoint.ip.c_str(), endpoint.port)) {
+        ToLogService("network", "connect to GateServer failed, ip = {}, port = {}.",
+            endpoint.ip.c_str(), endpoint.port);
+        return GateConnectResult::Failed;
+    }
+
+    gate->SetClient(&m_gateClients[index]);
+    ToLogService("network", "GateServer connected: {}:{}", endpoint.ip.c_str(), endpoint.port);
+    return GateConnectResult::Connected;
+}
+
+int GameServerApp::PollGateClient(int index, int maxPackets)
+{
+    GateServer* gate = GetGateSlot(index);
+    if (!gate)
+        return 0;
+
+    std::unique_lock<std::recursive_mutex> lock(m_gateClientMutexes[index], std::try_to_lock);
+    if (!lock.owns_lock() ||
+        (!m_gateClients[index].IsConnected() && !m_gateClients[index].HasPendingDisconnect()))
+        return 0;
+
+    return m_gateClients[index].PollPackets(maxPackets);
 }
 
 // 
@@ -102,31 +208,23 @@ void GameServerApp::ConnectGateLoop()
 
     while (!m_exitFlag.load())
     {
-        for (int i = 0; i < 1; i++)
+        const int gateCount = GetGateCount();
+        for (int i = 0; i < gateCount; i++)
         {
             if (m_exitFlag.load()) return;
 
-            if (!m_gtarray[i].IsValid() && !m_gateClients[i].IsConnected())
+            if (TryConnectGateClient(i) == GateConnectResult::Connected)
             {
-                ToLogService("network", "connecting to GateServer {}:{}...",
-                    m_gtarray[i].GetIP().c_str(), m_gtarray[i].GetPort());
-
-                if (m_gateClients[i].Connect(m_gtarray[i].GetIP().c_str(), m_gtarray[i].GetPort()))
                 {
-                    m_gtarray[i].SetClient(&m_gateClients[i]);
                     //  game thread   
-                    m_pendingConnect.store(i);
-                    ToLogService("network", "GateServer connected: {}:{}",
-                        m_gtarray[i].GetIP().c_str(), m_gtarray[i].GetPort());
+                    std::lock_guard<std::mutex> lock(m_eventMutex);
+                    m_pendingEvents.push({i, true});
                 }
-                else
-                {
-                    ToLogService("network", "connect to GateServer failed, ip = {}, port = {}.",
-                        m_gtarray[i].GetIP().c_str(), m_gtarray[i].GetPort());
-                }
+                m_cv.notify_all();
             }
         }
-        Sleep(dwInterval);
+        std::unique_lock<std::mutex> lock(m_sleepMutex);
+        m_cv.wait_for(lock, std::chrono::milliseconds(dwInterval), [this]{ return m_exitFlag.load(); });
     }
 }
 
@@ -136,29 +234,44 @@ void GameServerApp::ConnectGateLoop()
 
 void GameServerApp::HandlePendingEvents()
 {
-    //  pending connect
-    int ci = m_pendingConnect.exchange(-1);
-    if (ci >= 0 && ci < m_gtnum)
+    std::queue<std::pair<int, bool>> events;
     {
-        GateServer* gt = &m_gtarray[ci];
-        //  :    GateServer
-        auto wpkt = net::msg::serializeGmGateConnectCmd();
-        net::RPacket rpkt(wpkt.Data(), wpkt.GetPacketSize(), false);
-        g_pGameApp->ProcessNetMsg(NETMSG_GATE_CONNECTED, gt, rpkt);
+        std::lock_guard<std::mutex> lock(m_eventMutex);
+        events.swap(m_pendingEvents);
     }
 
-    //  pending disconnect
-    int di = m_pendingDisconnect.exchange(-1);
-    if (di >= 0 && di < m_gtnum)
+    while (!events.empty())
     {
-        auto const lock = std::lock_guard{m_mutdisconn};
-        GateServer* gt = &m_gtarray[di];
-        if (gt->IsValid() || gt->m_playerlist != nullptr)
+        auto evt = events.front();
+        events.pop();
+
+        int i = evt.first;
+        bool isConnect = evt.second;
+        GateServer* gt = GetGateSlot(i);
+        if (!gt)
         {
-            //  :    GateServer   playerlist
-            auto wpkt = net::msg::serializeGmGateDisconnect(0);
+            ToLogService("network", LogLevel::Warning, "ignored invalid GateServer event index {}", i);
+            continue;
+        }
+
+        if (isConnect)
+        {
+            //  pending connect
+            auto wpkt = net::msg::serializeGmGateConnectCmd();
             net::RPacket rpkt(wpkt.Data(), wpkt.GetPacketSize(), false);
-            g_pGameApp->ProcessNetMsg(NETMSG_GATE_DISCONNECT, gt, rpkt);
+            g_pGameApp->ProcessNetMsg(NETMSG_GATE_CONNECTED, gt, rpkt);
+        }
+        else
+        {
+            //  pending disconnect
+            auto const lock = std::lock_guard{m_mutdisconn};
+            if (gt->IsValid() || gt->HasPlayers())
+            {
+                //  :    GateServer   playerlist
+                auto wpkt = net::msg::serializeGmGateDisconnect(0);
+                net::RPacket rpkt(wpkt.Data(), wpkt.GetPacketSize(), false);
+                g_pGameApp->ProcessNetMsg(NETMSG_GATE_DISCONNECT, gt, rpkt);
+            }
         }
     }
 }
@@ -176,16 +289,19 @@ void GameServerApp::PeekPacket(unsigned long ms)
         HandlePendingEvents();
 
         int processed = 0;
-        for (int i = 0; i < m_gtnum; i++)
-        {
-            if (m_gateClients[i].IsConnected())
-                processed += m_gateClients[i].PollPackets(50);
-        }
+        const int gateCount = GetGateCount();
+        for (int i = 0; i < gateCount; i++)
+            processed += PollGateClient(i, 50);
 
         DWORD elapsed = GetTickCount() - start;
         if (elapsed >= ms) break;
 
-        if (processed == 0) Sleep(1);
+        if (processed == 0)
+        {
+            if (m_exitFlag.load())
+                break;
+            std::this_thread::yield();
+        }
 
     } while (true);
 }
@@ -198,16 +314,16 @@ void GameServerApp::DisconnectGate(GateServer* pGate)
 {
     if (pGate == nullptr) return;
 
-    //   GateServer
-    for (int i = 0; i < m_gtnum; ++i)
+    const int gateIndex = GetGateIndex(pGate);
+    if (gateIndex < 0)
+        return;
+
     {
-        if (&m_gtarray[i] == pGate)
-        {
-            m_gateClients[i].Disconnect();
-            pGate->Invalid();
-            return;
-        }
+        std::lock_guard<std::recursive_mutex> lock(m_gateClientMutexes[gateIndex]);
+        pGate->Invalid();
+        m_gateClients[gateIndex].Disconnect();
     }
+    m_cv.notify_all();
 }
 
 // 
@@ -280,6 +396,7 @@ void GameServerApp::HandleServeCall(GateServer* gt, net::RPacket& pk)
         }
         else
         {
+            auto commandLock = LockPlayerCommand(pCOldPly, "CMD_TM_KICKCHA");
             if (!IsPlayerBoundToGate(gt, pCOldPly)) {
                 ToLogService("network", LogLevel::Warning,
                     "CMD_TM_KICKCHA: player not found in gate list for chaDbId={}", lChaDbID);
@@ -309,6 +426,7 @@ void GameServerApp::HandleServeCall(GateServer* gt, net::RPacket& pk)
     }
     case CMD_TM_OFFLINE_MODE:
     {
+        auto const m = std::lock_guard{m_mutdisconn};
         net::msg::TmOfflineModeMessage offlineMsg;
         try {
             net::msg::deserialize(pk, offlineMsg);
@@ -317,21 +435,40 @@ void GameServerApp::HandleServeCall(GateServer* gt, net::RPacket& pk)
             retpk.WriteInt64(static_cast<uint8_t>(ReturnCode::OfflineMode::Unknown));
             break;
         }
-        // AUD-011: Validate pointer BEFORE casting
-        if (!IsValidNetworkPointer(offlineMsg.playerPtr)) {
+        if (offlineMsg.gateAddr <= 0 ||
+            offlineMsg.gateAddr > static_cast<int64_t>((std::numeric_limits<DWORD>::max)())) {
             ToLogService("errors", LogLevel::Error,
-                         "CMD_TM_OFFLINE_MODE: invalid player pointer value: {:x}", offlineMsg.playerPtr);
+                         "CMD_TM_OFFLINE_MODE: invalid gate address value: {}", offlineMsg.gateAddr);
             retpk.WriteInt64(static_cast<uint8_t>(ReturnCode::OfflineMode::Unknown));
             break;
         }
-        auto player = ToPointer<CPlayer>(offlineMsg.playerPtr);
+        if (offlineMsg.dbCharId <= 0 ||
+            offlineMsg.dbCharId > static_cast<int64_t>((std::numeric_limits<DWORD>::max)())) {
+            ToLogService("errors", LogLevel::Error,
+                         "CMD_TM_OFFLINE_MODE: invalid character id value: {}", offlineMsg.dbCharId);
+            retpk.WriteInt64(static_cast<uint8_t>(ReturnCode::OfflineMode::Unknown));
+            break;
+        }
+        CPlayer* player = FindPlayerByGateAddr(gt, static_cast<DWORD>(offlineMsg.gateAddr));
+        if (!player) {
+            ToLogService("network", LogLevel::Warning,
+                         "CMD_TM_OFFLINE_MODE: player not found in gate list for gateAddr={}",
+                         offlineMsg.gateAddr);
+            retpk.WriteInt64(static_cast<uint8_t>(ReturnCode::OfflineMode::Unknown));
+            break;
+        }
+        if (!IsExpectedPlayerDbId(player, offlineMsg.dbCharId)) {
+            ToLogService("network", LogLevel::Warning,
+                         "CMD_TM_OFFLINE_MODE: character id mismatch for gateAddr={}, dbCharId={}",
+                         offlineMsg.gateAddr, offlineMsg.dbCharId);
+            retpk.WriteInt64(static_cast<uint8_t>(ReturnCode::OfflineMode::Unknown));
+            break;
+        }
+        auto commandLock = LockPlayerCommand(player, "CMD_TM_OFFLINE_MODE");
         CCharacter* pCCha{};
 
         const auto return_code = [&]
         {
-            if (!player)
-                return ReturnCode::OfflineMode::Unknown;
-
             if (!IsPlayerBoundToGate(gt, player))
                 return ReturnCode::OfflineMode::Unknown;
 
@@ -395,20 +532,16 @@ void GameServerApp::HandleServeCall(GateServer* gt, net::RPacket& pk)
 
 bool GameServerApp::IsValidGate(int i)
 {
-    if (i < 0 || i >= m_gtnum) throw std::logic_error("gate index out of range!");
-
-    return m_gtarray[i].IsValid();
+    GateServer* gate = GetGateSlot(i);
+    return gate && gate->IsValid();
 }
 
 GateServer* GameServerApp::FindGate(char const* gt_name)
 {
-    for (int i = 0; i < m_gtnum; ++ i)
+    for (GateServer* gate : SnapshotValidGates())
     {
-        if (m_gtarray[i].IsValid())
-        {
-            if (m_gtarray[i].GetName().compare(gt_name) == 0)
-                return &m_gtarray[i];
-        }
+        if (gate->NameEquals(gt_name))
+            return gate;
     }
 
     return NULL;
@@ -418,6 +551,7 @@ int GameServerApp::GetGateIndex(const GateServer* gate) const
 {
     if (gate == nullptr) return -1;
 
+    std::lock_guard<std::recursive_mutex> lock(m_gateStateMutex);
     for (int i = 0; i < m_gtnum; ++i)
     {
         if (&m_gtarray[i] == gate)
@@ -428,11 +562,10 @@ int GameServerApp::GetGateIndex(const GateServer* gate) const
 
 GateServer* GameServerApp::GetGateByIndex(int index)
 {
-    if (index < 0 || index >= m_gtnum)
+    GateServer* gate = GetGateSlot(index);
+    if (!gate || !gate->IsValid())
         return nullptr;
-    if (!m_gtarray[index].IsValid())
-        return nullptr;
-    return &m_gtarray[index];
+    return gate;
 }
 
 
@@ -443,26 +576,12 @@ GateServer* GameServerApp::GetGateByIndex(int index)
 bool GameServerApp::AddPlayer(GatePlayer* gtplayer, GateServer* gt, unsigned long gtaddr)
 {
     if (gt == NULL || gtplayer == NULL) return false;
-    if (!gt->IsValid()) return false;
 	if (gtplayer->Next || gtplayer->Prev)
 	{
 		ToLogService("common", "when insert character, dbid {}, find it connect pointer is not empty!", gtplayer->GetDBChaId());
 		return false;
 	}
-
-    gtplayer->SetGate(gt);
-    gtplayer->SetGateAddr(gtaddr);
-
-    gtplayer->Prev = NULL;
-    gtplayer->Next = gt->m_playerlist;
-
-    if (gtplayer->Next != NULL)
-        gtplayer->Next->Prev = gtplayer;
-
-    gt->m_playerlist = gtplayer;
-
-	gt->AddPlayerCount();
-    return true;
+    return gt->AddPlayer(gtplayer, gtaddr);
 }
 
 bool GameServerApp::DelPlayer(GatePlayer* gtplayer)
@@ -470,57 +589,28 @@ bool GameServerApp::DelPlayer(GatePlayer* gtplayer)
     if (gtplayer == NULL) return false;
 
     GateServer* gt = gtplayer->GetGate();
-    if (gt == NULL || !gt->IsValid()) return false;
+    if (gt == NULL) return false;
 
-	if (gt->m_listcurplayer == gtplayer)
-		gt->m_listcurplayer = gtplayer->Next;
-    if ((gtplayer->Prev == NULL) && (gtplayer->Next == NULL))
-        {
-        if (gtplayer == gt->m_playerlist)
-            {
-				gt->m_playerlist = NULL;
-            }
-        else {
-            return false;}
-        }
-    else if ((gtplayer->Prev == NULL) && (gtplayer->Next != NULL))
-        {
-			if (gtplayer != gt->m_playerlist) return false;
-
-			gt->m_playerlist = gtplayer->Next;
-			gt->m_playerlist->Prev = NULL;
-
-        gtplayer->Next = NULL;
-        }
-    else if ((gtplayer->Prev != NULL) && (gtplayer->Next == NULL))
-        {
-        gtplayer->Prev->Next = NULL;
-
-        gtplayer->Prev = NULL;
-        }
-    else {
-        gtplayer->Prev->Next = gtplayer->Next;
-        gtplayer->Next->Prev = gtplayer->Prev;
-
-        gtplayer->Prev = NULL;
-        gtplayer->Next = NULL;
-        }
-
-	gt->DecPlayerCount();
-	return true;
+	return gt->RemovePlayer(gtplayer);
 }
 
 bool GameServerApp::KickPlayer(GatePlayer* gtplayer, long lTimeSec)
 {
-	return KickPlayer2(gtplayer);
+	return KickPlayer2(gtplayer, lTimeSec);
 }
 
-bool GameServerApp::KickPlayer2(GatePlayer *gtplayer)
+bool GameServerApp::KickPlayer2(GatePlayer* gtplayer, long lTimeSec)
 {
-	//  :   
-	auto pkt = net::msg::serialize(net::msg::MtKickUserMessage{gtplayer->GetDBChaId(), (int64_t)gtplayer->GetGateAddr(), 1});
-	gtplayer->GetGate()->SendData(pkt);
-	return true;
+    if (!gtplayer) return false;
+	const int64_t kickDurationSeconds = lTimeSec > 0 ? static_cast<int64_t>(lTimeSec) : 0;
+	net::msg::MtKickUserMessage msg;
+	msg.kickDurationSeconds = kickDurationSeconds;
+	msg.playerDBID = gtplayer->GetDBChaId();
+	msg.gateAddr = static_cast<int64_t>(gtplayer->GetGateAddr());
+	msg.aimNum = 1;
+
+	auto pkt = net::msg::serialize(msg);
+	return SendToClient(gtplayer, pkt);
 }
 
 // 
@@ -529,18 +619,10 @@ bool GameServerApp::KickPlayer2(GatePlayer *gtplayer)
 
 bool GameServerApp::SendToGroup(net::WPacket& chginf)
 {
-    GateServer* pGate;
-
-    for (int i = 0; i < m_gtnum; ++ i)
+    for (GateServer* pGate : SnapshotValidGates())
     {
-        pGate = &m_gtarray[i];
-
-        if (pGate->IsValid())
-        {
-			chginf.WriteInt64( 0 );
-			pGate->SendData(chginf);
-			return true;
-        }
+		chginf.WriteInt64( 0 );
+		pGate->SendData(chginf);
 	}
     return true;
 }
@@ -548,35 +630,24 @@ bool GameServerApp::SendToGroup(net::WPacket& chginf)
 bool GameServerApp::SendToWorld(net::WPacket& chginf)
 {
     net::WPacket CChginf;
-    short        sCount;
+    uint32_t     sCount;
 
-    GatePlayer* pPlayer;
-    GateServer* pGate;
-
-    for (int i = 0; i < m_gtnum; ++ i)
+    for (GateServer* pGate : SnapshotValidGates())
     {
-        pGate = &m_gtarray[i];
-
-        if (pGate->IsValid())
+        auto routes = pGate->SnapshotRoutes();
+        if (!routes.empty())
         {
             sCount = 0;
             CChginf = chginf.Duplicate();
-
-			pPlayer = pGate->m_playerlist;
-            while (pPlayer != NULL)
+            for (const auto& route : routes)
             {
-                CChginf.WriteInt64(pPlayer->GetDBChaId());
-                CChginf.WriteInt64(pPlayer->GetGateAddr());
+                CChginf.WriteInt64(route.m_dwDBChaId);
+                CChginf.WriteInt64(route.m_ulGateAddr);
                 sCount++;
-
-                pPlayer = pPlayer->Next;
             }
 
-            if (sCount > 0)
-            {
-                CChginf.WriteInt64(sCount);
-                pGate->SendData(CChginf);
-            }
+            CChginf.WriteInt64(sCount);
+            pGate->SendData(CChginf);
         }
     }
 
@@ -588,7 +659,7 @@ bool GameServerApp::SendToClient(GatePlayer* player, net::WPacket& pkt)
     if (player == NULL) return false;
 
     GateServer* pGate = player->GetGate();
-    if (pGate != NULL)
+    if (pGate != NULL && pGate->ContainsPlayer(player))
     {
         pGate->SendData(pkt);
         return true;
@@ -603,19 +674,16 @@ bool GameServerApp::SendToClient(net::WPacket& pkt, GatePlayer* playerlist)
 {
     if (playerlist == NULL) return false;
 
-    unsigned short usCount[MAX_GATE];
+    uint32_t usCount[MAX_GATE];
     net::WPacket   CChginf[MAX_GATE];
     GateServer*    pValidGate[MAX_GATE];
     short          sValidGateNum = 0;
-    for (int i = 0; i < m_gtnum; ++ i)
+    for (GateServer* gate : SnapshotValidGates())
     {
-        if (m_gtarray[i].IsValid())
-        {
-            pValidGate[sValidGateNum] = &m_gtarray[i];
-            usCount[sValidGateNum] = 0;
-            CChginf[sValidGateNum] = pkt.Duplicate();
-            sValidGateNum++;
-        }
+        pValidGate[sValidGateNum] = gate;
+        usCount[sValidGateNum] = 0;
+        CChginf[sValidGateNum] = pkt.Duplicate();
+        sValidGateNum++;
     }
 
     GatePlayer* tmp = playerlist;
@@ -632,7 +700,8 @@ bool GameServerApp::SendToClient(net::WPacket& pkt, GatePlayer* playerlist)
         {
             for (int i = 0; i < sValidGateNum; ++ i)
             {
-                if (tmp->GetGate() == pValidGate[i])
+                GateServer* tmpGate = tmp->GetGate();
+                if (tmpGate == pValidGate[i] && tmpGate->ContainsPlayer(tmp))
                 {
                     usCount[i]++;
                     CChginf[i].WriteInt64(tmp->GetDBChaId());
@@ -661,19 +730,16 @@ bool GameServerApp::SendToClient(net::WPacket& pkt, int array_cnt, uplayer* upla
 {
     if (uplayer_array == NULL) return false;
 
-    unsigned short usCount[MAX_GATE];
+    uint32_t usCount[MAX_GATE];
     net::WPacket   CChginf[MAX_GATE];
     GateServer*    pValidGate[MAX_GATE];
     short          sValidGateNum = 0;
-    for (int i = 0; i < m_gtnum; ++ i)
+    for (GateServer* gate : SnapshotValidGates())
     {
-        if (m_gtarray[i].IsValid())
-        {
-            pValidGate[sValidGateNum] = &m_gtarray[i];
-            usCount[sValidGateNum] = 0;
-            CChginf[sValidGateNum] = pkt.Duplicate();
-            sValidGateNum++;
-        }
+        pValidGate[sValidGateNum] = gate;
+        usCount[sValidGateNum] = 0;
+        CChginf[sValidGateNum] = pkt.Duplicate();
+        sValidGateNum++;
     }
 
     int j;
@@ -690,7 +756,7 @@ bool GameServerApp::SendToClient(net::WPacket& pkt, int array_cnt, uplayer* upla
 
         for (j = 0; j < sValidGateNum; ++ j)
         {
-            if (uplayer_array[i].pGate == pValidGate[j])
+            if (uplayer_array[i].pGate == pValidGate[j] && pValidGate[j]->IsValid())
             {
                 usCount[j]++;
                 CChginf[j].WriteInt64(uplayer_array[i].m_dwDBChaId);
@@ -714,9 +780,10 @@ bool GameServerApp::SendToClient(net::WPacket& pkt, int array_cnt, uplayer* upla
 
 bool GameServerApp::SendToGame(net::WPacket& pkt, uplayer* uplyr)
 {
+    if (!uplyr || !uplyr->pGate || !uplyr->pGate->IsValid())
+        return false;
     return uplyr->pGate->SendData(pkt);
 }
-
 
 GameServerApp* g_gmsvr;
 

@@ -122,6 +122,8 @@ private:
 
 inline void CMgrUnit::EnterEyeshot(Entity *pCEnt)
 {
+	if (!pCEnt)
+		return;
 	StateBeginSeen(pCEnt);
 
 	CCharacter	*pCCha = pCEnt->IsCharacter();
@@ -164,6 +166,8 @@ inline void CMgrUnit::EnterEyeshot(Entity *pCEnt)
 
 inline void CMgrUnit::OutEyeshot(Entity *pCEnt)
 {
+	if (!pCEnt)
+		return;
 	StateEndSeen(pCEnt);
 
 	CCharacter	*pCCha = pCEnt->IsCharacter();
@@ -206,6 +210,8 @@ inline void CMgrUnit::OutEyeshot(Entity *pCEnt)
 
 inline void CMgrUnit::RefreshEyeshot(Entity *pCEnt, bool bEyeshot, bool bHide, bool bShow)
 {
+	if (!pCEnt)
+		return;
 	CCharacter	*pCCha = pCEnt->IsCharacter();
 	bool		bCanEyeshot = true, bNoHide = true, bNoShow = true;
 	if (pCCha)
@@ -298,6 +304,8 @@ inline void CMgrUnit::Active(void)
 
 inline void CMgrUnit::StateBeginSeen(Entity *pCEnt)
 {
+	if (!pCEnt)
+		return;
 	if (m_CSkillState.m_chStateNum <= 0)
 		return;
 
@@ -319,6 +327,8 @@ inline void CMgrUnit::StateBeginSeen(Entity *pCEnt)
 
 inline void CMgrUnit::StateEndSeen(Entity *pCEnt)
 {
+	if (!pCEnt)
+		return;
 	CCharacter	*pCCha = pCEnt->IsCharacter();
 
 	if (!pCCha)
@@ -385,6 +395,8 @@ private:
 
 inline void CActiveMgrUnitL::Add(CMgrUnit *pObj)
 {
+	if (!pObj)
+		return;
 	pObj->m_pCLast = 0;
 	if (pObj->m_pCNext = m_pHead)
 		m_pHead->m_pCLast = pObj;
@@ -395,6 +407,8 @@ inline void CActiveMgrUnitL::Add(CMgrUnit *pObj)
 
 inline void CActiveMgrUnitL::Del(CMgrUnit *pObj)
 {
+	if (!pObj)
+		return;
 	if (pObj->m_pCLast)
 		pObj->m_pCLast->m_pCNext = pObj->m_pCNext;
 	if (pObj->m_pCNext)

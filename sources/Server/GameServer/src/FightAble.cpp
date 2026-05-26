@@ -27,13 +27,227 @@
 #include "LifeLvRecordStore.h"
 #include "SailLvRecordStore.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
+
 using namespace std;
 
 CTimeSkillMgr	g_CTimeSkillMgr;
-char	g_chItemFall[defCHA_INIT_ITEM_NUM + 1];
 
 _DBC_USING
 
+namespace
+{
+	constexpr Short kMaxFightExecTime = 8;
+	constexpr Long kMaxResourceSpawnsPerHit = defCHA_INIT_ITEM_NUM;
+	static_assert(kMaxFightExecTime <= (std::numeric_limits<Short>::max)(), "kMaxFightExecTime must fit in Short");
+
+	thread_local SFightScratchContext g_defaultFightScratchContext;
+	thread_local SFightScratchContext* g_currentFightScratchContext = &g_defaultFightScratchContext;
+
+	bool IsValidEquipIndex(int index)
+	{
+		return index >= 0 && index < enumEQUIP_NUM;
+	}
+
+	bool IsDistanceWithin(long long dx, long long dy, long long radius)
+	{
+		if (radius < 0)
+			return false;
+
+		const long double dist2 = static_cast<long double>(dx) * dx + static_cast<long double>(dy) * dy;
+		const long double radius2 = static_cast<long double>(radius) * radius;
+		return dist2 <= radius2;
+	}
+
+	Long DistanceToLong(long long dx, long long dy)
+	{
+		const long double dist2 = static_cast<long double>(dx) * dx + static_cast<long double>(dy) * dy;
+		const long double dist = std::sqrt(dist2);
+		if (dist > static_cast<long double>((std::numeric_limits<Long>::max)()))
+			return (std::numeric_limits<Long>::max)();
+		return static_cast<Long>(dist);
+	}
+
+	bool HasElapsed(uLong now, Long lastTick, Long interval)
+	{
+		if (interval <= 0)
+			return true;
+		if (lastTick < 0)
+			return true;
+		return now - static_cast<uLong>(lastTick) > static_cast<uLong>(interval);
+	}
+
+	Long TickDelta(uLong now, Long lastTick)
+	{
+		if (lastTick < 0)
+			return 0;
+		const uLong delta = now - static_cast<uLong>(lastTick);
+		if (delta > static_cast<uLong>((std::numeric_limits<Long>::max)()))
+			return (std::numeric_limits<Long>::max)();
+		return static_cast<Long>(delta);
+	}
+
+	int GetSafeItemFallCount(Long availableCount)
+	{
+		const int rawCount = static_cast<int>(GetFightScratchItemFallRawCount());
+		const Long cappedByAvailable = std::min<Long>(availableCount, defCHA_INIT_ITEM_NUM);
+		if (rawCount < 0 || rawCount > cappedByAvailable)
+		{
+			ToLogService("errors", LogLevel::Error, "Invalid item fall count {}, available {}", rawCount, availableCount);
+			return 0;
+		}
+		return rawCount;
+	}
+
+	bool GetSafeItemFallIndex(int pos, Long availableCount, Long& outIndex)
+	{
+		if (pos < 0 || pos >= defCHA_INIT_ITEM_NUM)
+			return false;
+
+		const int rawIndex = static_cast<int>(GetFightScratchItemFallRawIndex(pos));
+		if (rawIndex < 1 || rawIndex > availableCount || rawIndex > defCHA_INIT_ITEM_NUM)
+		{
+			ToLogService("errors", LogLevel::Error, "Invalid item fall index {}, available {}", rawIndex, availableCount);
+			return false;
+		}
+
+		outIndex = rawIndex - 1;
+		return true;
+	}
+
+	int64_t ToClientAttrValue(int attrId, LONG32 value)
+	{
+		if (attrId == ATTR_NLEXP || attrId == ATTR_CLEXP || attrId == ATTR_CEXP)
+			return static_cast<std::uint32_t>(value);
+
+		return value;
+	}
+
+	bool IsSafeLuaFunctionName(const std::string& fn)
+	{
+		if (fn.empty() || fn == "0")
+			return false;
+
+		for (unsigned char ch : fn)
+		{
+			if (!std::isalnum(ch) && ch != '_')
+				return false;
+		}
+
+		return true;
+	}
+
+	template <typename... Args>
+	bool CallValidatedFightLua(const std::string& fn, Args&&... args)
+	{
+		if (!IsSafeLuaFunctionName(fn))
+		{
+			ToLogService("lua", LogLevel::Error, "Rejected unsafe fight Lua function '{}'", fn);
+			return false;
+		}
+
+		if (!g_luaAPI.HasFunction(fn))
+		{
+			ToLogService("lua", LogLevel::Error, "Rejected unknown fight Lua function '{}'", fn);
+			return false;
+		}
+
+		return g_luaAPI.Call(fn, std::forward<Args>(args)...);
+	}
+}
+
+CFightScratchScope::CFightScratchScope()
+{
+	_previous = &GetFightScratchContext();
+	_context = *_previous;
+	_context._beatBack = false;
+	_context._itemFall.fill(0);
+	g_currentFightScratchContext = &_context;
+}
+
+CFightScratchScope::~CFightScratchScope()
+{
+	g_currentFightScratchContext = _previous ? _previous : &g_defaultFightScratchContext;
+}
+
+SFightScratchContext& GetFightScratchContext()
+{
+	if (!g_currentFightScratchContext)
+		g_currentFightScratchContext = &g_defaultFightScratchContext;
+	return *g_currentFightScratchContext;
+}
+
+Point GetFightScratchSkillPoint()
+{
+	return GetFightScratchContext()._skillPoint;
+}
+
+void SetFightScratchSkillPoint(const Point& point)
+{
+	GetFightScratchContext()._skillPoint = point;
+}
+
+dbc::uChar GetFightScratchFightId()
+{
+	return GetFightScratchContext()._fightId;
+}
+
+void SetFightScratchFightId(dbc::uChar fightId)
+{
+	GetFightScratchContext()._fightId = fightId;
+}
+
+void MarkFightScratchBeatBack()
+{
+	GetFightScratchContext()._beatBack = true;
+}
+
+bool ConsumeFightScratchBeatBack()
+{
+	auto& context = GetFightScratchContext();
+	const bool beatBack = context._beatBack;
+	context._beatBack = false;
+	return beatBack;
+}
+
+void ResetFightScratchItemFall()
+{
+	GetFightScratchContext()._itemFall.fill(0);
+}
+
+void SetFightScratchItemFallCount(dbc::uChar count)
+{
+	GetFightScratchContext()._itemFall[0] = count;
+}
+
+dbc::uChar GetFightScratchItemFallRawCount()
+{
+	return GetFightScratchContext()._itemFall[0];
+}
+
+bool SetFightScratchItemFallIndex(int pos, dbc::uChar itemId)
+{
+	if (pos < 0 || pos >= defCHA_INIT_ITEM_NUM)
+		return false;
+
+	GetFightScratchContext()._itemFall[pos + 1] = itemId;
+	return true;
+}
+
+dbc::uChar GetFightScratchItemFallRawIndex(int pos)
+{
+	if (pos < 0 || pos >= defCHA_INIT_ITEM_NUM)
+		return 0;
+
+	return GetFightScratchContext()._itemFall[pos + 1];
+}
 
 //=============================================================================
 CFightAble::CFightAble() : m_CSkillState(SKILL_STATE_MAXID)
@@ -90,6 +304,10 @@ void CFightAble::ResetFight()
 
 bool CFightAble::DesireFightBegin(SFightInit *pSFightInit)
 {
+	if (!pSFightInit || !pSFightInit->pCSkillRecord || !pSFightInit->pSSkillGrid || !pSFightInit->pCSkillTData)
+	{
+		return false;
+	}
 	m_CChaAttr.ResetChangeFlag();
 	m_CSkillState.ResetChangeFlag();
 
@@ -109,7 +327,7 @@ bool CFightAble::DesireFightBegin(SFightInit *pSFightInit)
 
 	// 
 	SetExistState(enumEXISTS_FIGHTING);
-	if (GetTickCount() - (uLong)pSFightInit->pSSkillGrid->lColdDownT > (uLong)GetSkillTime(pSFightInit->pCSkillTData))
+	if (HasElapsed(GetTickCount(), pSFightInit->pSSkillGrid->lColdDownT, GetSkillTime(pSFightInit->pCSkillTData)))
 	{
 		memcpy(&m_SFightInit, pSFightInit, sizeof(SFightInit));
 		m_SFightProc.sRequestState = SFightProc::Request::None;
@@ -150,14 +368,14 @@ void CFightAble::BeginFight()
 	}
 	lReqDist = GetRadius() + STarShape.radius + m_SFightInit.pCSkillRecord->sApplyDistance;
 
-	long	lDistX2 = (GetShape().centre.x - STarShape.centre.x) * (GetShape().centre.x - STarShape.centre.x);
-	long	lDistY2 = (GetShape().centre.y - STarShape.centre.y) * (GetShape().centre.y - STarShape.centre.y);
-	if (lDistX2 + lDistY2 <= lReqDist * lReqDist)
+	const long long lDistX = static_cast<long long>(GetShape().centre.x) - STarShape.centre.x;
+	const long long lDistY = static_cast<long long>(GetShape().centre.y) - STarShape.centre.y;
+	if (IsDistanceWithin(lDistX, lDistY, lReqDist))
 	{
 		if (m_SFightInit.pCSkillRecord->chOperate[0] == 0) // 
 		{
 			//g_CParser.DoString(m_SFightInit.pCSkillRecord->szPrepare, enumSCRIPT_RETURN_NONE, 0, enumSCRIPT_PARAM_LIGHTUSERDATA, 1, this->IsCharacter(), enumSCRIPT_PARAM_NUMBER, 1, m_SFightInit.pSSkillGrid->chLv, DOSTRING_PARAM_END);
-			SkillGeneral((long)sqrt((double)lDistX2 + lDistY2));
+			SkillGeneral(DistanceToLong(lDistX, lDistY));
 		}
 		else
 		{
@@ -234,9 +452,9 @@ void CFightAble::OnFight(uLong ulCurTick)
 	{
 		lReqDist = GetRadius() + STarShape.radius + m_SFightInit.pCSkillRecord->sApplyDistance;
 
-		long	lDistX2 = (GetShape().centre.x - STarShape.centre.x) * (GetShape().centre.x - STarShape.centre.x);
-		long	lDistY2 = (GetShape().centre.y - STarShape.centre.y) * (GetShape().centre.y - STarShape.centre.y);
-		if (lDistX2 + lDistY2 > lReqDist * lReqDist)
+		const long long lDistX = static_cast<long long>(GetShape().centre.x) - STarShape.centre.x;
+		const long long lDistY = static_cast<long long>(GetShape().centre.y) - STarShape.centre.y;
+		if (!IsDistanceWithin(lDistX, lDistY, lReqDist))
 		{
 			m_SFightProc.sState = enumFSTATE_TARGET_OUT; // 
 			NotiSkillSrcToEyeshot();
@@ -244,7 +462,7 @@ void CFightAble::OnFight(uLong ulCurTick)
 		else
 		{
 			Long	lResumeT = GetSkillTime(m_SFightInit.pCSkillTData);
-			Long	lResumeDist = ulCurTick - m_SFightInit.pSSkillGrid->lColdDownT;
+			Long	lResumeDist = TickDelta(ulCurTick, m_SFightInit.pSSkillGrid->lColdDownT);
 
 			if (lResumeDist > lResumeT)
 			{
@@ -252,18 +470,18 @@ void CFightAble::OnFight(uLong ulCurTick)
 				if (lResumeT <= 0)
 					sExecTime = 1;
 				else
-					sExecTime = Short(lResumeDist / lResumeT);
-
-				// add by ryan wang, , 
-				if(GetPlayer()==NULL)
 				{
-					if(sExecTime > 1)
-					{
-						//LG("skill_error", "[%s][%s], , %d ms, cooldown = %d\n", GetName(), m_SFightInit.pCSkillRecord->szName, lResumeDist, lResumeT);
-						ToLogService("errors", LogLevel::Error, "[{}] use [{}] skill, interval time account error, interval last time {} ms, skill cooldown = {}", GetName(), m_SFightInit.pCSkillRecord->szName, lResumeDist, lResumeT);
-						sExecTime = 1; // 1, 
-						m_SFightInit.pSSkillGrid->lColdDownT = ulCurTick - lResumeT; 
-					}
+					const Long lExecTime = lResumeDist / lResumeT;
+					sExecTime = static_cast<Short>(std::min<Long>(lExecTime, kMaxFightExecTime));
+				}
+
+				// Avoid hidden catch-up bursts: one fight tick must not apply several attacks at once.
+				if(sExecTime > 1)
+				{
+					//LG("skill_error", "[%s][%s], , %d ms, cooldown = %d\n", GetName(), m_SFightInit.pCSkillRecord->szName, lResumeDist, lResumeT);
+					ToLogService("errors", LogLevel::Error, "[{}] use [{}] skill, interval time account error, interval last time {} ms, skill cooldown = {}, exec time clamped from {} to 1", GetName(), m_SFightInit.pCSkillRecord->szName, lResumeDist, lResumeT, sExecTime);
+					sExecTime = 1; // 1,
+					m_SFightInit.pSSkillGrid->lColdDownT = ulCurTick - lResumeT;
 				}
 				//-----------------------------------------------------------------------
 
@@ -272,7 +490,7 @@ void CFightAble::OnFight(uLong ulCurTick)
 					short i;
 					for (i = 0; i < sExecTime; i++)
 					{
-						if (!SkillGeneral((long)sqrt((double)lDistX2 + lDistY2)))
+						if (!SkillGeneral(DistanceToLong(lDistX, lDistY)))
 							break;
 					}
 					m_SFightInit.pSSkillGrid->lColdDownT += lResumeT * i;
@@ -288,7 +506,7 @@ void CFightAble::OnFight(uLong ulCurTick)
 	{
 		if (m_SFightProc.sRequestState == SFightProc::Request::StartAttack)
 		{
-			if (ulCurTick - (uLong)m_SFightInitCache.pSSkillGrid->lColdDownT > (uLong)GetSkillTime(m_SFightInitCache.pCSkillTData)) // 
+			if (HasElapsed(ulCurTick, m_SFightInitCache.pSSkillGrid->lColdDownT, GetSkillTime(m_SFightInitCache.pCSkillTData))) // 
 			{
 				memcpy(&m_SFightInit, &m_SFightInitCache, sizeof(SFightInit));
 				m_SFightProc.sRequestState = SFightProc::Request::None;
@@ -309,14 +527,18 @@ void CFightAble::EndFight()
 
 void CFightAble::SkillTarEffect(SFireUnit *pSFireSrc)
 {
-	// 
+	if (!pSFireSrc || !pSFireSrc->pCFightSrc || !pSFireSrc->pCSkillRecord)
+		return;
+	CFightScratchScope fightScratch;
+	SetFightScratchFightId(pSFireSrc->uchFightID);
+	//
 	CCharacter	*pSrcCha = pSFireSrc->pCFightSrc->IsCharacter();
+	if (!pSrcCha || !pSrcCha->m_SFightInit.pSSkillGrid)
+		return;
 	CCharacter	*pSrcMainC = 0;
 	pSrcMainC = pSrcCha->GetPlyMainCha();
 	if (pSrcMainC == pSrcCha)
 		pSrcMainC = 0;
-
-	g_uchFightID = pSFireSrc->uchFightID;
 
 	pSrcCha->m_CChaAttr.ResetChangeFlag();
 	pSrcCha->m_CSkillState.ResetChangeFlag();
@@ -347,7 +569,7 @@ void CFightAble::SkillTarEffect(SFireUnit *pSFireSrc)
 	//
 	for (int i = 0; i < pSFireSrc->sExecTime; i++)
 		//g_CParser.DoString(pSFireSrc->pCSkillRecord->szEffect, enumSCRIPT_RETURN_NONE, 0, enumSCRIPT_PARAM_LIGHTUSERDATA, 2, pSrcCha, this->IsCharacter(), enumSCRIPT_PARAM_NUMBER, 1, pSrcCha->m_SFightInit.pSSkillGrid->chLv, DOSTRING_PARAM_END);
-		g_luaAPI.Call(pSFireSrc->pCSkillRecord->szEffect.c_str(), pSrcCha, this->IsCharacter(), (int)pSrcCha->m_SFightInit.pSSkillGrid->chLv);
+		CallValidatedFightLua(pSFireSrc->pCSkillRecord->szEffect, pSrcCha, this->IsCharacter(), (int)pSrcCha->m_SFightInit.pSSkillGrid->chLv);
 	lNowHP = (long)m_CChaAttr.GetAttr(ATTR_HP);
 	BeUseSkill(lOldHP, lNowHP, pSrcCha, pSFireSrc->pCSkillRecord->chHelpful);
 
@@ -383,6 +605,13 @@ void CFightAble::SkillTarEffect(SFireUnit *pSFireSrc)
 			lNumData = lOldHP;
 		else
 			lNumData = lOldHP - lNowHP;
+		if (lNumData < 0)
+			lNumData = 0;
+		if (lNumData > kMaxResourceSpawnsPerHit)
+		{
+			ToLogService("errors", LogLevel::Error, "Resource spawn count {} capped to {}", lNumData, kMaxResourceSpawnsPerHit);
+			lNumData = kMaxResourceSpawnsPerHit;
+		}
 		// 
 		for( int i = 0; i < lNumData; i++ )
 		{
@@ -441,6 +670,7 @@ bool CFightAble::RectifyAttr()
 		if (!bRectify)
 			m_CChaAttr.ResetChangeFlag();
 		setAttr(ATTR_SP, lMaxSP);
+		bRectify = true;
 	}
 
 	if (bRectify)
@@ -519,7 +749,7 @@ void CFightAble::BeUseSkill(dbc::Long lPreHp, dbc::Long lNowHp, CCharacter *pCSr
 		if (lPreHp != lNowHp)
 		{
 			CCharacter *pCha = IsCharacter();
-			if(pCha->m_HostCha!=pCSrcCha) // 
+			if(!pCha->IsHostedBy(pCSrcCha))
 			{
 				pCha->m_pHate->AddHarm(pCSrcCha, Short(lPreHp - lNowHp), pCSrcCha->GetID());
 			}
@@ -588,7 +818,7 @@ void CFightAble::NotiSkillSrcToEyeshot(Short sExecTime)
 			net::msg::ActionEffectEntry e;
 			e.attrId = i;
 			if (i == ATTR_NLEXP || i == ATTR_CLEXP || i == ATTR_CEXP)
-				e.attrVal = m_CChaAttr.GetAttr(i);
+				e.attrVal = ToClientAttrValue(i, m_CChaAttr.GetAttr(i));
 			else
 				e.attrVal = (unsigned long)m_CChaAttr.GetAttr(i);
 			d.effects.push_back(e);
@@ -635,8 +865,16 @@ void CFightAble::NotiSkillSrcToSelf(Short sExecTime)
 	{
 		d.targetId = m_SFightInit.lTarInfo1;
 		Entity *pEnt = g_pGameApp->GetEntity(m_SFightInit.lTarInfo2);
-		d.targetX = pEnt->GetShape().centre.x;
-		d.targetY = pEnt->GetShape().centre.y;
+		if (!pEnt)
+		{
+			d.targetX = GetShape().centre.x;
+			d.targetY = GetShape().centre.y;
+		}
+		else
+		{
+			d.targetX = pEnt->GetShape().centre.x;
+			d.targetY = pEnt->GetShape().centre.y;
+		}
 	}
 	else if (m_SFightInit.chTarType == 2)
 	{
@@ -653,7 +891,7 @@ void CFightAble::NotiSkillSrcToSelf(Short sExecTime)
 			net::msg::ActionEffectEntry e;
 			e.attrId = i;
 			if (i == ATTR_NLEXP || i == ATTR_CLEXP || i == ATTR_CEXP)
-				e.attrVal = m_CChaAttr.GetAttr(i);
+				e.attrVal = ToClientAttrValue(i, m_CChaAttr.GetAttr(i));
 			else
 				e.attrVal = (unsigned long)m_CChaAttr.GetAttr(i);
 			d.effects.push_back(e);
@@ -683,6 +921,8 @@ void CFightAble::NotiSkillSrcToSelf(Short sExecTime)
 
 void CFightAble::NotiSkillTarToEyeshot(SFireUnit *pSFireSrc)
 {
+	if (!pSFireSrc || !pSFireSrc->pCFightSrc || !pSFireSrc->pCSkillRecord)
+		return;
 	//  : SKILL_TAR   
 	net::msg::McCharacterActionMessage msg;
 	msg.worldId = m_ID;
@@ -697,12 +937,11 @@ void CFightAble::NotiSkillTarToEyeshot(SFireUnit *pSFireSrc)
 	d.state = m_SFightProc.sState;
 	d.doubleAttack = m_SFightProc.bCrt;
 	d.miss = m_SFightProc.bMiss;
-	if (g_bBeatBack)
+	if (ConsumeFightScratchBeatBack())
 	{
 		d.beatBack = true;
 		d.beatBackX = GetPos().x;
 		d.beatBackY = GetPos().y;
-		g_bBeatBack = false;
 	}
 	d.srcId = pSFireSrc->ulID;
 	d.srcPosX = pSFireSrc->SSrcPos.x;
@@ -721,7 +960,7 @@ void CFightAble::NotiSkillTarToEyeshot(SFireUnit *pSFireSrc)
 		{
 			net::msg::ActionEffectEntry e;
 			e.attrId = i;
-			e.attrVal = m_CChaAttr.GetAttr(i);
+			e.attrVal = ToClientAttrValue(i, m_CChaAttr.GetAttr(i));
 			d.effects.push_back(e);
 		}
 	}
@@ -761,7 +1000,7 @@ void CFightAble::NotiSkillTarToEyeshot(SFireUnit *pSFireSrc)
 			{
 				net::msg::ActionEffectEntry e;
 				e.attrId = i;
-				e.attrVal = pSFireSrc->pCFightSrc->m_CChaAttr.GetAttr(i);
+				e.attrVal = ToClientAttrValue(i, pSFireSrc->pCFightSrc->m_CChaAttr.GetAttr(i));
 				d.srcEffects.push_back(e);
 			}
 		}
@@ -875,7 +1114,7 @@ void CFightAble::SynAttrToUnit(CFightAble *pCObj, Short sStartAttr, Short sEndAt
 	{
 		net::msg::AttrEntry e;
 		e.attrId = i;
-		e.attrVal = pCObj->m_CChaAttr.GetAttr(i);
+		e.attrVal = ToClientAttrValue(i, pCObj->m_CChaAttr.GetAttr(i));
 		msg.attr.attrs.push_back(e);
 	}
 	auto pk = net::msg::serialize(msg);
@@ -1051,6 +1290,8 @@ bool CFightAble::GetFightTargetShape(Square *pSTarShape)
 			pSTarShape->radius = 0;
 		}
 	}
+	else
+		return false;
 
 	return true;
 }
@@ -1086,7 +1327,16 @@ bool CFightAble::SkillExpend(Short sExecTime)
 			if (m_SFightInit.pCSkillRecord->sConchNeed[i][0] == cchSkillRecordKeyValue)
 				break;
 
-			pGrid = &pCMainCha->m_SChaPart.SLink[m_SFightInit.pCSkillRecord->sConchNeed[i][0]];
+			const int equipIndex = m_SFightInit.pCSkillRecord->sConchNeed[i][0];
+			if (!IsValidEquipIndex(equipIndex))
+			{
+				ToLogService("errors", LogLevel::Error, "Invalid skill equipment index {} for skill {}", equipIndex, m_SFightInit.pCSkillRecord->sID);
+				m_SFightProc.sState |= enumFSTATE_NO_EXPEND;
+				NotiSkillSrcToEyeshot(sExecTime);
+				return false;
+			}
+
+			pGrid = &pCMainCha->m_SChaPart.SLink[equipIndex];
 			if (!g_IsRealItemID(pGrid->sID))
 				continue;
 			sNeedEnergy -= pGrid->sEnergy[0];
@@ -1106,7 +1356,14 @@ bool CFightAble::SkillExpend(Short sExecTime)
 			SItemGrid	*pGrid;
 			for (int i = 0; i < defSKILL_ITEM_NEED_NUM; i++)
 			{
-				pGrid = &pCMainCha->m_SChaPart.SLink[m_SFightInit.pCSkillRecord->sConchNeed[i][0]];
+				if (m_SFightInit.pCSkillRecord->sConchNeed[i][0] == cchSkillRecordKeyValue)
+					break;
+
+				const int equipIndex = m_SFightInit.pCSkillRecord->sConchNeed[i][0];
+				if (!IsValidEquipIndex(equipIndex))
+					break;
+
+				pGrid = &pCMainCha->m_SChaPart.SLink[equipIndex];
 				if (!g_IsRealItemID(pGrid->sID))
 					continue;
 				sNeedEnergy -= pGrid->sEnergy[0];
@@ -1129,7 +1386,7 @@ bool CFightAble::SkillExpend(Short sExecTime)
 	//
 	if (m_SFightInit.pCSkillRecord->szUse != "0")
 		//g_CParser.DoString(m_SFightInit.pCSkillRecord->szUse, enumSCRIPT_RETURN_NONE, 0, enumSCRIPT_PARAM_LIGHTUSERDATA, 1, this->IsCharacter(), enumSCRIPT_PARAM_NUMBER, 1, m_SFightInit.pSSkillGrid->chLv, DOSTRING_PARAM_END);
-		g_luaAPI.Call(m_SFightInit.pCSkillRecord->szUse.c_str(), this->IsCharacter(), (int)m_SFightInit.pSSkillGrid->chLv);
+		CallValidatedFightLua(m_SFightInit.pCSkillRecord->szUse, this->IsCharacter(), (int)m_SFightInit.pSSkillGrid->chLv);
 	if (m_SFightProc.sState == enumFSTATE_NO_EXPEND)
 	{
 		NotiSkillSrcToEyeshot(sExecTime);
@@ -1145,16 +1402,16 @@ bool CFightAble::SkillExpend(Short sExecTime)
 
 void CFightAble::RangeEffect(SFireUnit *pSFireSrc, SubMap *pCMap, Long *plRangeBParam)
 {
-	CCharacter *pCFightObj;
-
-	if (!pCMap)
+	if (!pSFireSrc || !pSFireSrc->pCSkillRecord || !pSFireSrc->pCSkillTData || !pCMap)
 		return;
+	CCharacter *pCFightObj;
 
 	Long	lEParam[defSKILL_RANGE_EXTEP_NUM];
 	for (short i = 0; i < defSKILL_RANGE_EXTEP_NUM; i++)
 		lEParam[i] = pSFireSrc->pCSkillTData->sRange[i];
-	pCMap->BeginSearchInRange(plRangeBParam, lEParam, true);
-	while (pCFightObj = pCMap->GetNextCharacterInRange())
+	SubMap::RangeSearchContext rangeContext;
+	pCMap->BeginSearchInRange(rangeContext, plRangeBParam, lEParam, true);
+	while (pCFightObj = pCMap->GetNextCharacterInRange(rangeContext))
 	{
 		if (!pCFightObj->IsLiveing()) // 
 			continue;
@@ -1187,7 +1444,7 @@ void CFightAble::RangeEffect(SFireUnit *pSFireSrc, SubMap *pCMap, Long *plRangeB
 
 	if (pSFireSrc->pCSkillTData->sStateParam[0] != SSTATE_NONE)
 	{
-		pCMap->RangeAddState(pSFireSrc->uchFightID, pSFireSrc->pCFightSrc->GetID(), pSFireSrc->pCFightSrc->GetHandle(),
+		pCMap->RangeAddState(rangeContext, pSFireSrc->uchFightID, pSFireSrc->pCFightSrc->GetID(), pSFireSrc->pCFightSrc->GetHandle(),
 			pSFireSrc->pCSkillRecord->chApplyTarget, pSFireSrc->pCSkillRecord->chTarType, pSFireSrc->pCSkillRecord->chHelpful,
 			pSFireSrc->pCSkillTData->sStateParam);
 	}
@@ -1199,6 +1456,7 @@ void CFightAble::RangeEffect(SFireUnit *pSFireSrc, SubMap *pCMap, Long *plRangeB
 //=============================================================================
 bool CFightAble::SkillGeneral(Long lDist, Short sExecTime) // 
 {
+	CFightScratchScope fightScratch;
 	if (!m_SFightInit.pCSkillRecord->chPlayTime) // 
 		m_SFightProc.sState |= enumFSTATE_STOP;
 
@@ -1208,8 +1466,7 @@ bool CFightAble::SkillGeneral(Long lDist, Short sExecTime) //
 
 	if (m_SFightInit.chTarType == 2) // 
 	{
-		g_SSkillPoint.x = m_SFightInit.lTarInfo1;
-		g_SSkillPoint.y = m_SFightInit.lTarInfo2;
+		SetFightScratchSkillPoint(Point{ m_SFightInit.lTarInfo1, m_SFightInit.lTarInfo2 });
 
 		Point SrcPos = GetPos();
 		Point TarPos = {m_SFightInit.lTarInfo1, m_SFightInit.lTarInfo2};
@@ -1263,6 +1520,12 @@ bool CFightAble::SkillGeneral(Long lDist, Short sExecTime) //
 		}
 
 		CCharacter	*pObjCha = pTarObj->IsCharacter();
+		if (!pObjCha)
+		{
+			m_SFightProc.sState = enumFSTATE_TARGET_NO;
+			NotiSkillSrcToEyeshot();
+			return false;
+		}
 
 		if (!pObjCha->IsRightSkillTar(this,
 			m_SFightInit.pCSkillRecord->chApplyTarget, m_SFightInit.pCSkillRecord->chTarType, m_SFightInit.pCSkillRecord->chHelpful)) // 
@@ -1275,6 +1538,7 @@ bool CFightAble::SkillGeneral(Long lDist, Short sExecTime) //
 			return false;
 		}
 
+		SetFightScratchSkillPoint(pTarObj->GetPos());
 		if (GetPos() != pTarObj->GetPos())
 			SetAngle(arctan(GetPos(), pTarObj->GetPos()));
 		NotiSkillSrcToEyeshot(sExecTime);
@@ -1337,14 +1601,13 @@ CCharacter* CFightAble::SkillPopBoat(Long lPosX, Long lPosY, Short sDir) //
 {
 	CCharacter	*pCCha = 0;
 
-	Short	sUnitWidth, sUnitHeight;
-	Short	sUnitX, sUnitY;
-	uShort	usAreaAttr;
+	Long	lUnitX, lUnitY;
+	uShort	usAreaAttr = 0;
 
-	m_submap->GetTerrainCellSize(&sUnitWidth, &sUnitHeight);
-	sUnitX = static_cast<Short>(lPosX / sUnitWidth);
-	sUnitY = static_cast<Short>(lPosY / sUnitHeight);
-	m_submap->GetTerrainCellAttr(sUnitX, sUnitY, usAreaAttr);
+	if (!m_submap || !m_submap->GetTerrainCellFromWorld(lPosX, lPosY, lUnitX, lUnitY))
+		return nullptr;
+	if (!m_submap->GetTerrainCellAttr(lUnitX, lUnitY, usAreaAttr))
+		return nullptr;
 
 	if (g_IsSea(usAreaAttr)) // 
 	{
@@ -1801,7 +2064,17 @@ void CFightAble::SpawnResource(CCharacter* pCAtk, dbc::Long lSkillLv)
 	// 
 	if( i < 1 ) return;
 
-	g_chItemFall[0] = 0;
+	CFightScratchScope itemFallScratch;
+	ResetFightScratchItemFall();
+	LuaExecutionGuard luaExec("Check_SpawnResource");
+	if (!luaExec.Entered())
+		return;
+	if (!g_pLuaState)
+	{
+		ToLogService("lua", LogLevel::Error, "Check_SpawnResource skipped because Lua state is null");
+		return;
+	}
+	LuaStackGuard luaStack(g_pLuaState);
 	// MFMFdefCHA_INIT_ITEM_NUMCSetItemFall()
 	lua_getglobal( g_pLuaState, "Check_SpawnResource" );
 	if( !lua_isfunction( g_pLuaState, -1 ) )
@@ -1825,17 +2098,19 @@ void CFightAble::SpawnResource(CCharacter* pCAtk, dbc::Long lSkillLv)
 	{
 		//LG( "", "Check_SpawnResource" );
 		lua_callalert(g_pLuaState, nStatus);
-		lua_settop(g_pLuaState, 0);
 		return;
 	}
-	lua_settop(g_pLuaState, 0);
 
 	CItem	*pCItem;
-	for (int i = 0; i < g_chItemFall[0]; i++)
+	const int itemFallCount = GetSafeItemFallCount(i);
+	for (int n = 0; n < itemFallCount; n++)
 	{
-		//LG("", "\t%d\n", m_pCChaRecord->lItem[g_chItemFall[i + 1] - 1][0]);
+		Long itemIndex = 0;
+		if (!GetSafeItemFallIndex(n, i, itemIndex))
+			continue;
+		//LG("", "\t%d\n", m_pCChaRecord->lItem[itemIndex][0]);
 		// 
-		SItemGrid GridContent((Short)m_pCChaRecord->lItem[g_chItemFall[i + 1] - 1][0], 1);
+		SItemGrid GridContent((Short)m_pCChaRecord->lItem[itemIndex][0], 1);
 		ItemInstance(enumITEM_INST_MONS, &GridContent);
 		// 
 		CCharacter	*pCCtrlCha = IsCharacter()->GetPlyCtrlCha(), *pCAtkMainCha = pCAtk->GetPlyMainCha();
@@ -1915,12 +2190,28 @@ void CFightAble::ItemCount(CCharacter* pAtk)
 	const char* szItemScript = "Check_Baoliao";
 
 	// 
-	g_chItemFall[0] = 0;
+	CFightScratchScope itemFallScratch;
+	ResetFightScratchItemFall();
 	MPTimer t; t.Begin();
+	LuaExecutionGuard luaExec(szItemScript);
+	if (!luaExec.Entered())
+	{
+		ItemCountCppFallback(pCItemHCha);
+		return;
+	}
+	if (!g_pLuaState)
+	{
+		ToLogService("lua", LogLevel::Error, "Check_Baoliao skipped because Lua state is null");
+		ItemCountCppFallback(pCItemHCha);
+		return;
+	}
+	LuaStackGuard luaStack(g_pLuaState);
 	lua_getglobal(g_pLuaState, szItemScript);
 	if (!lua_isfunction(g_pLuaState, -1)) // 
 	{
 		lua_pop(g_pLuaState, 1);
+		ToLogService("common", LogLevel::Warning, "Check_Baoliao not found, using C++ item fallback");
+		ItemCountCppFallback(pCItemHCha);
 		return;
 	}
 	luabridge::push(g_pLuaState, static_cast<CCharacter*>(pCItemHCha));
@@ -1935,7 +2226,7 @@ void CFightAble::ItemCount(CCharacter* pAtk)
 	}
 	if (lItemNum < 1)
 	{
-		lua_settop(g_pLuaState, 0);
+		ItemCountCppFallback(pCItemHCha);
 		return;
 	}
 	int nState = lua_pcall(g_pLuaState, 2 + lItemNum, LUA_MULTRET, 0);
@@ -1943,33 +2234,37 @@ void CFightAble::ItemCount(CCharacter* pAtk)
 	{
 		ToLogService("lua", LogLevel::Error, "DoString {}", szItemScript);
 		lua_callalert(g_pLuaState, nState);
-		lua_settop(g_pLuaState, 0);
+		ItemCountCppFallback(pCItemHCha);
 		return;
 	}
-	lua_settop(g_pLuaState, 0);
 	DWORD dwEndTime = t.End();
 	if (dwEndTime > 20)
 		//LG("script_time", "[%s] time = %d\n", szItemScript, dwEndTime);
 		ToLogService("lua", LogLevel::Trace, "script [{}]cost time too long, time = {}", szItemScript, dwEndTime);
 
-	Long	lFallNum = g_chItemFall[0];
-	if (lFallNum > lItemNum)
+	Long	lFallNum = GetSafeItemFallCount(lItemNum);
+	if (lFallNum <= 0 && GetFightScratchItemFallRawCount() > 0)
 		//LG("", " %s (%u)", GetName(), lFallNum);
-		ToLogService("errors", LogLevel::Error, "character {} fall res number ({}) error", GetName(), lFallNum);
+		ToLogService("errors", LogLevel::Error, "character {} fall res number ({}) error", GetName(), static_cast<int>(GetFightScratchItemFallRawCount()));
 	else
 	{
 		for (int i = 0; i < lFallNum; i++)
-			lItem[i] = g_chItemFall[i + 1];
+		{
+			if (!GetSafeItemFallIndex(i, lItemNum, lItem[i]))
+				lItem[i] = -1;
+		}
 		for (int i = 0; i < lFallNum; i++)
 		{
-			long itemID = m_pCChaRecord->lItem[lItem[i] - 1][0];
+			if (lItem[i] < 0)
+				continue;
+			long itemID = m_pCChaRecord->lItem[lItem[i]][0];
 			// for now, ignore all drops associated with fusion scrolls.
 			// Later, will handle all drops/possession from LUA
 			if (itemID == 453)
 				continue;
 
 			// 
-			SItemGrid GridContent((Short)m_pCChaRecord->lItem[lItem[i] - 1][0], 1);
+			SItemGrid GridContent((Short)m_pCChaRecord->lItem[lItem[i]][0], 1);
 			ItemInstance(enumITEM_INST_MONS, &GridContent);
 			// 
 			Long	lPosX, lPosY;
@@ -1981,7 +2276,7 @@ void CFightAble::ItemCount(CCharacter* pAtk)
 	}
 
 	// 
-	g_chItemFall[0] = 0;
+	ResetFightScratchItemFall();
 	t.Begin();
 	lua_getglobal(g_pLuaState, szItemScript);
 	if (!lua_isfunction(g_pLuaState, -1)) // 
@@ -2005,7 +2300,6 @@ void CFightAble::ItemCount(CCharacter* pAtk)
 	}
 	if (lItemNum < 1)
 	{
-		lua_settop(g_pLuaState, 0);
 		return;
 	}
 	nState = lua_pcall(g_pLuaState, 2 + lItemNum, LUA_MULTRET, 0);
@@ -2013,33 +2307,80 @@ void CFightAble::ItemCount(CCharacter* pAtk)
 	{
 		ToLogService("lua", LogLevel::Error, "DoString {}", szItemScript);
 		lua_callalert(g_pLuaState, nState);
-		lua_settop(g_pLuaState, 0);
 		return;
 	}
-	lua_settop(g_pLuaState, 0);
 	dwEndTime = t.End();
 	if (dwEndTime > 20)
 		//LG("script_time", "[%s] time = %d\n", szItemScript, dwEndTime);
 		ToLogService("lua", LogLevel::Trace, "script[{}]cost time too long, time = {}", szItemScript, dwEndTime);
 
-	lFallNum = g_chItemFall[0];
-	if (lFallNum > lItemNum)
+	lFallNum = GetSafeItemFallCount(lItemNum);
+	if (lFallNum <= 0 && GetFightScratchItemFallRawCount() > 0)
 		//LG("", " %s (%u)", GetName(), lFallNum);
-		ToLogService("errors", LogLevel::Error, "roll {} fall task res number ({})error", GetName(), lFallNum);
+		ToLogService("errors", LogLevel::Error, "roll {} fall task res number ({})error", GetName(), static_cast<int>(GetFightScratchItemFallRawCount()));
 	else
 	{
 		for (int i = 0; i < lFallNum; i++)
-			lItem[i] = g_chItemFall[i + 1];
+		{
+			if (!GetSafeItemFallIndex(i, lItemNum, lItem[i]))
+				lItem[i] = -1;
+		}
 		for (int i = 0; i < lFallNum; i++)
 		{
+			if (lItem[i] < 0)
+				continue;
 			// 
-			SItemGrid GridContent((Short)m_pCChaRecord->lTaskItem[lIndex[lItem[i] - 1]][0], 1);
+			SItemGrid GridContent((Short)m_pCChaRecord->lTaskItem[lIndex[lItem[i]]][0], 1);
 			ItemInstance(enumITEM_INST_MONS, &GridContent);
 			// 
 			Long	lPosX, lPosY;
 			pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
 			pCItem = pCCtrlCha->GetSubMap()->ItemSpawn(&GridContent, lPosX, lPosY, enumITEM_APPE_MONS, pCCtrlCha->GetID(), pCItemHMainCha->GetID(), pCItemHMainCha->GetHandle(), -1);
 		}
+	}
+}
+
+void CFightAble::ItemCountCppFallback(CCharacter* pAtk)
+{
+	CCharacter* pThis = this->IsCharacter();
+	if (!pThis)
+		return;
+
+	CCharacter* pCCtrlCha = pThis->GetPlyCtrlCha();
+	CCharacter* pCItemHMainCha = pAtk->GetPlyMainCha();
+	if (!pCCtrlCha || !pCItemHMainCha)
+		return;
+
+	if (!m_pCChaRecord)
+		return;
+
+	SubMap* pSubMap = pCCtrlCha->GetSubMap();
+	if (!pSubMap)
+		return;
+
+	for (int i = 0; i < defCHA_INIT_ITEM_NUM; i++)
+	{
+		if (m_pCChaRecord->lItem[i][1] == cchChaRecordKeyValue)
+			break;
+
+		int itemId = m_pCChaRecord->lItem[i][0];
+		int dropChance = m_pCChaRecord->lItem[i][1];
+
+		if (itemId <= 0 || dropChance <= 0)
+			continue;
+
+		if (rand() % 100 >= dropChance)
+			continue;
+
+		SItemGrid GridContent(static_cast<Short>(itemId), 1);
+		ItemInstance(enumITEM_INST_MONS, &GridContent);
+
+		long lPosX, lPosY;
+		pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
+		CItem* pItem = pSubMap->ItemSpawn(&GridContent, lPosX, lPosY, enumITEM_APPE_MONS,
+			pCCtrlCha->GetID(), pCItemHMainCha->GetID(), pCItemHMainCha->GetHandle());
+		if (pItem)
+			pItem->SetProtType(enumITEM_PROT_TEAM);
 	}
 }
 
@@ -2051,11 +2392,6 @@ void CFightAble::ItemInstance(Char chType, SItemGrid* pGridContent, BOOL isTrada
 	pCItemRec = GetItemRecordInfo(pGridContent->sID);
 	if (!pCItemRec)
 		return;
-
-	//char szItemInstLog[256] = "";
-
-	char szItemInstLog[256];
-	strncpy(szItemInstLog, RES_STRING(GM_FIGHTABLE_CPP_00003), 256 - 1);
 
 	pGridContent->sEndure[1] = g_itemAttrMap[pGridContent->sID].GetAttr(ITEMATTR_MAXURE, false);
 	pGridContent->sEndure[0] = pGridContent->sEndure[1];
@@ -2073,22 +2409,24 @@ void CFightAble::ItemInstance(Char chType, SItemGrid* pGridContent, BOOL isTrada
 		//int nRetNum = 15;
 		//if (!g_CParser.DoString("Creat_Item", enumSCRIPT_RETURN_NUMBER, nRetNum, enumSCRIPT_PARAM_ITEMGRID_PTR, 1, pGridContent, enumSCRIPT_PARAM_NUMBER, 3, pCItemRec->sType, pCItemRec->sNeedLv, chType, DOSTRING_PARAM_END))
 		//	goto ItemInstanceEnd;
-		auto creatResult = g_luaAPI.CallMulti("Creat_Item", pGridContent, (int)pCItemRec->sType, (int)pCItemRec->sNeedLv, (int)chType);
-		if (creatResult.hasFailed() || creatResult.size() == 0)
+		auto creatResult = g_luaAPI.CallVector<int>("Creat_Item", pGridContent, (int)pCItemRec->sType, (int)pCItemRec->sNeedLv, (int)chType);
+		if (!creatResult || creatResult->empty())
 			goto ItemInstanceEnd;
 
 		short sMin, sMax;
 		int nRetID = 0;
 		//int nAttrNum = g_CParser.GetReturnNumber(0);
-		int nAttrNum = creatResult[0].cast<int>().value();
+		int nAttrNum = (*creatResult)[0];
 		int	nAttrID, nAttr;
 		for (int i = 0; i < nAttrNum; i++)
 		{
 			nRetID = i * 2 + 1;
 			//nAttrID = g_CParser.GetReturnNumber(nRetID);
 			//nAttr = g_CParser.GetReturnNumber(nRetID + 1);
-			nAttrID = creatResult[nRetID].cast<int>().value();
-			nAttr = creatResult[nRetID + 1].cast<int>().value();
+			if (nRetID + 1 >= static_cast<int>(creatResult->size()))
+				goto ItemInstanceEnd;
+			nAttrID = (*creatResult)[nRetID];
+			nAttr = (*creatResult)[nRetID + 1];
 			sMin = g_itemAttrMap[pGridContent->sID].GetAttr(nAttrID, false);
 			sMax = g_itemAttrMap[pGridContent->sID].GetAttr(nAttrID, true);
 			if (nAttrID == ITEMATTR_MAXURE)
@@ -2159,10 +2497,17 @@ void CFightAble::OnSkillState(DWORD dwCurTick)
 		Short	sExecTime = 0;
 		Long	lOldHP;
 		bool	bIsDie;
+		std::vector<Short> expiredStateIds;
 		m_CSkillState.BeginGetState();
 		while (pSStateUnit = m_CSkillState.GetNextState())
 		{
 			pCSStateRec = GetCSkillStateRecordInfo(pSStateUnit->GetStateID());
+			if (!pCSStateRec)
+			{
+				ToLogService("errors", LogLevel::Error, "Skill state record {} not found", pSStateUnit->GetStateID());
+				expiredStateIds.push_back(pSStateUnit->GetStateID());
+				continue;
+			}
 
 			pCCha = 0;
 			pSrcMainC = 0;
@@ -2170,6 +2515,8 @@ void CFightAble::OnSkillState(DWORD dwCurTick)
 			if (pCEnt)
 			{
 				pCCha = pCEnt->IsCharacter();
+				if (!pCCha)
+					continue;
 				if (pCCha != g_pCSystemCha && pCCha != this)
 				{
 					pCCha->GetPlyMainCha()->SetLookChangeFlag();
@@ -2190,17 +2537,20 @@ void CFightAble::OnSkillState(DWORD dwCurTick)
 			{
 				if (dwCurTick - pSStateUnit->ulStartTick > (unsigned long)pSStateUnit->lOnTick * 1000)
 				{
-					DelSkillState(pSStateUnit->GetStateID(), false);
+					expiredStateIds.push_back(pSStateUnit->GetStateID());
+					continue;
 				}
 				else
 				{
 					if (pCSStateRec->sFrequency > 0) // 
 					{
-						sExecTime = Short(dwCurTick - pSStateUnit->ulLastTick) / (pCSStateRec->sFrequency * 1000);
+						const Long lFrequencyMs = static_cast<Long>(pCSStateRec->sFrequency) * 1000;
+						const Long lExecTime = lFrequencyMs > 0 ? TickDelta(dwCurTick, pSStateUnit->ulLastTick) / lFrequencyMs : 0;
+						sExecTime = static_cast<Short>(std::min<Long>(lExecTime, kMaxFightExecTime));
 						for (int j = 0; j < sExecTime; j++)
 						{
 							//g_CParser.DoString(pCSStateRec->szAddState, enumSCRIPT_RETURN_NONE, 0, enumSCRIPT_PARAM_LIGHTUSERDATA, 1, this->IsCharacter(), enumSCRIPT_PARAM_NUMBER, 1, pSStateUnit->GetStateLv(), DOSTRING_PARAM_END);
-							g_luaAPI.Call(pCSStateRec->szAddState.c_str(), this->IsCharacter(), (int)pSStateUnit->GetStateLv());
+							CallValidatedFightLua(pCSStateRec->szAddState, this->IsCharacter(), (int)pSStateUnit->GetStateLv());
 						}
 						pSStateUnit->ulLastTick += pCSStateRec->sFrequency * sExecTime * 1000;
 					}
@@ -2214,11 +2564,13 @@ void CFightAble::OnSkillState(DWORD dwCurTick)
 			{
 				if (pCSStateRec->sFrequency > 0) // 
 				{
-					sExecTime = Short(dwCurTick - pSStateUnit->ulLastTick) / (pCSStateRec->sFrequency * 1000);
+					const Long lFrequencyMs = static_cast<Long>(pCSStateRec->sFrequency) * 1000;
+					const Long lExecTime = lFrequencyMs > 0 ? TickDelta(dwCurTick, pSStateUnit->ulLastTick) / lFrequencyMs : 0;
+					sExecTime = static_cast<Short>(std::min<Long>(lExecTime, kMaxFightExecTime));
 					for (int j = 0; j < sExecTime; j++)
 					{
 						//g_CParser.DoString(pCSStateRec->szAddState, enumSCRIPT_RETURN_NONE, 0, enumSCRIPT_PARAM_LIGHTUSERDATA, 1, this->IsCharacter(), enumSCRIPT_PARAM_NUMBER, 1, pSStateUnit->GetStateLv(), DOSTRING_PARAM_END);
-						g_luaAPI.Call(pCSStateRec->szAddState.c_str(), this->IsCharacter(), (int)pSStateUnit->GetStateLv());
+						CallValidatedFightLua(pCSStateRec->szAddState, this->IsCharacter(), (int)pSStateUnit->GetStateLv());
 					}
 					pSStateUnit->ulLastTick += pCSStateRec->sFrequency * sExecTime * 1000;
 				}
@@ -2252,6 +2604,10 @@ void CFightAble::OnSkillState(DWORD dwCurTick)
 				break;
 			}
 		}
+		for (Short stateId : expiredStateIds)
+		{
+			DelSkillState(stateId, false);
+		}
 		// log
 		//
 		SynSkillStateToEyeshot();
@@ -2269,13 +2625,18 @@ void CFightAble::RemoveOtherSkillState()
 		m_CChaAttr.ResetChangeFlag();
 		m_CSkillState.ResetChangeFlag();
 		SSkillStateUnit		*pSStateUnit;
+		std::vector<Short> stateIds;
 		m_CSkillState.BeginGetState();
 		while (pSStateUnit = m_CSkillState.GetNextState())
 		{
 			if (pSStateUnit->lOnTick > 0) // 
 			{
-				DelSkillState(pSStateUnit->GetStateID(), false);
+				stateIds.push_back(pSStateUnit->GetStateID());
 			}
+		}
+		for (Short stateId : stateIds)
+		{
+			DelSkillState(stateId, false);
 		}
 
 		SynSkillStateToEyeshot();
@@ -2289,10 +2650,15 @@ void CFightAble::RemoveAllSkillState()
 	if (m_CSkillState.GetStateNum() > 0)
 	{
 		SSkillStateUnit		*pSStateUnit;
+		std::vector<Short> stateIds;
 		m_CSkillState.BeginGetState();
 		while (pSStateUnit = m_CSkillState.GetNextState())
 		{
-			DelSkillState(pSStateUnit->GetStateID(), false);
+			stateIds.push_back(pSStateUnit->GetStateID());
+		}
+		for (Short stateId : stateIds)
+		{
+			DelSkillState(stateId, false);
 		}
 	}
 }
@@ -2348,7 +2714,11 @@ CTimeSkillMgr::~CTimeSkillMgr()
 
 void CTimeSkillMgr::Add(SFireUnit *pSFireSrc, uLong ulLeftTick, SubMap *pCMap, Point *pStarget, Long *plRangeBParam)
 {
+	if (!pSFireSrc || !pCMap || !pStarget || !plRangeBParam)
+		return;
+
 	SMgrUnit	*pSCarrier = NULL;
+	std::unique_ptr<SMgrUnit> newCarrier;
 
 	if (m_pSFreeQueue) // 
 	{
@@ -2357,7 +2727,8 @@ void CTimeSkillMgr::Add(SFireUnit *pSFireSrc, uLong ulLeftTick, SubMap *pCMap, P
 	}
 	else // 
 	{
-		pSCarrier = new SMgrUnit;
+		newCarrier = std::make_unique<SMgrUnit>();
+		pSCarrier = newCarrier.get();
 		if (!pSCarrier)
 		{
 			//THROW_EXCP(excpMem, "");
@@ -2375,6 +2746,7 @@ void CTimeSkillMgr::Add(SFireUnit *pSFireSrc, uLong ulLeftTick, SubMap *pCMap, P
 
 	pSCarrier->pSNext = m_pSExecQueue;
 	m_pSExecQueue = pSCarrier;
+	newCarrier.release();
 }
 
 void CTimeSkillMgr::Run(unsigned long ulCurTick)
@@ -2432,14 +2804,10 @@ void CTimeSkillMgr::ExecTimeSkill(SMgrUnit *pFireInfo)
 	if (!pSrcEnt || !(pSrcCha = pSrcEnt->IsCharacter())) // 
 		return;
 
-	g_ulCurID = pSrcCha->GetID();
-	g_lCurHandle = pSrcCha->GetHandle();
-
-	g_SSkillPoint = pFireInfo->STargetPos;
+	CCurrentEntityScope currentEntity(pSrcCha->GetID(), pSrcCha->GetHandle());
+	CFightScratchScope fightScratch;
+	SetFightScratchSkillPoint(pFireInfo->STargetPos);
 	pSrcCha->RangeEffect(&pFireInfo->SFireSrc, pFireInfo->pCMap, pFireInfo->lERangeBParam);
-
-	g_ulCurID = defINVALID_CHA_ID;
-	g_lCurHandle = defINVALID_CHA_HANDLE;
 }
 
 // =====================================================================
@@ -2486,7 +2854,7 @@ void CFightAble::FillAttr(net::msg::ChaAttrInfo &a, Short sSynType)
 			{
 				net::msg::AttrEntry e;
 				e.attrId = i;
-				e.attrVal = m_CChaAttr.GetAttr(i);
+				e.attrVal = ToClientAttrValue(i, m_CChaAttr.GetAttr(i));
 				a.attrs.push_back(e);
 			}
 		}
@@ -2503,7 +2871,7 @@ void CFightAble::FillAttrAll(net::msg::ChaAttrInfo &a, Short sSynType)
 	{
 		net::msg::AttrEntry e;
 		e.attrId = i;
-		e.attrVal = m_CChaAttr.GetAttr(i);
+		e.attrVal = ToClientAttrValue(i, m_CChaAttr.GetAttr(i));
 		a.attrs.push_back(e);
 	}
 }
@@ -2523,4 +2891,3 @@ void CFightAble::FillMonsAttr(net::msg::ChaAttrInfo &a, Short sSynType)
 		a.attrs.push_back(e);
 	}
 }
-

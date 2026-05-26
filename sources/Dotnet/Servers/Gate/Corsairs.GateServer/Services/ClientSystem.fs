@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Net
 open System.Threading
+open System.Threading.Tasks
 open Corsairs.GateServer.Domain
 open Corsairs.GateServer.Config
 open Corsairs.Platform.Network
@@ -498,23 +499,50 @@ type ClientSystem
                             let worldid = uint32 data.WorldId
                             let mapName = data.MapName
                             let garnerWinner = int16 data.Swiner
+                            let (ChannelId_ gateAddr) = player.Id
+
+                            let rollbackBeginPlay errCode reason =
+                                let endplay =
+                                    CommandMessages.Serialize.tpEndPlayRequest
+                                        { GateAddr = uint32 gateAddr; GpAddr = player.GpAddr }
+
+                                this.SyncCallGroup(
+                                    endplay,
+                                    fun rollbackResponse ->
+                                        match rollbackResponse with
+                                        | None ->
+                                            logger.LogWarning(
+                                                "CM_BGNPLAY: rollback TP_ENDPLAY failed after {Reason} for player {DbId}",
+                                                reason,
+                                                dbid
+                                            )
+                                        | Some rpkt ->
+                                            let rollback =
+                                                CommandMessages.Deserialize.tpEndPlayResponse rpkt
+
+                                            if rollback.ErrCode <> Commands.ERR_SUCCESS then
+                                                logger.LogWarning(
+                                                    "CM_BGNPLAY: rollback TP_ENDPLAY returned {ErrCode} after {Reason} for player {DbId}",
+                                                    rollback.ErrCode,
+                                                    reason,
+                                                    dbid
+                                                )
+
+                                        this.SendError(
+                                            player,
+                                            Commands.CMD_MC_BGNPLAY,
+                                            errCode
+                                        )
+                                )
 
                             // Найти GameServer для карты
                             match _gameSystem.FindByMap(MapName_ mapName) with
                             | None ->
-                                this.SendError(
-                                    player,
-                                    Commands.CMD_MC_BGNPLAY,
-                                    Commands.ERR_MC_NOTARRIVE
-                                )
+                                rollbackBeginPlay Commands.ERR_MC_NOTARRIVE $"missing map {mapName}"
 
                             | Some game ->
                                 if game.PlayerCount > 15000 then
-                                    this.SendError(
-                                        player,
-                                        Commands.CMD_MC_BGNPLAY,
-                                        Commands.ERR_MC_TOOMANYPLY
-                                    )
+                                    rollbackBeginPlay Commands.ERR_MC_TOOMANYPLY $"full map {mapName}"
                                 else
                                     // Переход в Playing
                                     let playing =
@@ -533,7 +561,6 @@ type ClientSystem
                                     player.State <- Playing_ playing
 
                                     // Отправить CMD_TM_ENTERMAP на GameServer
-                                    let (ChannelId_ gateAddr) = player.Id
                                     let enter = CommandMessages.Serialize.tmEnterMapMessage
                                                     { ActId = playing.Auth.ActId
                                                       Password = password2
@@ -818,22 +845,72 @@ type ClientSystem
 
     /// CMD_CM_OFFLINE_MODE: Офлайн-режим (стойла).
     member private this.CM_OFFLINE_MODE(player: PlayerChannelIO) =
+        let sendOfflineFailure text =
+            let cancel = CommandMessages.Serialize.mcCancelExitCmd ()
+            player.SendPacket(cancel)
+
+            let info =
+                CommandMessages.Serialize.mcSysInfoMessage
+                    { CommandMessages.McSysInfoMessage.Info = text }
+            player.SendPacket(info)
+
+        let offlineFailureText code =
+            match code with
+            | 1L -> "Offline mode is disabled."
+            | 2L -> "Offline mode is not allowed here."
+            | 3L -> "Cannot enter offline mode while dead."
+            | _ -> "Offline mode failed."
+
         match player.State with
-        | Playing_ playing when not (isNull playing.GameServer) && playing.GameServerPlayerId.IsSome ->
-            // SyncCall к GameServer не реализован — отправляем fire-and-forget
+        | Playing_ playing when not (isNull playing.GameServer) ->
             let w = WPacket(32)
             w.WriteCmd(Commands.CMD_TM_OFFLINE_MODE)
             let (ChannelId_ rawId) = player.Id
             w.WriteInt64(int64 rawId)
+            w.WriteInt64(int64 playing.DatabaseId)
 
-            match playing.GameServerPlayerId with
-            | Some(GameServerPlayerId_ gmAddr) -> w.WriteInt64(int64 gmAddr)
-            | None -> w.WriteInt64(0L)
+            _gameSystem.SyncCall(playing.GameServer, w, fun response ->
+                match response with
+                | None ->
+                    logger.LogWarning(
+                        "CM_OFFLINE_MODE: GameServer timeout for player {PlayerId}, dbid={DbId}",
+                        player.Id,
+                        playing.DatabaseId
+                    )
+                    sendOfflineFailure "Offline mode request timed out."
+                | Some rpkt ->
+                    let result = rpkt.ReadInt64()
 
-            playing.GameServer.SendPacket(w)
-        // NOTE: В C++ есть SyncCall к GameServer с обработкой ответа.
-        // Здесь fire-and-forget; GameServer обработает и дисконнектит через MT_PALYEREXIT.
-        | _ -> ()
+                    if result = 0L then
+                        logger.LogInformation(
+                            "CM_OFFLINE_MODE: success for player {PlayerId}, dbid={DbId}",
+                            player.Id,
+                            playing.DatabaseId
+                        )
+
+                        // Keep Playing_ until socket close so OnDisconnect can logout GroupServer
+                        // with the real group player id, but do not send GOOUTMAP to GameServer.
+                        playing.GameServer <- null
+                        playing.GameServerPlayerId <- None
+
+                        let disconnect =
+                            CommandMessages.Serialize.mcDisconnectMessage
+                                { CommandMessages.McDisconnectMessage.Reason = -33L }
+                        player.SendPacket(disconnect)
+
+                        Task.Delay(1000).ContinueWith(fun (_: Task) ->
+                            if not player.IsDisposed then
+                                player.Close()
+                        ) |> ignore
+                    else
+                        logger.LogWarning(
+                            "CM_OFFLINE_MODE: rejected for player {PlayerId}, dbid={DbId}, code={Code}",
+                            player.Id,
+                            playing.DatabaseId,
+                            result
+                        )
+                        sendOfflineFailure (offlineFailureText result))
+        | _ -> sendOfflineFailure "Offline mode is available only in game."
 
     // ══════════════════════════════════════════════════════════
     //  Диапазонная маршрутизация

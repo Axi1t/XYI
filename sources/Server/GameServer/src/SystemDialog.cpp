@@ -7,17 +7,32 @@
 #include "CharScript.h"
 #include "GameDB.h"
 #include "Config.h"
+#include <atomic>
+#include <vector>
 
 #ifdef WIN32_DLG
 
-HWND g_SysDlg;
-HWND g_ReportView;
-HWND g_MapView;
+HWND g_SysDlg   = NULL;
+HWND g_ReportView = NULL;
+HWND g_MapView  = NULL;
 long  g_lViewAtMapX  = 0;
 long  g_lViewAtMapY  = 0;
 long  g_lMouseAtMapX = 0;
 long  g_lMouseAtMapY = 0;
 BOOL  g_bShowView    = 0;
+
+namespace {
+std::atomic<int> g_unitScale{1};
+
+int GetUnitScale()
+{
+	int scale = g_unitScale.load(std::memory_order_relaxed);
+	if (scale < 1) return 1;
+	if (scale > 8) return 8;
+	return scale;
+}
+
+}
 
 BOOL IsMouseLocation(int x, int y)
 {
@@ -32,23 +47,20 @@ BOOL IsMouseLocation(int x, int y)
 	return FALSE;
 }
 
-int  UNIT_SCALE =  1;
-#define UNIT_DRAW_SIZE (UNIT_SCALE * 8)
-
-
 BOOL CALLBACK DlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
     switch(uMsg)
     {
-        case WM_INITDIALOG:
+		case WM_INITDIALOG:
         {
 			HWND hCheck = GetDlgItem(hwndDlg, IDC_CHECK_CHA_LOG);
-			SendMessage(hCheck, BM_SETCHECK, BST_UNCHECKED, 0);
-			g_pGameApp->SetEntityEnableLog(false);
+			if (hCheck) SendMessage(hCheck, BM_SETCHECK, BST_UNCHECKED, 0);
+			if (g_pGameApp)
+				g_pGameApp->SetEntityEnableLog(false);
 
 
 			// Add by lark.li 20080330 begin
-			::SetDlgItemText(hwndDlg, IDD_DLG_MAIN, RES_STRING(GM_SYSTEMDIALOG_CPP_00002));
+			::SetWindowText(hwndDlg, RES_STRING(GM_SYSTEMDIALOG_CPP_00002));
 			::SetDlgItemText(hwndDlg, IDC_CHECK_CHA_LOG, RES_STRING(GM_SYSTEMDIALOG_CPP_00003));
 			::SetDlgItemText(hwndDlg, IDC_CHECK_VIEW, RES_STRING(GM_SYSTEMDIALOG_CPP_00004));
 			// End
@@ -63,23 +75,34 @@ BOOL CALLBACK DlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		{
 			if(wParam==IDC_BUT_ZOOM1)
 			{
-				UNIT_SCALE*=2;
-				if(UNIT_SCALE>=8) UNIT_SCALE = 8;
+				int scale = GetUnitScale() * 2;
+				if(scale >= 8) scale = 8;
+				g_unitScale.store(scale, std::memory_order_relaxed);
 			}
 			else if(wParam==IDC_BUT_ZOOM2)
 			{
-				UNIT_SCALE/=2;
-				if(UNIT_SCALE<=1) UNIT_SCALE = 1;
+				int scale = GetUnitScale();
+				if(scale > 1) scale /= 2;
+				g_unitScale.store(scale, std::memory_order_relaxed);
 			}
 			else if(wParam==IDC_VIEWLOG)
 			{
-				WinExec("logvwr.exe", SW_SHOW);
+				char szLogViewer[MAX_PATH];
+				if (GetModuleFileNameA(NULL, szLogViewer, MAX_PATH) > 0)
+				{
+					char* pLastSlash = strrchr(szLogViewer, '\\');
+					if (pLastSlash) *(pLastSlash + 1) = '\0';
+					else szLogViewer[0] = '\0';
+					strncat_s(szLogViewer, MAX_PATH, "logvwr.exe", _TRUNCATE);
+					if (GetFileAttributesA(szLogViewer) != INVALID_FILE_ATTRIBUTES)
+						WinExec(szLogViewer, SW_SHOW);
+				}
 				break;
 			}
 			else if(wParam==IDC_CHECK_VIEW)
 			{
 				HWND hCheck = GetDlgItem(hwndDlg, IDC_CHECK_VIEW);
-				if(BST_CHECKED==SendMessage(hCheck, BM_GETCHECK, 0, 0))
+				if (hCheck && BST_CHECKED==SendMessage(hCheck, BM_GETCHECK, 0, 0))
 				{
 					g_bShowView = TRUE;	
 				}
@@ -91,10 +114,13 @@ BOOL CALLBACK DlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 			else if (wParam==IDC_CHECK_CHA_LOG)
 			{
 				HWND hCheck = GetDlgItem(hwndDlg, IDC_CHECK_CHA_LOG);
-				if(BST_CHECKED==SendMessage(hCheck, BM_GETCHECK, 0, 0))
-					g_pGameApp->SetEntityEnableLog(true);
-				else
-					g_pGameApp->SetEntityEnableLog(false);
+				if (g_pGameApp)
+				{
+					if (hCheck && BST_CHECKED==SendMessage(hCheck, BM_GETCHECK, 0, 0))
+						g_pGameApp->SetEntityEnableLog(true);
+					else
+						g_pGameApp->SetEntityEnableLog(false);
+				}
 			}
 			break;
 		}
@@ -105,7 +131,7 @@ BOOL CALLBACK DlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		}
 		case WM_CLOSE:
 		{
-			PostQuitMessage(0);
+			DestroyWindow(hwndDlg);
 			break;
 		}
 	}
@@ -121,19 +147,19 @@ BOOL CALLBACK ReportDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPara
 			char szRes[255];
 			HWND hPID = GetDlgItem(hwndDlg, IDC_PID);
 			if (_snprintf_s(szRes, sizeof(szRes), _TRUNCATE, "%d", GetCurrentProcessId()) < 0) szRes[0] = '\0';
-			SetWindowText(hPID, szRes);
+			if (hPID) SetWindowText(hPID, szRes);
 
 			HWND hConfigDir = GetDlgItem(hwndDlg, IDC_RES_DIR);
 			if (_snprintf_s(szRes, sizeof(szRes), _TRUNCATE, "[%s]", szConfigFileN) < 0) szRes[0] = '\0';
-			SetWindowText(hConfigDir, szRes);
+			if (hConfigDir) SetWindowText(hConfigDir, szRes);
 
 			HWND hResDir = GetDlgItem(hwndDlg, IDC_RES_DIR3);
 			if (_snprintf_s(szRes, sizeof(szRes), _TRUNCATE, "[%s]", g_Config.m_szResDir) < 0) szRes[0] = '\0';
-			SetWindowText(hResDir, szRes);
+			if (hResDir) SetWindowText(hResDir, szRes);
 
 			HWND hLogDir = GetDlgItem(hwndDlg, IDC_RES_DIR2);
 			if (_snprintf_s(szRes, sizeof(szRes), _TRUNCATE, "[%s]", g_Config.m_szLogDir) < 0) szRes[0] = '\0';
-			SetWindowText(hLogDir, szRes);
+			if (hLogDir) SetWindowText(hLogDir, szRes);
 
 			// Add by lark.li 20080330 Begin
 			::SetDlgItemText(hwndDlg, IDC_STATIC_GROUP1, RES_STRING(GM_SYSTEMDIALOG_CPP_00005));
@@ -173,21 +199,31 @@ BOOL CALLBACK ReportDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPara
                     FILE *fp = fopen("tmp.txt", "wt");
                     if(fp==NULL) break;
                     char szText[8192];
-                    int n = GetWindowText(hEdit1, szText, 8192); 
-                    fwrite(szText, n, 1, fp); 
-                    fclose(fp);
-					g_pGameApp->m_bExecLuaCmd = TRUE;
+                    int n = 0;
+                    if (hEdit1)
+                        n = GetWindowText(hEdit1, szText, 8192);
+                    if (n > 0)
+                    {
+                        fwrite(szText, 1, static_cast<size_t>(n), fp);
+                        fclose(fp);
+                        if (g_pGameApp)
+                            g_pGameApp->m_bExecLuaCmd = TRUE;
+                    }
+                    else
+                    {
+                        fclose(fp);
+                    }
                     break;
                 }
 				case IDC_CLEAR:
 				{
-					SetWindowText(hEdit1, "");
+					if (hEdit1) SetWindowText(hEdit1, "");
 					break;
 				}
 			}
 			break;
         }
-		
+
     }
     return FALSE;
 }
@@ -195,38 +231,41 @@ BOOL CALLBACK ReportDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPara
 
 void DrawMgrUnit(HDC dc, int map_sx, int map_sy, int view_w, int view_h)
 {
-	int cnt_x = view_w / UNIT_DRAW_SIZE + 1;
-	int cnt_y = view_h / UNIT_DRAW_SIZE + 1;
+	const int unitScale = GetUnitScale();
+	const int unitDrawSize = unitScale * 8;
+	int cnt_x = view_w / unitDrawSize + 1;
+	int cnt_y = view_h / unitDrawSize + 1;
 
-	int cx = map_sx * UNIT_SCALE;
-	int cy = map_sy * UNIT_SCALE;
+	int cx = map_sx * unitScale;
+	int cy = map_sy * unitScale;
 	
-	int draw_sx = (cx / UNIT_DRAW_SIZE) * UNIT_DRAW_SIZE - map_sx * UNIT_SCALE - 1;
-	int draw_sy = (cy / UNIT_DRAW_SIZE) * UNIT_DRAW_SIZE - map_sy * UNIT_SCALE - 1;
+	int draw_sx = (cx / unitDrawSize) * unitDrawSize - map_sx * unitScale - 1;
+	int draw_sy = (cy / unitDrawSize) * unitDrawSize - map_sy * unitScale - 1;
 
 	for(int x = 0; x < cnt_x; x++)
 	{
 		POINT p;
-		MoveToEx(dc, draw_sx + x * UNIT_DRAW_SIZE, draw_sy, &p);
-		LineTo(dc,   draw_sx + x * UNIT_DRAW_SIZE, draw_sy + view_h + UNIT_DRAW_SIZE);
+		MoveToEx(dc, draw_sx + x * unitDrawSize, draw_sy, &p);
+		LineTo(dc,   draw_sx + x * unitDrawSize, draw_sy + view_h + unitDrawSize);
 	}
 	
 	for(int y = 0; y < cnt_y; y++)
 	{
 		POINT p;
-		MoveToEx(dc, draw_sx,                           draw_sy + y * UNIT_DRAW_SIZE, &p);
-		LineTo(dc,   draw_sx + view_w + UNIT_DRAW_SIZE, draw_sy + y * UNIT_DRAW_SIZE);
+		MoveToEx(dc, draw_sx,                           draw_sy + y * unitDrawSize, &p);
+		LineTo(dc,   draw_sx + view_w + unitDrawSize, draw_sy + y * unitDrawSize);
 	}
 }
 
 void DrawMapUnit(SubMap *pMap, HDC dc, int sx, int sy, int w, int h)
 {
 	if(pMap==NULL) return;
+	const int unitScale = GetUnitScale();
+	const int unitDrawSize = unitScale * 8;
 
-
-	SetWindowText(g_MapView, pMap->GetName());
 	HBRUSH brMonster = CreateSolidBrush(RGB(140, 140, 140));
-	SelectObject(dc, brMonster);
+	if (brMonster == NULL) return;
+	HBRUSH brOld = (HBRUSH)SelectObject(dc, brMonster);
 	SetBkMode(dc, TRANSPARENT);
 	SetTextColor(dc, RGB(255, 255, 255));
 
@@ -237,79 +276,53 @@ void DrawMapUnit(SubMap *pMap, HDC dc, int sx, int sy, int w, int h)
 	DWORD n_color = RGB(255,255, 0);
 	DWORD i_color = RGB(0, 255, 0);
 
-	for (long i = 0; i < pMap->GetEyeshotCellLin(); i++)
+	std::vector<Point> activeCells;
+	pMap->SnapshotActiveEyeshotCells(activeCells);
+	for (const Point& cell : activeCells)
 	{
-		for (long j = 0; j < pMap->GetEyeshotCellCol(); j++)
-		{
-			if (pMap->m_pCEyeshotCell[i][j].m_lActNum)
-			{
-				int cx = (j * 8 - sx) * UNIT_SCALE;
-				int cy = (i * 8 - sy) * UNIT_SCALE;
-				Rectangle(dc, cx, cy, cx + UNIT_DRAW_SIZE - 1, cy + UNIT_DRAW_SIZE - 1);
-			}
-		}
+		int cx = (cell.x * 8 - sx) * unitScale;
+		int cy = (cell.y * 8 - sy) * unitScale;
+		Rectangle(dc, cx, cy, cx + unitDrawSize - 1, cy + unitDrawSize - 1);
 	}
 
-	Entity	*pObj;
-	for (long i = 0; i < pMap->GetEyeshotCellLin(); i++)
+	std::vector<SubMap::EntitySnapshotEntry> entities;
+	pMap->SnapshotAllEntities(entities);
+	for (const SubMap::EntitySnapshotEntry& entry : entities)
 	{
-		for (long j = 0; j < pMap->GetEyeshotCellCol(); j++)
+		Entity* pObj = g_pGameApp ? g_pGameApp->IsValidEntity(entry.ulID, entry.lHandle) : entry.pEntity;
+		if (!pObj)
+			continue;
+
+		int mx = pObj->GetShape().centre.x;
+		int my = pObj->GetShape().centre.y;
+		int x = (mx / 100 - sx) * unitScale + 1;
+		int y = (my / 100 - sy) * unitScale + 1;
+
+		DWORD dwColor = 0;
+		if (CCharacter* pCha = pObj->IsCharacter())
 		{
-			pObj = pMap->m_pCEyeshotCell[i][j].m_pCChaL;
-			while (pObj)
-			{
-				int mx = pObj->GetShape().centre.x;
-				int my = pObj->GetShape().centre.y;
-				int x = (mx / 100 - sx) * UNIT_SCALE + 1;
-				int y = (my / 100 - sy) * UNIT_SCALE + 1;
-				
-				DWORD dwColor = m_color;
-				if(pObj->IsCharacter()->IsPlayerCha())  
-				{
-					dwColor = p_color;
-				}
-				if(pObj->IsNpc())              
-				{
-					dwColor = n_color;
-				}
-				
-				if(IsMouseLocation(mx / 100, my / 100)) TextOut(dc, x, y, pObj->GetName(), (int)strlen(pObj->GetName()));
-				
-				SetPixel(dc, x, y, dwColor);
-				SetPixel(dc, x + 1, y, dwColor);
-				SetPixel(dc, x, y + 1, dwColor);
-				SetPixel(dc, x + 1, y + 1, dwColor);
-
-				pObj = pObj->m_pCEyeshotCellNext;
-			}
-
-			pObj = pMap->m_pCEyeshotCell[i][j].m_pCItemL;
-			while (pObj)
-			{
-				int mx = pObj->GetShape().centre.x;
-				int my = pObj->GetShape().centre.y;
-				int x = (mx / 100 - sx) * UNIT_SCALE + 1;
-				int y = (my / 100 - sy) * UNIT_SCALE + 1;
-				
-				DWORD dwColor = 0;
-				if(pObj->IsItem())             dwColor = i_color;
-				
-				if(IsMouseLocation(mx / 100, my / 100)) TextOut(dc, x, y, pObj->GetName(), (int)strlen(pObj->GetName()));
-				
-				SetPixel(dc, x, y, dwColor);
-				SetPixel(dc, x + 1, y, dwColor);
-				SetPixel(dc, x, y + 1, dwColor);
-				SetPixel(dc, x + 1, y + 1, dwColor);
-
-				pObj = pObj->m_pCEyeshotCellNext;
-			}
+			dwColor = pCha->IsPlayerCha() ? p_color : m_color;
+			if (pObj->IsNpc())
+				dwColor = n_color;
 		}
+		else if (pObj->IsItem())
+		{
+			dwColor = i_color;
+		}
+
+		if(IsMouseLocation(mx / 100, my / 100)) TextOut(dc, x, y, pObj->GetName(), (int)strlen(pObj->GetName()));
+
+		SetPixel(dc, x, y, dwColor);
+		SetPixel(dc, x + 1, y, dwColor);
+		SetPixel(dc, x, y + 1, dwColor);
+		SetPixel(dc, x + 1, y + 1, dwColor);
 	}
+	SelectObject(dc, brOld);
 	DeleteObject(brMonster);
 }
 
-static DWORD g_dwLastMouseX    = 0;
-static DWORD g_dwLastMouseY    = 0;
+static LONG  g_lLastMouseX    = 0;
+static LONG  g_lLastMouseY    = 0;
 static long  g_lLastViewAtMapX = 0;
 static long  g_lLastViewAtMapY = 0;
 static BOOL	 g_bDragMap         = FALSE;
@@ -324,9 +337,11 @@ BOOL CALLBACK MapDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		}
 		case WM_LBUTTONDOWN:
 		{
-			POINT p; GetCursorPos(&p);
-			g_dwLastMouseX     = p.x;
-			g_dwLastMouseY     = p.y;
+			POINT p{};
+			if (!GetCursorPos(&p))
+				break;
+			g_lLastMouseX     = p.x;
+			g_lLastMouseY     = p.y;
 			g_lLastViewAtMapX = g_lViewAtMapX;
 			g_lLastViewAtMapY = g_lViewAtMapY;
 			g_bDragMap         = TRUE;
@@ -341,9 +356,11 @@ BOOL CALLBACK MapDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		{
 			if(g_bDragMap)
 			{
-				POINT p; GetCursorPos(&p);
-				g_lViewAtMapX = g_lLastViewAtMapX - (p.x - g_dwLastMouseX);
-				g_lViewAtMapY = g_lLastViewAtMapY - (p.y - g_dwLastMouseY);
+				POINT p{};
+				if (!GetCursorPos(&p))
+					break;
+				g_lViewAtMapX = g_lLastViewAtMapX - (p.x - g_lLastMouseX);
+				g_lViewAtMapY = g_lLastViewAtMapY - (p.y - g_lLastMouseY);
 				if(g_lViewAtMapX < 0) g_lViewAtMapX = 0;
 				if(g_lViewAtMapY < 0) g_lViewAtMapY = 0;
 				if(g_bShowView) InvalidateRect(g_MapView, NULL, FALSE);
@@ -358,16 +375,29 @@ BOOL CALLBACK MapDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 			if(g_bShowView)
 			{
 				HBRUSH brMonster = CreateSolidBrush(RGB(100, 100, 88));
-				RECT rc; GetClientRect(hwndDlg, &rc);
-			
-				FillRect(hdc, &rc, brMonster);
-				int w = rc.right - rc.left;
-				int h = rc.bottom - rc.top;
-			
-				DrawMgrUnit(hdc, g_lViewAtMapX, g_lViewAtMapY, w, h);
-				DrawMapUnit(g_pGameApp->GetMap(0)->GetCopy(0), hdc, g_lViewAtMapX, g_lViewAtMapY, w, h);
-			
-				DeleteObject(brMonster);
+				if (brMonster)
+				{
+					HBRUSH brOld = (HBRUSH)SelectObject(hdc, brMonster);
+					RECT rc; GetClientRect(hwndDlg, &rc);
+
+					FillRect(hdc, &rc, brMonster);
+					int w = rc.right - rc.left;
+					int h = rc.bottom - rc.top;
+
+					DrawMgrUnit(hdc, g_lViewAtMapX, g_lViewAtMapY, w, h);
+					SubMap* pDebugMap = nullptr;
+					if (g_pGameApp)
+					{
+						CMapRes* pMapRes = g_pGameApp->GetMap(0);
+						if (pMapRes)
+							pDebugMap = pMapRes->GetCopy(0);
+					}
+					if (pDebugMap)
+						DrawMapUnit(pDebugMap, hdc, g_lViewAtMapX, g_lViewAtMapY, w, h);
+
+					SelectObject(hdc, brOld);
+					DeleteObject(brMonster);
+				}
 			}
 			EndPaint(hwndDlg, &ps);
 			break;
@@ -379,6 +409,7 @@ BOOL CALLBACK MapDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 void CreateMainDialog(HINSTANCE hInst, HWND hParent)
 {
     g_SysDlg = CreateDialog(hInst, MAKEINTRESOURCE(IDD_DLG_MAIN), hParent, DlgProc);
+    if (!g_SysDlg) return;
     ShowWindow(g_SysDlg, SW_SHOW);
 	/*std::string	strCaption = "KOPOL-GS(Ver1.30-7)";
 	strCaption += "[";
@@ -389,40 +420,57 @@ void CreateMainDialog(HINSTANCE hInst, HWND hParent)
 	SetWindowText(g_SysDlg, "GameServer");
 	
 	g_ReportView = CreateDialog(hInst, MAKEINTRESOURCE(IDD_REPORT_VIEW), g_SysDlg, ReportDlgProc);
-	ShowWindow(g_ReportView, SW_SHOW);
+	if (g_ReportView) ShowWindow(g_ReportView, SW_SHOW);
 
 	g_MapView = CreateDialog(hInst, MAKEINTRESOURCE(IDD_MAP_VIEW), g_SysDlg, MapDlgProc);
-	ShowWindow(g_MapView, SW_SHOW);
+	if (g_MapView)
+	{
+		ShowWindow(g_MapView, SW_SHOW);
+		SetWindowPos(g_MapView, NULL, 65, 340, 0,0, SWP_NOSIZE);
+	}
+}
 
-	SetWindowPos(g_MapView, NULL, 65, 340, 0,0, SWP_NOSIZE);
+void MapReport()
+{
+	if (g_bShowView && g_MapView)
+		InvalidateRect(g_MapView, NULL, FALSE);
 }
 
 void SystemReport(DWORD dwTimeParam)
 {
+	if (!g_pGameApp)
+		return;
+
 	g_pGameApp->HandleLogList();
 
 	static DWORD dwLastReportTime = 0;
+	if (!g_SysDlg || !g_ReportView)
+		return;
+	if(dwLastReportTime != 0 && dwTimeParam - dwLastReportTime < 1000)
+		return;
 
 	HWND hRunFlag   = GetDlgItem(g_ReportView, IDC_RUNFLAG);
 	char szInfo[64];
 	if (_snprintf_s(szInfo, sizeof(szInfo), _TRUNCATE, "%d", g_pGameApp->m_dwRunStep) < 0) szInfo[0] = '\0';
 	if(hRunFlag) SetWindowText(hRunFlag, szInfo);
 
-	if(dwTimeParam - dwLastReportTime < 1000) return;	
-
 	if(g_bShowView) InvalidateRect(g_MapView, NULL, FALSE);
 	
 	if(dwLastReportTime==0) // 
 	{
 		HWND hDB = GetDlgItem(g_ReportView, IDC_GAMEDB);
-		if(game_db.m_bInitOK)	SetWindowText(hDB, "ok");
-		else					SetWindowText(hDB, "fail");
+		if(hDB)
+		{
+			if(game_db.m_bInitOK)	SetWindowText(hDB, "ok");
+			else					SetWindowText(hDB, "fail");
+		}
 		
 		HWND hMapList = GetDlgItem(g_ReportView, IDC_MAP_LIST);
 		char szText[128];
 		for(size_t i = 0; i < g_Config.m_mapList.size(); i++)
 		{
-			if(g_Config.m_mapOK[i])
+			bool bOK = (i < g_Config.m_mapOK.size() && g_Config.m_mapOK[i]);
+			if (bOK)
 			{
 				if (_snprintf_s(szText, sizeof(szText), _TRUNCATE, "%-12s   ok", g_Config.m_mapList[i].c_str()) < 0) szText[0] = '\0';
 			}
@@ -430,7 +478,7 @@ void SystemReport(DWORD dwTimeParam)
 			{
 				if (_snprintf_s(szText, sizeof(szText), _TRUNCATE, "%-12s fail", g_Config.m_mapList[i].c_str()) < 0) szText[0] = '\0';
 			}
-			SendMessage(hMapList, LB_ADDSTRING, 0, (LPARAM)szText);  
+			if (hMapList) SendMessage(hMapList, LB_ADDSTRING, 0, (LPARAM)szText);
 		}
 	}
 	
@@ -473,10 +521,13 @@ void SystemReport(DWORD dwTimeParam)
 		{
 			// 
 			HWND hPKList = GetDlgItem(g_ReportView, IDC_PK_LIST);
-			SendMessage(hPKList, LB_RESETCONTENT, 0, 0);
-			if (_snprintf_s(szText, sizeof(szText), _TRUNCATE, RES_STRING(GM_SYSTEMDIALOG_CPP_00001)) < 0) szText[0] = '\0';
-			SendMessage(hPKList, LB_ADDSTRING, 0, (LPARAM)szText);  
-			
+			if (hPKList)
+			{
+				SendMessage(hPKList, LB_RESETCONTENT, 0, 0);
+				if (_snprintf_s(szText, sizeof(szText), _TRUNCATE, RES_STRING(GM_SYSTEMDIALOG_CPP_00001)) < 0) szText[0] = '\0';
+				SendMessage(hPKList, LB_ADDSTRING, 0, (LPARAM)szText);
+			}
+
 			// 
 			pCMap->BeginGetUsedCopy();
 			SubMap *pCMapCopy;
@@ -486,7 +537,7 @@ void SystemReport(DWORD dwTimeParam)
 			{
 				int nNum = pCMapCopy->GetPlayerNum();
 				if (_snprintf_s(szText, sizeof(szText), _TRUNCATE, "[%d]     %d", pCMapCopy->GetCopyNO(), nNum) < 0) szText[0] = '\0';
-				SendMessage(hPKList, LB_ADDSTRING, 0, (LPARAM)szText);
+				if (hPKList) SendMessage(hPKList, LB_ADDSTRING, 0, (LPARAM)szText);
 				nPKCnt++;
 				nPlayerCnt+=nNum;
 			}
@@ -496,8 +547,9 @@ void SystemReport(DWORD dwTimeParam)
 	}
 
 	HWND hGateList = GetDlgItem(g_ReportView, IDC_GATE_LIST);
-	SendMessage(hGateList, LB_RESETCONTENT, 0, 0);
-	for(int i = 0; i < g_Config.m_nGateCnt; i++)
+	if (hGateList) SendMessage(hGateList, LB_RESETCONTENT, 0, 0);
+	int nGateCnt = (g_Config.m_nGateCnt < MAX_GATE) ? g_Config.m_nGateCnt : MAX_GATE;
+	for(int i = 0; i < nGateCnt; i++)
 	{
 		if(ISVALIDGATE(i))
 		{
@@ -507,25 +559,59 @@ void SystemReport(DWORD dwTimeParam)
 		{
 			if (_snprintf_s(szText, sizeof(szText), _TRUNCATE, "%-16stry......", g_Config.m_szGateIP[i]) < 0) szText[0] = '\0';
 		}
-		SendMessage(hGateList, LB_ADDSTRING, 0, (LPARAM)szText);
+		if (hGateList) SendMessage(hGateList, LB_ADDSTRING, 0, (LPARAM)szText);
 	}
 
 	HWND hMapXY = GetDlgItem(g_SysDlg, IDC_MAPXY);
 	if (_snprintf_s(szFPS, sizeof(szFPS), _TRUNCATE, "%d  %d", g_lViewAtMapX, g_lViewAtMapY) < 0) szFPS[0] = '\0';
-	SetWindowText(hMapXY, szFPS);
+	if (hMapXY) SetWindowText(hMapXY, szFPS);
 
-	POINT p; GetCursorPos(&p);
-	RECT rc; GetWindowRect(g_MapView, &rc);
-	g_lMouseAtMapX = (p.x - rc.left) / UNIT_SCALE + g_lViewAtMapX;
-	g_lMouseAtMapY = (p.y - rc.top)  / UNIT_SCALE + g_lViewAtMapY;
+	POINT p{};
+	RECT rc;
+	if (GetCursorPos(&p) && g_MapView && GetWindowRect(g_MapView, &rc))
+	{
+		const int unitScale = GetUnitScale();
+		g_lMouseAtMapX = (p.x - rc.left) / unitScale + g_lViewAtMapX;
+		g_lMouseAtMapY = (p.y - rc.top)  / unitScale + g_lViewAtMapY;
+	}
+	else
+	{
+		g_lMouseAtMapX = g_lViewAtMapX;
+		g_lMouseAtMapY = g_lViewAtMapY;
+	}
 	
 	if(g_lMouseAtMapX < 0) g_lMouseAtMapX = 0;
 	if(g_lMouseAtMapY < 0) g_lMouseAtMapY = 0;
 
 	HWND hMouseXY = GetDlgItem(g_SysDlg, IDC_MOUSEXY);
 	if (_snprintf_s(szFPS, sizeof(szFPS), _TRUNCATE, "%d  %d", g_lMouseAtMapX, g_lMouseAtMapY) < 0) szFPS[0] = '\0';
-	SetWindowText(hMouseXY, szFPS);
+	if (hMouseXY) SetWindowText(hMouseXY, szFPS);
 
+}
+
+#else
+
+HWND g_SysDlg = NULL;
+long g_lViewAtMapX = 0;
+long g_lViewAtMapY = 0;
+long g_lMouseAtMapX = 0;
+long g_lMouseAtMapY = 0;
+
+void CreateMainDialog(HINSTANCE hInst, HWND hParent)
+{
+	(void)hInst;
+	(void)hParent;
+}
+
+void SystemReport(DWORD dwTimeParam)
+{
+	(void)dwTimeParam;
+	if (g_pGameApp)
+		g_pGameApp->HandleLogList();
+}
+
+void MapReport()
+{
 }
 
 #endif

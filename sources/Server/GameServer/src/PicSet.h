@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 #include <sstream>
 #include "DBCCommon.h"
 #include "Picture.h"
@@ -48,11 +49,11 @@ public:
 
 	bool init();
 
-	CPicture *GetPicture(char id);
+	CPicture *GetPicture(char id) const;
 	char RandGetID();
 
 private:
-	std::map<char, CPicture *> m_mapList;
+	std::map<char, std::unique_ptr<CPicture>> m_mapList;
 	char m_ids[ID_MAX];
 
 };

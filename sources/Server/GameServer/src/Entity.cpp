@@ -9,6 +9,55 @@
 #include "Config.h"
 #include "EntityAlloc.h"
 #include "GameApp.h"
+#include "LuaUserdataRegistry.h"
+
+#include <vector>
+#include <cmath>
+
+namespace {
+	struct EyeshotNotifyTarget {
+		GateServer* gate;
+		DWORD dbChaId;
+		unsigned long gateAddr;
+	};
+
+	inline void ClampEyeshotRect(Rect& l_rect, SubMap* pMap) {
+		if (pMap) {
+			long maxCol = static_cast<long>(pMap->GetEyeshotCellCol());
+			long maxLin = static_cast<long>(pMap->GetEyeshotCellLin());
+			if (maxCol <= 0 || maxLin <= 0) {
+				l_rect.ltop.x = 0; l_rect.ltop.y = 0;
+				l_rect.rbtm.x = -1; l_rect.rbtm.y = -1;
+				return;
+			}
+			l_rect.ltop.x = std::max<long>(0, l_rect.ltop.x);
+			l_rect.ltop.y = std::max<long>(0, l_rect.ltop.y);
+			l_rect.rbtm.x = std::min<long>(maxCol - 1, l_rect.rbtm.x);
+			l_rect.rbtm.y = std::min<long>(maxLin - 1, l_rect.rbtm.y);
+		}
+	}
+
+	bool AddEyeshotNotifyTarget(std::vector<EyeshotNotifyTarget>& targets, CPlayer* pPlayer) {
+		if (!pPlayer || !pPlayer->IsValid())
+			return false;
+
+		GateServer* gate = pPlayer->GetGate();
+		if (!gate || !gate->IsValid() || !gate->ContainsPlayer(pPlayer))
+			return false;
+
+		EyeshotNotifyTarget target{gate, pPlayer->GetDBChaId(), pPlayer->GetGateAddr()};
+		for (const auto& existing : targets) {
+			if (existing.gate == target.gate
+				&& existing.dbChaId == target.dbChaId
+				&& existing.gateAddr == target.gateAddr) {
+				return false;
+			}
+		}
+
+		targets.push_back(target);
+		return true;
+	}
+}
 
 _DBC_USING
 
@@ -18,7 +67,7 @@ Entity::Entity():m_cat(0),m_ID(0)
 	m_pCStateCellTail = 0;
 	m_submap	=0;
 	m_sAngle	=0;
-	memset(&m_STerritory, 0, sizeof(Circle));
+	m_STerritory = Circle{};
 
 	m_SExistCtrl.sState = enumEXISTS_WAITING;
 	m_SExistCtrl.sStopState = enumEXISTS_WAITING;
@@ -29,11 +78,20 @@ Entity::Entity():m_cat(0),m_ID(0)
 	m_bActiveEyeshot = true;
 	m_bValid = false;
 
+	m_lHandle = 0;
+	m_lHoldID = 0;
+
 	SetLogName("Unnamed Log");
+	std::memset(m_name, 0, sizeof(m_name));
+	m_usAreaAttr[0] = m_usAreaAttr[1] = 0;
+	m_ucIslandID[0] = m_ucIslandID[1] = 0;
+	m_pCEyeshotHost = nullptr;
 }
 
 void Entity::Free()
 {
+	if (!g_pGameApp || !g_pGameApp->m_pCEntSpace)
+		return;
 	g_pGameApp->m_pCEntSpace->ReturnEntity(m_lHandle);
 }
 
@@ -41,8 +99,8 @@ void Entity::Initially()
 {
 	SetLogName("Unnamed Log");
 	m_bValid = true;
-	memset(&m_shape, 0, sizeof(Square));
-	memset(&m_STerritory, 0, sizeof(Circle));
+	m_shape = Square{};
+	m_STerritory = Circle{};
 	m_sAngle = 0;
 	m_submap	=0;
 	m_pCStateCellHead	=0;
@@ -58,7 +116,7 @@ void Entity::Initially()
 	m_SExistCtrl.ulTick = GetTickCount();
 	m_SExistCtrl.lWitherTime = 10 * 1000;
 	m_SExistCtrl.lResumeTime = 10 * 1000;
-	m_name[0]	='\0';
+	std::memset(m_name, 0, sizeof(m_name));
 	m_bActiveEyeshot = true;
 
 	m_usAreaAttr[0] = m_usAreaAttr[1] = 0;
@@ -70,45 +128,36 @@ void Entity::Initially()
 
 void Entity::Finally()
 {
+	LuaUserdataRegistry::InvalidateEntity(this);
 	m_cat		=0;
 	m_ID		=0;
 	m_SExistCtrl.sState = enumEXISTS_WITHERING;
 	m_bValid = false;
 	m_pCEyeshotHost = 0;
+	m_pCStateCellHead = 0;
+	m_pCStateCellTail = 0;
 }
 
 Entity	*Entity::SearchByIDInEyeshot(cuLong culID)
 {
+	if (!m_submap)
+		return 0;
 	Point	l_pos = GetShape().centre;
 	Rect	l_rect = m_submap->GetEyeshot(l_pos);
 
-	Entity	*pCEnt =0;
-	for(long y =l_rect.ltop.y;y <=l_rect.rbtm.y;y++)
+	std::vector<SubMap::EntitySnapshotEntry> entities;
+	m_submap->SnapshotEntitiesInEyeshot(l_rect, true, true, entities);
+	for (const SubMap::EntitySnapshotEntry& entry : entities)
 	{
-		for(long x =l_rect.ltop.x;x <=l_rect.rbtm.x;x++)
-		{
-			pCEnt = m_submap->m_pCEyeshotCell[y][x].m_pCChaL;
-			while (pCEnt)
-			{
-				if (pCEnt->m_ID == culID)
-					goto End;
+		if (entry.ulID != culID)
+			continue;
 
-				pCEnt = pCEnt->m_pCEyeshotCellNext;
-			}
-
-			pCEnt = m_submap->m_pCEyeshotCell[y][x].m_pCItemL;
-			while (pCEnt)
-			{
-				if (pCEnt->m_ID == culID)
-					goto End;
-
-				pCEnt = pCEnt->m_pCEyeshotCellNext;
-			}
-		}
+		Entity* pValidEnt = g_pGameApp ? g_pGameApp->IsValidEntity(entry.ulID, entry.lHandle) : entry.pEntity;
+		if (pValidEnt)
+			return pValidEnt;
 	}
 
-End:
-	return pCEnt;
+	return nullptr;
 }
 
 void Entity::ActiveEyeshot(bool bActive)
@@ -119,12 +168,12 @@ void Entity::ActiveEyeshot(bool bActive)
 		return;
 
 	m_bActiveEyeshot = bActive;
-	Long	lNum = -1;
-	if (bActive)
-		lNum = 1;
 
 	Point l_pt = GetPos();
 	Rect l_rect = m_submap->GetEyeshot(l_pt);
+
+	ClampEyeshotRect(l_rect, m_submap);
+
 	for(long y =l_rect.ltop.y;y <=l_rect.rbtm.y;y++)
 	{
 		for(long x =l_rect.ltop.x;x <=l_rect.rbtm.x;x++)
@@ -137,17 +186,17 @@ void Entity::ActiveEyeshot(bool bActive)
 	}
 }
 
-void Entity::NotiChgToEyeshot(net::WPacket chginf, bool bIncludeOwn)
+void Entity::NotiChgToEyeshot(const net::WPacket& chginf, bool bIncludeOwn)
 {
 	SubMap		*pCMap = GetSubMap();
-	Entity		*pCTarEnt;
 	CCharacter	*pCTarCha;
 	CCharacter	*pCSrcCha;
 	pCSrcCha = this->IsCharacter();
 	if (pCSrcCha && pCSrcCha->GetPlayer())
 	{
 		pCSrcCha = pCSrcCha->GetPlayer()->GetCtrlCha();
-		pCMap = pCSrcCha->GetSubMap();
+		if (pCSrcCha)
+			pCMap = pCSrcCha->GetSubMap();
 	}
 
 	cChar		*cszSrcLogName = GetLogName();
@@ -166,58 +215,38 @@ void Entity::NotiChgToEyeshot(net::WPacket chginf, bool bIncludeOwn)
 	Point l_pos1 = l_pos;
 	Rect l_rect = pCMap->GetEyeshot(l_pos);
 
-	CPlayer	*pHeadPlayer = 0, *pLastPlayer = 0;
-	long	x = 0, y = 0;
-	long	lEntCount, lEntNum;
+	ClampEyeshotRect(l_rect, pCMap);
+
+	std::vector<EyeshotNotifyTarget> targets;
 	try
 	{
-		for(y =l_rect.ltop.y;y <=l_rect.rbtm.y;y++)
+		std::vector<SubMap::EntitySnapshotEntry> entities;
+		pCMap->SnapshotEntitiesInEyeshot(l_rect, true, false, entities);
+		for (const SubMap::EntitySnapshotEntry& entry : entities)
 		{
-			for(x =l_rect.ltop.x;x <=l_rect.rbtm.x;x++)
+			Entity* pCTarEnt = g_pGameApp ? g_pGameApp->IsValidEntity(entry.ulID, entry.lHandle) : entry.pEntity;
+			if (!pCTarEnt)
+				continue;
+
+			pCTarCha = pCTarEnt->IsCharacter();
+			if (!pCTarCha || (!bIncludeOwn && pCTarEnt == this))
+				continue;
+
+			if(pCTarCha->IsPlayerFocusCha())
 			{
-				lEntCount = 0;
-				pCTarEnt = pCMap->m_pCEyeshotCell[y][x].m_pCChaL;
-				lEntNum = pCMap->m_pCEyeshotCell[y][x].GetChaNum();
-				while (pCTarEnt)
+				if ((pCSrcCha && pCSrcCha->CanSeen(pCTarCha)) || !pCSrcCha)
 				{
-					if (++lEntCount > lEntNum)
+					AddEyeshotNotifyTarget(targets, pCTarCha->GetPlayer());
+
+					if (!pCTarCha->GetSubMap())
 					{
-						//LG("", "[%d,%d] %d\n", x, y, lEntNum);
-						ToLogService("errors", LogLevel::Error, "eye shot cell [{},{}] the fact entity number {}", x, y, lEntNum);
-						break;
+						auto* pCtrlCha = pCTarCha->GetPlyCtrlCha();
+						const char* ctrlLogName = pCtrlCha ? pCtrlCha->GetLogName() : "Unknown";
+						//LG("", " %s[%d,%d]  %s(%s)[%d,%d] \n",
+						ToLogService("errors", LogLevel::Error, "when entity {}[{},{}] is doing eye shot notify, the aim player {}({})[{},{}] map is null",
+							cszSrcLogName, l_pos1.x, l_pos1.y,
+							pCTarCha->GetLogName(), ctrlLogName, pCTarCha->GetPos().x, pCTarCha->GetPos().y);
 					}
-
-					pCTarCha = pCTarEnt->IsCharacter();
-					if (!pCTarCha || (!bIncludeOwn && pCTarEnt == this))
-					{
-						pCTarEnt = pCTarEnt->m_pCEyeshotCellNext;
-						continue;
-					}
-
-					if(pCTarCha->IsPlayerFocusCha())
-					{
-						if ((pCSrcCha && pCSrcCha->CanSeen(pCTarCha)) || !pCSrcCha)
-						{
-							if (!pHeadPlayer)
-							{
-								pHeadPlayer = pCTarCha->GetPlayer();
-								pLastPlayer = pHeadPlayer;
-							}
-							else
-							{
-								pLastPlayer->GetNextPlayer() = pCTarCha->GetPlayer();
-								pLastPlayer = (CPlayer *)pLastPlayer->GetNextPlayer();
-							}
-
-							if (!pCTarCha->GetSubMap())
-								//LG("", " %s[%d,%d]  %s(%s)[%d,%d] \n",
-								ToLogService("errors", LogLevel::Error, "when entity {}[{},{}] is doing eye shot notify, the aim player {}({})[{},{}] map is null",
-									cszSrcLogName, l_pos1.x, l_pos1.y,
-									pCTarCha->GetLogName(), pCTarCha->GetPlyCtrlCha()->GetLogName(), pCTarCha->GetPos().x, pCTarCha->GetPos().y);
-						}
-					}
-
-					pCTarEnt = pCTarEnt->m_pCEyeshotCellNext;
 				}
 			}
 		}
@@ -226,14 +255,19 @@ void Entity::NotiChgToEyeshot(net::WPacket chginf, bool bIncludeOwn)
 	{
 		//LG("", " %s ([%d,%d][%d,%d;%d,%d])[%d,%d]\n", cszSrcLogName,
 		//	l_pos1.x, l_pos1.y, l_rect.ltop.x, l_rect.ltop.y, l_rect.rbtm.x, l_rect.rbtm.y, x, y);
-		ToLogService("errors", LogLevel::Error, "entity {} eye shot notify error(coordnate [{},{}]eye shot [{},{};{},{}])currently eye shot cell[{},{}]", cszSrcLogName,
-			l_pos1.x, l_pos1.y, l_rect.ltop.x, l_rect.ltop.y, l_rect.rbtm.x, l_rect.rbtm.y, x, y);
-		throw;
+		ToLogService("errors", LogLevel::Error, "entity {} eye shot notify error(coordnate [{},{}]eye shot [{},{};{},{}])", cszSrcLogName,
+			l_pos1.x, l_pos1.y, l_rect.ltop.x, l_rect.ltop.y, l_rect.rbtm.x, l_rect.rbtm.y);
 	}
 
-	if (pLastPlayer)
-		pLastPlayer->GetNextPlayer() = NULL;
-	SENDTOCLIENT(chginf, pHeadPlayer);
+	for (const EyeshotNotifyTarget& target : targets)
+	{
+		net::WPacket pkt = chginf;
+		pkt.WriteInt64(target.dbChaId);
+		pkt.WriteInt64(target.gateAddr);
+		pkt.WriteInt64(1);
+		if (target.gate)
+			target.gate->SendData(pkt);
+	}
 }
 
 bool Entity::overlap(long &xdist, long &ydist)
@@ -243,10 +277,10 @@ bool Entity::overlap(long &xdist, long &ydist)
 	if (!m_submap || !m_submap->IsValidPos(m_shape.centre.x + xdist, m_shape.centre.y + ydist))
 		return true;
 
-	//if (EdgeOverlap(xdist, ydist))
-	//	b_retval = true;
-	//if (!xdist && !ydist && b_retval)
-	//	return b_retval;
+	if (EdgeOverlap(xdist, ydist))
+		b_retval = true;
+	if (!xdist && !ydist && b_retval)
+		return b_retval;
 	if (ObstacleOverlap(xdist, ydist))
 		b_retval = true;
 
@@ -257,66 +291,43 @@ bool Entity::EdgeOverlap(long& xdist, long& ydist)
 {
 	bool	l_retval = false;
 
-	//
 	const long lc_xdist = xdist;
 	const long lc_ydist = ydist;
-	//
 
 	Square l_shape, SSrcShape = GetShape();
-
 	l_shape.radius = SSrcShape.radius;
-	//x
-	const Rect	&area = m_submap->GetRange();
-	bool	l_flag = false;
-	l_shape.centre.x = SSrcShape.centre.x + xdist;
-	long l_xdlt = (l_shape.centre.x - l_shape.radius) - area.ltop.x;
-	if (l_xdlt < 0)
+
+	const Rect &area = m_submap->GetRange();
+
+	long clampedCx = SSrcShape.centre.x + lc_xdist;
+	long clampedCy = SSrcShape.centre.y + lc_ydist;
+
+	if (clampedCx - l_shape.radius < area.ltop.x)
 	{
-		l_flag = true;
-		xdist -= l_xdlt;
-	}
-	else
-	{
-		l_xdlt = (l_shape.centre.x + l_shape.radius) - area.rbtm.x;
-		if (l_xdlt > 0)
-		{
-			l_flag = true;
-			xdist -= l_xdlt;
-		}
-	}
-	if (l_flag)
-	{
+		clampedCx = area.ltop.x + l_shape.radius;
 		l_retval = true;
-		if (lc_xdist != 0)
-		{
-			ydist = (lc_ydist * xdist) / lc_xdist;
-		}
 	}
-	//y
-	l_flag = false;
-	l_shape.centre.y = SSrcShape.centre.y + ydist;
-	long l_ydlt = (l_shape.centre.y - l_shape.radius) - area.ltop.y;
-	if (l_ydlt < 0)
+	else if (clampedCx + l_shape.radius > area.rbtm.x)
 	{
-		l_flag = true;
-		ydist -= l_ydlt;
-	}
-	else
-	{
-		l_ydlt = (l_shape.centre.y + l_shape.radius) - area.rbtm.y;
-		if (l_ydlt > 0)
-		{
-			l_flag = true;
-			ydist -= l_ydlt;
-		}
-	}
-	if (l_flag)
-	{
+		clampedCx = area.rbtm.x - l_shape.radius;
 		l_retval = true;
-		if (lc_ydist != 0)
-		{
-			xdist = (lc_xdist * ydist) / lc_ydist;
-		}
+	}
+
+	if (clampedCy - l_shape.radius < area.ltop.y)
+	{
+		clampedCy = area.ltop.y + l_shape.radius;
+		l_retval = true;
+	}
+	else if (clampedCy + l_shape.radius > area.rbtm.y)
+	{
+		clampedCy = area.rbtm.y - l_shape.radius;
+		l_retval = true;
+	}
+
+	if (l_retval)
+	{
+		xdist = clampedCx - SSrcShape.centre.x;
+		ydist = clampedCy - SSrcShape.centre.y;
 	}
 
 	return l_retval;
@@ -459,6 +470,8 @@ bool Entity::ObstacleOverlap(long &xdist, long &ydist)
 
 	sUnitWidth = m_submap->GetBlockCellWidth();
 	sUnitHeight = m_submap->GetBlockCellHeight();
+	
+	if (sUnitWidth <= 0 || sUnitHeight <= 0) return false;
 
 	sUnitSX = Short(SPos.x / sUnitWidth);
 	sUnitEX = Short((SPos.x + xdist) / sUnitWidth);
@@ -475,19 +488,20 @@ bool Entity::ObstacleOverlap(long &xdist, long &ydist)
 	}
 
 	bool	bIs45Dir = false;
-	if (xdist == ydist)
+	if (std::abs(xdist) == std::abs(ydist) && xdist != 0)
 	{
 		Short	sModelX = Short(SPos.x % sUnitWidth);
 		Short	sModelY = Short(SPos.y % sUnitHeight);
-		if (sModelX == sModelY)
-			bIs45Dir = true;
-	}
-	else if (-1 * xdist == ydist)
-	{
-		Short	sModelX = Short(SPos.x % sUnitWidth);
-		Short	sModelY = Short(SPos.y % sUnitHeight);
-		if (sUnitWidth - sModelX == sModelY || sModelX == sUnitHeight - sModelY)
-			bIs45Dir = true;
+		if (xdist == ydist)
+		{
+			if (sModelX == sModelY)
+				bIs45Dir = true;
+		}
+		else
+		{
+			if (sUnitWidth - sModelX == sModelY || sModelX == sUnitHeight - sModelY)
+				bIs45Dir = true;
+		}
 	}
 
 	if (bIs45Dir)
@@ -564,12 +578,14 @@ bool Entity::IsLiveing(void)
 CStateCellNode* Entity::EnterStateCell(CStateCell *pStateCell, CChaListNode *pEntiNode, bool bIsIn)
 {
 	CStateCellNode	*pCMgrNode = g_pGameApp->m_StateCellNodeHeap.Get();
+	if (!pCMgrNode)
+		return 0;
 	pCMgrNode->m_pCStateCell = pStateCell;
 	pCMgrNode->m_pCChaNode = pEntiNode;
 	if (bIsIn) // 
 	{
 		pCMgrNode->m_pCLast = 0;
-		if (pCMgrNode->m_pCNext = m_pCStateCellHead)
+		if ((pCMgrNode->m_pCNext = m_pCStateCellHead) != nullptr)
 			m_pCStateCellHead->m_pCLast = pCMgrNode;
 		else
 			m_pCStateCellTail = pCMgrNode;
@@ -578,7 +594,7 @@ CStateCellNode* Entity::EnterStateCell(CStateCell *pStateCell, CChaListNode *pEn
 	else
 	{
 		pCMgrNode->m_pCNext = 0;
-		if (pCMgrNode->m_pCLast = m_pCStateCellTail)
+		if ((pCMgrNode->m_pCLast = m_pCStateCellTail) != nullptr)
 			m_pCStateCellTail->m_pCNext = pCMgrNode;
 		else
 			m_pCStateCellHead = pCMgrNode;
@@ -590,16 +606,24 @@ CStateCellNode* Entity::EnterStateCell(CStateCell *pStateCell, CChaListNode *pEn
 
 void Entity::OutMgrUnit(CStateCellNode *pCMgrNode)
 {
+	if (!pCMgrNode)
+		return;
 	if (pCMgrNode->m_pCLast)
 		pCMgrNode->m_pCLast->m_pCNext = pCMgrNode->m_pCNext;
 	if (pCMgrNode->m_pCNext)
 		pCMgrNode->m_pCNext->m_pCLast = pCMgrNode->m_pCLast;
 	if (m_pCStateCellHead == pCMgrNode)
-		if (m_pCStateCellHead = pCMgrNode->m_pCNext)
+	{
+		m_pCStateCellHead = pCMgrNode->m_pCNext;
+		if (m_pCStateCellHead)
 			m_pCStateCellHead->m_pCLast = 0;
+	}
 	if (m_pCStateCellTail == pCMgrNode)
-		if (m_pCStateCellTail = pCMgrNode->m_pCLast)
+	{
+		m_pCStateCellTail = pCMgrNode->m_pCLast;
+		if (m_pCStateCellTail)
 			m_pCStateCellTail->m_pCNext = 0;
+	}
 	pCMgrNode->m_pCLast = 0;
 	pCMgrNode->m_pCNext = 0;
 	pCMgrNode->Free();
@@ -607,6 +631,8 @@ void Entity::OutMgrUnit(CStateCellNode *pCMgrNode)
 
 void Entity::SetCenterMgrNode(CStateCellNode *pCMgrNode)
 {
+	if (!pCMgrNode)
+		return;
 	if (pCMgrNode == m_pCStateCellHead)
 		return;
 
@@ -620,7 +646,7 @@ void Entity::SetCenterMgrNode(CStateCellNode *pCMgrNode)
 		m_pCStateCellTail = pCMgrNode->m_pCLast;
 
 	pCMgrNode->m_pCLast = 0;
-	if (pCMgrNode->m_pCNext = m_pCStateCellHead)
+	if ((pCMgrNode->m_pCNext = m_pCStateCellHead) != nullptr)
 		m_pCStateCellHead->m_pCLast = pCMgrNode;
 	else
 		m_pCStateCellTail = pCMgrNode;
@@ -636,15 +662,17 @@ SSkillStateUnit* Entity::GetAreaState(dbc::uChar uchStateID)
 
 void Entity::RefreshArea(void)
 {
-	uShort	usAreaAttr;
-	uChar	uchIsland;
-	Short	sUnitWidth, sUnitHeight;
-	Short	sUnitX, sUnitY;
-	m_submap->GetTerrainCellSize(&sUnitWidth, &sUnitHeight);
-	sUnitX = Short(m_shape.centre.x / sUnitWidth);
-	sUnitY = Short(m_shape.centre.y / sUnitHeight);
-	m_submap->GetTerrainCellAttr(sUnitX, sUnitY, usAreaAttr);
-	m_submap->GetTerrainCellIsland(sUnitX, sUnitY, uchIsland);
+	if (!m_submap)
+		return;
+	uShort	usAreaAttr = 0;
+	uChar	uchIsland = 0;
+	Long	lUnitX, lUnitY;
+	if (!m_submap->GetTerrainCellFromWorld(m_shape.centre.x, m_shape.centre.y, lUnitX, lUnitY))
+		return;
+	if (!m_submap->GetTerrainCellAttr(lUnitX, lUnitY, usAreaAttr))
+		return;
+	if (!m_submap->GetTerrainCellIsland(lUnitX, lUnitY, uchIsland))
+		return;
 
 	if (m_usAreaAttr[1] != usAreaAttr || m_ucIslandID[1] != uchIsland)
 		AreaChange();
@@ -657,19 +685,23 @@ void Entity::RefreshArea(void)
 
 void Entity::RefreshArea(Point *pSrcPos)
 {
-	Short	sUnitWidth, sUnitHeight;
-	m_submap->GetTerrainCellSize(&sUnitWidth, &sUnitHeight);
-	Short	sUnitX, sUnitY;
-	sUnitX = Short(m_shape.centre.x / sUnitWidth);
-	sUnitY = Short(m_shape.centre.y / sUnitHeight);
-
-	if ((pSrcPos->x / sUnitWidth == sUnitX) && (pSrcPos->y / sUnitHeight == sUnitY))
+	if (!m_submap || !pSrcPos)
+		return;
+	Long	lUnitX, lUnitY;
+	if (!m_submap->GetTerrainCellFromWorld(m_shape.centre.x, m_shape.centre.y, lUnitX, lUnitY))
 		return;
 
-	uShort	usAreaAttr;
-	uChar	uchIsland;
-	m_submap->GetTerrainCellAttr(sUnitX, sUnitY, usAreaAttr);
-	m_submap->GetTerrainCellIsland(sUnitX, sUnitY, uchIsland);
+	Long lSrcUnitX, lSrcUnitY;
+	if (m_submap->GetTerrainCellFromWorld(pSrcPos->x, pSrcPos->y, lSrcUnitX, lSrcUnitY)
+		&& lSrcUnitX == lUnitX && lSrcUnitY == lUnitY)
+		return;
+
+	uShort	usAreaAttr = 0;
+	uChar	uchIsland = 0;
+	if (!m_submap->GetTerrainCellAttr(lUnitX, lUnitY, usAreaAttr))
+		return;
+	if (!m_submap->GetTerrainCellIsland(lUnitX, lUnitY, uchIsland))
+		return;
 
 	if (m_usAreaAttr[1] != usAreaAttr || m_ucIslandID[1] != uchIsland)
 		AreaChange();
@@ -699,7 +731,7 @@ bool Entity::IsInEyeshot(Entity *pCTarEnti)
 	GetSubMap()->GetEyeshotCenter(STarEyeshotC);
 	dbc::Short	sEyeshotW = GetEyeshotWidth();
 	dbc::Short	sEyeshotH = GetEyeshotHeight();
-	if (abs(SEyeshotC.x - STarEyeshotC.x) <= sEyeshotW && abs(SEyeshotC.y - STarEyeshotC.y) <= sEyeshotH)
+	if (std::abs(SEyeshotC.x - STarEyeshotC.x) <= sEyeshotW && std::abs(SEyeshotC.y - STarEyeshotC.y) <= sEyeshotH)
 		return true;
 
 	return false;
@@ -737,9 +769,12 @@ SubMap* Entity::GetSubMapFar(void)
 		if (pCCha)
 		{
 			pCMainCha = pCCha->GetPlyMainCha();
-			CMapRes	*pCMapRes = g_pGameApp->FindMapByName(pCMainCha->GetBirthMap(), true);
-			if (pCMapRes)
-				pCMap = pCMapRes->GetCopy();
+			if (pCMainCha && g_pGameApp)
+			{
+				CMapRes	*pCMapRes = g_pGameApp->FindMapByName(pCMainCha->GetBirthMap(), true);
+				if (pCMapRes)
+					pCMap = pCMapRes->GetCopy();
+			}
 		}
 	}
 

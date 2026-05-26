@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Net
 open System.Threading
+open System.Threading.Tasks
 open Corsairs.GateServer.Domain
 open Corsairs.GateServer.Config
 open Corsairs.Platform.Network
@@ -40,6 +41,36 @@ type GameServerSystem
     let mutable _clientSystem: IClientSystem = null
     let mutable _groupSystem: IGroupServerSystem = null
 
+    // SyncCall to GameServer uses legacy SESS-echo replies: request SESS is
+    // echoed back by GameServer with command 0 and a response payload.
+    let mutable _nextSessId = 1
+    let _pendingCalls = ConcurrentDictionary<uint32, IRPacket option -> unit>()
+
+    let nextSessId () =
+        let id = uint32 (Interlocked.Increment(&_nextSessId))
+        if id > 0x7FFFFFFEu then
+            Interlocked.Exchange(&_nextSessId, 1) |> ignore
+            1u
+        else
+            id
+
+    let channelSourceId (channel: ChannelIO) =
+        if isNull channel then
+            0L
+        else
+            let (ChannelId_ rawId) = channel.Id
+            int64 rawId
+
+    let processSessResponse (packet: IRPacket) : bool =
+        let sess = packet.Sess
+        if packet.GetCmd() = 0us && sess > 0u then
+            match _pendingCalls.TryRemove(sess) with
+            | true, callback -> callback (Some packet)
+            | _ -> logger.LogWarning("GameServer SyncCall: получен ответ с неизвестным SESS {Sess}", sess)
+            true
+        else
+            false
+
     // ── Таймер пинга ──
     let _pingTimer =
         if cfg.PingInterval > 0 then
@@ -63,9 +94,14 @@ type GameServerSystem
         system.OnCommand.Add(fun (ch, packet) ->
             try
                 logger.LogDebug("IN << GameServer {Packet} Ch={Ch}", packet, ch.Id)
-                this.OnProcessData(ch, packet)
-            finally
-                packet.Dispose())
+                if processSessResponse packet then
+                    packet.Dispose()
+                else
+                    this.OnProcessData(ch, packet)
+                    packet.Dispose()
+            with ex ->
+                packet.Dispose()
+                logger.LogError(ex, "GameServerSystem: ошибка обработки команды {Cmd}", packet.GetCmd()))
 
     // ── Утилиты ──
 
@@ -462,20 +498,27 @@ type GameServerSystem
         let _aimnum = uint16 (packet.ReverseReadInt64())
         let playerId = uint32 (packet.ReverseReadInt64())
         let playerDbid = uint32 (packet.ReverseReadInt64())
+        let hasBody = packet.DiscardLast(3) && packet.HasData
+        let kickDurationSeconds =
+            if hasBody then max 0L (packet.ReadInt64())
+            else 0L
+
         match _clientSystem.GetPlayerById(PlayerId_ playerId) with
         | Some player when player.DatabaseId = playerDbid ->
             _clientSystem.Disconnect(player)
 
             logger.LogInformation(
-                "MT_KICKUSER: кик игрока {PlayerId} от [{Name}]",
+                "MT_KICKUSER: кик игрока {PlayerId} от [{Name}], duration={DurationSeconds}",
                 playerId,
-                online.Name
+                online.Name,
+                kickDurationSeconds
             )
         | _ ->
             logger.LogWarning(
-                "MT_KICKUSER: игрок {PlayerId} не найден или dbid не совпадает [{Name}]",
+                "MT_KICKUSER: игрок {PlayerId} не найден или dbid не совпадает [{Name}], duration={DurationSeconds}",
                 playerId,
-                online.Name
+                online.Name,
+                kickDurationSeconds
             )
 
     /// CMD_MT_MAPENTRY: Маршрутизация входа на карту к нужному GameServer.
@@ -488,10 +531,18 @@ type GameServerSystem
         | Some targetGame ->
             let mutable w = WPacket(packet)
             w.WriteCmd(Commands.CMD_TM_MAPENTRY)
+            InterServerAuthTrailer.append
+                Commands.INTERSERVER_SOURCE_GAMESERVER
+                (channelSourceId online.Channel)
+                w
             targetGame.SendPacket(w)
         | None ->
             let mutable w = WPacket(packet)
             w.WriteCmd(Commands.CMD_TM_MAPENTRY_NOMAP)
+            InterServerAuthTrailer.append
+                Commands.INTERSERVER_SOURCE_GAMESERVER
+                (channelSourceId online.Channel)
+                w
             online.Channel.SendPacket(w)
 
         logger.LogDebug(
@@ -565,8 +616,11 @@ type GameServerSystem
 
     /// MM диапазон: рассылка всем зарегистрированным GameServer.
     member private this.BroadcastMM(_online: GameServerOnline, packet: IRPacket) =
+        let sourceId = channelSourceId _online.Channel
         for game in _gameServers.Values do
-            game.ForwardPacket(packet)
+            let mutable w = WPacket(packet)
+            InterServerAuthTrailer.append Commands.INTERSERVER_SOURCE_GAMESERVER sourceId w
+            game.SendPacket(w)
 
         logger.LogTrace("BroadcastMM: CMD {Cmd}", packet.GetCmd())
 
@@ -638,8 +692,30 @@ type GameServerSystem
         member this.FindByMap map = this.FindByMap map
 
         member _.BroadcastAll(packet) =
+            let sourceId =
+                if isNull _groupSystem || isNull _groupSystem.Channel then
+                    0L
+                else
+                    channelSourceId _groupSystem.Channel
+
             for game in _gameServers.Values do
-                game.ForwardPacket(packet)
+                let mutable w = WPacket(packet)
+                InterServerAuthTrailer.append Commands.INTERSERVER_SOURCE_GROUPSERVER sourceId w
+                game.SendPacket(w)
+
+        member _.SyncCall(channel, packet, callback) =
+            let sessId = nextSessId ()
+            packet.WriteSess(sessId)
+            _pendingCalls[sessId] <- callback
+            channel.SendPacket(packet)
+
+            Task.Delay(10_000).ContinueWith(fun (_: Task) ->
+                match _pendingCalls.TryRemove(sessId) with
+                | true, cb ->
+                    logger.LogWarning("GameServer SyncCall SESS={SessId}: timeout 10s", sessId)
+                    cb None
+                | _ -> ()
+            ) |> ignore
 
     interface IDisposable with
         member _.Dispose() =

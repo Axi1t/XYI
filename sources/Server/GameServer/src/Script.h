@@ -6,18 +6,18 @@
 #define _SCRIPT_H_
 
 #include "lua.hpp"
-#include <LuaBridge.h>
+#include "LuaAPI.h"
 
 void print_error(lua_State* state);
 
 // luaL_dofile / luaL_dostring with built-in error logging
 #undef luaL_dofile
 #define luaL_dofile(L, fn) \
-	((luaL_loadfile(L, fn) || lua_pcall(L, 0, LUA_MULTRET, 0)) != 0 ? (print_error(L), 1) : 0)
+	(g_luaAPI.DoFile((fn), __FUNCTION__) ? 0 : 1)
 
 #undef luaL_dostring
 #define luaL_dostring(L, s) \
-	((luaL_loadstring(L, s) || lua_pcall(L, 0, LUA_MULTRET, 0)) != 0 ? (print_error(L), 1) : 0)
+	(g_luaAPI.DoString((s), __FUNCTION__) ? 0 : 1)
 
 // Legacy compat
 #define lua_dofile(L, fn) luaL_dofile(L, fn)

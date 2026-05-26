@@ -6,16 +6,125 @@
 #include "GameApp.h"
 #include "CommFunc.h"
 #include "LuaAPI.h"
+#include <new>
+#include <climits>
+#include <unordered_set>
+#include <vector>
 
 using namespace std;
 _DBC_USING
 
 const char* GetResPath(const char *pszRes);
 
+namespace
+{
+	bool IsSafeMapScriptName(const char *pszName)
+	{
+		if (!pszName || !*pszName)
+			return false;
+		for (const char *p = pszName; *p; ++p)
+		{
+			const unsigned char ch = static_cast<unsigned char>(*p);
+			if (ch == '.' || ch == '/' || ch == '\\' || ch == ':' || ch < 32)
+				return false;
+		}
+		return true;
+	}
+
+	bool AddPlayerRouteSnapshot(std::vector<uplayer>& targets, CCharacter* pCCha)
+	{
+		if (!pCCha || !pCCha->IsPlayerFocusCha())
+			return false;
+
+		CPlayer* pPlayer = pCCha->GetPlayer();
+		if (!pPlayer || !pPlayer->IsValid())
+			return false;
+
+		GateServer* gate = pPlayer->GetGate();
+		if (!gate || !gate->IsValid() || !gate->ContainsPlayer(pPlayer))
+			return false;
+
+		uplayer route;
+		route.pGate = gate;
+		route.m_dwDBChaId = pPlayer->GetDBChaId();
+		route.m_ulGateAddr = pPlayer->GetGateAddr();
+
+		for (const auto& existing : targets)
+		{
+			if (existing.pGate == route.pGate
+				&& existing.m_dwDBChaId == route.m_dwDBChaId
+				&& existing.m_ulGateAddr == route.m_ulGateAddr)
+			{
+				return false;
+			}
+		}
+
+		targets.push_back(route);
+		return true;
+	}
+
+	bool SendToPlayerRouteSnapshot(net::WPacket& packet, std::vector<uplayer>& targets)
+	{
+		if (targets.empty())
+			return false;
+		if (targets.size() > static_cast<size_t>(INT_MAX))
+		{
+			ToLogService("errors", LogLevel::Error, "SubMap route snapshot too large: {}", targets.size());
+			return false;
+		}
+		return SENDTOCLIENT2(packet, static_cast<int>(targets.size()), targets.data());
+	}
+
+	bool AddEntitySnapshot(std::vector<SubMap::EntitySnapshotEntry>& targets, std::unordered_set<Entity*>& seen, Entity* pEnt)
+	{
+		if (!pEnt || !seen.insert(pEnt).second)
+			return false;
+
+		SubMap::EntitySnapshotEntry entry;
+		entry.pEntity = pEnt;
+		entry.ulID = pEnt->GetID();
+		entry.lHandle = pEnt->GetHandle();
+		targets.push_back(entry);
+		return true;
+	}
+
+	void SnapshotEyeshotEntityList(CEyeshotCell* pCell,
+		Entity* pHead,
+		long lExpectedNum,
+		bool bRepairCharacterList,
+		std::vector<SubMap::EntitySnapshotEntry>& targets,
+		std::unordered_set<Entity*>& seen)
+	{
+		if (!pCell)
+			return;
+
+		Entity* pEnt = pHead;
+		long lEntCount = 0;
+		while (pEnt)
+		{
+			if (++lEntCount > lExpectedNum)
+			{
+				ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}] snapshot entity count mismatch expected {}", pCell->m_sPosX, pCell->m_sPosY, lExpectedNum);
+				if (bRepairCharacterList)
+					pCell->RepairCharacterList();
+				break;
+			}
+
+			AddEntitySnapshot(targets, seen, pEnt);
+			pEnt = pEnt->m_pCEyeshotCellNext;
+		}
+	}
+}
+
 SubMap::SubMap()
 :m_pCEyeshotCell(0)
 ,m_pCStateCell(0)
 ,m_bIsRun(false)
+,m_pCMapRes(0)
+,m_lAllocEyeshotCellLin(0)
+,m_lAllocEyeshotCellCol(0)
+,m_lAllocStateCellLin(0)
+,m_lAllocStateCellCol(0)
 {
 	m_sCopyNO = 0;
 	m_timeSpecialRun.Begin(300*1000);//5*60*1000
@@ -24,71 +133,143 @@ SubMap::SubMap()
 
 SubMap::~SubMap()
 {
-/*	for (short i = 0; i < GetEyeshotCellLin(); i++)
-	{
-		for (short j = 0; j < GetEyeshotCellCol(); j++)
-		{
-			delete [] m_pCEyeshotCell[i][j].m_pCStateCell;
-		}
-		delete [] m_pCEyeshotCell[i];
-	}
-	delete [] m_pCEyeshotCell;
-	m_pCEyeshotCell = 0;
+	FreeCellStorage();
+}
 
-	for (short i = 0; i < GetStateCellLin(); i++)
-		delete [] m_pCStateCell[i];
-	delete [] m_pCStateCell;
-	m_pCStateCell = 0;
-*/
+void SubMap::FreeCellStorage()
+{
+	if (m_pCEyeshotCell)
+	{
+		for (Long i = 0; i < m_lAllocEyeshotCellLin; i++)
+		{
+			if (!m_pCEyeshotCell[i])
+				continue;
+			for (Long j = 0; j < m_lAllocEyeshotCellCol; j++)
+			{
+				delete [] m_pCEyeshotCell[i][j].m_pCStateCell;
+				m_pCEyeshotCell[i][j].m_pCStateCell = 0;
+			}
+			delete [] m_pCEyeshotCell[i];
+		}
+		delete [] m_pCEyeshotCell;
+		m_pCEyeshotCell = 0;
+	}
+
+	if (m_pCStateCell)
+	{
+		for (Long i = 0; i < m_lAllocStateCellLin; i++)
+			delete [] m_pCStateCell[i];
+		delete [] m_pCStateCell;
+		m_pCStateCell = 0;
+	}
+
+	m_lAllocEyeshotCellLin = 0;
+	m_lAllocEyeshotCellCol = 0;
+	m_lAllocStateCellLin = 0;
+	m_lAllocStateCellCol = 0;
 }
 
 bool SubMap::Init(CMapRes *pCMapRes, dbc::Short sCopyNO)
 {
+	FreeCellStorage();
 	m_pCMapRes = pCMapRes;
-	m_pCBaseRange = 0;
+	if (!m_pCMapRes)
+	{
+		ToLogService("errors", LogLevel::Error, "SubMap::Init failed: null map resource");
+		return false;
+	}
+	if (GetStateCellLin() <= 0 || GetStateCellCol() <= 0 || GetStateCellWidth() <= 0 || GetStateCellHeight() <= 0
+		|| GetEyeshotCellLin() <= 0 || GetEyeshotCellCol() <= 0 || GetEyeshotCellWidth() <= 0 || GetEyeshotCellHeight() <= 0)
+	{
+		ToLogService("errors", LogLevel::Error, "SubMap::Init failed: invalid cell layout for map {}", GetName());
+		return false;
+	}
+	if (!m_pCMapRes->m_pCMonsterSpawn || !m_pCMapRes->m_pCMapSwitchEntitySpawn || !m_pCMapRes->m_pNpcSpawn)
+	{
+		ToLogService("errors", LogLevel::Error, "SubMap::Init failed: missing spawn component for map {}", GetName());
+		return false;
+	}
+	m_lAllocStateCellLin = GetStateCellLin();
+	m_lAllocStateCellCol = GetStateCellCol();
+	m_lAllocEyeshotCellLin = GetEyeshotCellLin();
+	m_lAllocEyeshotCellCol = GetEyeshotCellCol();
 
 	// 
-	m_pCStateCell = new CStateCell**[GetStateCellLin()];
+	m_pCStateCell = new (std::nothrow) CStateCell**[m_lAllocStateCellLin];
 	if (!m_pCStateCell)
-		//THROW_EXCP(excpMem,"");
-		THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00001));
-	for (short i = 0; i < GetStateCellLin(); i++)
 	{
-		m_pCStateCell[i] = new CStateCell*[GetStateCellCol()];
+		//THROW_EXCP(excpMem,"");
+		FreeCellStorage();
+		THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00001));
+	}
+	for (Long i = 0; i < m_lAllocStateCellLin; i++)
+		m_pCStateCell[i] = 0;
+	for (Long i = 0; i < m_lAllocStateCellLin; i++)
+	{
+		m_pCStateCell[i] = new (std::nothrow) CStateCell*[m_lAllocStateCellCol];
 		if (!m_pCStateCell[i])
+		{
 			//THROW_EXCP(excpMem,"");
+			FreeCellStorage();
 			THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00001));
-		for (short j = 0; j < GetStateCellCol(); j++)
+		}
+		for (Long j = 0; j < m_lAllocStateCellCol; j++)
 			m_pCStateCell[i][j] = 0;
 	}
 	// 
-	m_pCEyeshotCell = new CEyeshotCell*[GetEyeshotCellLin()];
+	m_pCEyeshotCell = new (std::nothrow) CEyeshotCell*[m_lAllocEyeshotCellLin];
 	if (!m_pCEyeshotCell)
-		//THROW_EXCP(excpMem,"");
-		THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00002));
-	short	sECellSX, sECellEX, sECellSY, sECellEY;
-	short	sSCellNum;
-	for (short i = 0; i < GetEyeshotCellLin(); i++)
 	{
-		m_pCEyeshotCell[i] = new CEyeshotCell[GetEyeshotCellCol()];
+		//THROW_EXCP(excpMem,"");
+		FreeCellStorage();
+		THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00002));
+	}
+	for (Long i = 0; i < m_lAllocEyeshotCellLin; i++)
+		m_pCEyeshotCell[i] = 0;
+	Long	sECellSX, sECellEX, sECellSY, sECellEY;
+	Long	sSCellNum;
+	for (Long i = 0; i < m_lAllocEyeshotCellLin; i++)
+	{
+		m_pCEyeshotCell[i] = new (std::nothrow) CEyeshotCell[m_lAllocEyeshotCellCol];
 		if (!m_pCEyeshotCell[i])
-			//THROW_EXCP(excpMem,"");
-			THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00002));
-		// 
-		for (short j = 0; j < GetEyeshotCellCol(); j++)
 		{
-			m_pCEyeshotCell[i][j].m_sPosX = j;
-			m_pCEyeshotCell[i][j].m_sPosY = i;
+			//THROW_EXCP(excpMem,"");
+			FreeCellStorage();
+			THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00002));
+		}
+		// 
+		for (Long j = 0; j < m_lAllocEyeshotCellCol; j++)
+		{
+			m_pCEyeshotCell[i][j].m_sPosX = (short)j;
+			m_pCEyeshotCell[i][j].m_sPosY = (short)i;
 
-			sECellSX = j * GetEyeshotCellWidth() / GetStateCellWidth();
-			sECellEX = (j * GetEyeshotCellWidth() + GetEyeshotCellWidth() - 1) / GetStateCellWidth();
-			sECellSY = i * GetEyeshotCellHeight() / GetStateCellHeight();
-			sECellEY = (i * GetEyeshotCellHeight() + GetEyeshotCellHeight() - 1) / GetStateCellHeight();
-			m_pCEyeshotCell[i][j].m_sStateCellNum = (sECellEX - sECellSX + 1) * (sECellEY - sECellSY + 1);
-			m_pCEyeshotCell[i][j].m_pCStateCell = new CStateCell**[m_pCEyeshotCell[i][j].m_sStateCellNum];
+			const long long llEyeX = static_cast<long long>(j) * GetEyeshotCellWidth();
+			const long long llEyeY = static_cast<long long>(i) * GetEyeshotCellHeight();
+			sECellSX = (Long)(llEyeX / GetStateCellWidth());
+			sECellEX = (Long)((llEyeX + GetEyeshotCellWidth() - 1) / GetStateCellWidth());
+			sECellSY = (Long)(llEyeY / GetStateCellHeight());
+			sECellEY = (Long)((llEyeY + GetEyeshotCellHeight() - 1) / GetStateCellHeight());
+			if (sECellSX < 0) sECellSX = 0;
+			if (sECellSY < 0) sECellSY = 0;
+			if (sECellEX >= m_lAllocStateCellCol) sECellEX = m_lAllocStateCellCol - 1;
+			if (sECellEY >= m_lAllocStateCellLin) sECellEY = m_lAllocStateCellLin - 1;
+			const Long lStateCellNum = (sECellEX - sECellSX + 1) * (sECellEY - sECellSY + 1);
+			if (lStateCellNum <= 0 || lStateCellNum > 32767)
+			{
+				ToLogService("errors", LogLevel::Error, "SubMap::Init failed: invalid state-cell fanout {} for map {}", lStateCellNum, GetName());
+				FreeCellStorage();
+				return false;
+			}
+			m_pCEyeshotCell[i][j].m_sStateCellNum = (short)lStateCellNum;
+			m_pCEyeshotCell[i][j].m_pCStateCell = new (std::nothrow) CStateCell**[m_pCEyeshotCell[i][j].m_sStateCellNum];
+			if (!m_pCEyeshotCell[i][j].m_pCStateCell)
+			{
+				FreeCellStorage();
+				THROW_EXCP(excpMem,RES_STRING(GM_SUBMAP_CPP_00002));
+			}
 			sSCellNum = 0;
-			for (short m = sECellSY; m <= sECellEY; m++)
-				for (short n = sECellSX; n <= sECellEX; n++)
+			for (Long m = sECellSY; m <= sECellEY; m++)
+				for (Long n = sECellSX; n <= sECellEX; n++)
 					m_pCEyeshotCell[i][j].m_pCStateCell[sSCellNum++] = &m_pCStateCell[m][n];
 		}
 	}
@@ -96,10 +277,27 @@ bool SubMap::Init(CMapRes *pCMapRes, dbc::Short sCopyNO)
 	// 
 	m_pCMapRes->m_pCMonsterSpawn->Load(this); // resok
 	m_pCMapRes->m_pCMapSwitchEntitySpawn->Load(this); // resok
-	LoadNpc(); // NPCNPC,resok
-	LoadEventEntity(); // ,resok
+	if (!LoadNpc()) // NPCNPC,resok
+	{
+		FreeCellStorage();
+		return false;
+	}
+	if (!LoadEventEntity()) // ,resok
+	{
+		FreeCellStorage();
+		return false;
+	}
 
-	luaL_dofile(g_pLuaState, GetResPath(m_pCMapRes->m_szMonsterCofFile)); //resok
+	const char* pszMonsterCofPath = GetResPath(m_pCMapRes->m_szMonsterCofFile);
+	if (pszMonsterCofPath)
+	{
+		if (!g_luaAPI.DoFile(pszMonsterCofPath, "SubMap::Init monster config"))
+		{
+			ToLogService("lua", LogLevel::Error, "SubMap::Init failed to load monster config {} for map {}", pszMonsterCofPath, GetName());
+			FreeCellStorage();
+			return false;
+		}
+	}
 
 	m_bIsRun = false;
 	m_sCopyNO = sCopyNO;
@@ -121,6 +319,10 @@ CItem* SubMap::ItemSpawn(const SItemGrid *pItemInfo, Long lPosX, Long lPosY, Cha
 						 Long lFromEntityID, Long lProtChaID, Long lProtChaHandle, Long lProtTime, Long lOnTick,
 						 CEvent	*pCEvent)
 {
+	if (!pItemInfo)
+	{
+		return 0;
+	}
 	CItem *pCItem;
 	CItemRecord *pCItemRec;
 
@@ -146,10 +348,12 @@ CItem* SubMap::ItemSpawn(const SItemGrid *pItemInfo, Long lPosX, Long lPosY, Cha
 	pCItem->SetSpawnType(chSpawnType);
 	pCItem->SetFromID(lFromEntityID);
 	Square SShape = {{lPosX, lPosY}, 0};
-	pCItem->SetAngle(rand() / 360);
+	pCItem->SetAngle(rand() % 360);
 	pCItem->SetEyeshotAbility(false);
 	if (!Enter(&SShape, pCItem))
 	{
+		if (pCItem->GetSubMap())
+			GoOut(pCItem);
 		pCItem->Free();
 		return 0;
 	}
@@ -180,6 +384,8 @@ CCharacter* SubMap::ChaSpawn(Long lChaInfoID, Char chCtrlType, Short sAngle, Poi
 	CCharacter	*pCCha;
 	CChaRecord	*pCChaRecord;
 
+	if (!pSPos)
+		return 0;
 	if (!IsValidPos(pSPos->x, pSPos->y))
 		return 0;
 
@@ -209,6 +415,8 @@ CCharacter* SubMap::ChaSpawn(Long lChaInfoID, Char chCtrlType, Short sAngle, Poi
 		pCCha->SetExistState(enumEXISTS_SLEEPING);
 	if (!Enter(&SShape, pCCha, clSearchRadius))
 	{
+		if (pCCha->GetSubMap())
+			GoOut(pCCha);
 		pCCha->Free();
 		return 0;
 	}
@@ -219,7 +427,10 @@ CCharacter* SubMap::ChaSpawn(Long lChaInfoID, Char chCtrlType, Short sAngle, Poi
 	pCCha->EnrichSkillBag();
 
 	Char szLogName[defLOG_NAME_LEN] = "";
-	_snprintf_s(szLogName, sizeof(szLogName), _TRUNCATE, "Cha-%s+%u", pCCha->GetName(), pCCha->GetID());
+	if (_snprintf_s(szLogName, sizeof(szLogName), _TRUNCATE, "Cha-%s+%u", pCCha->GetName(), pCCha->GetID()) < 0)
+	{
+		szLogName[0] = '\0';
+	}
 	pCCha->SetLogName(szLogName);
 
 	// pCCha->ResetLifeTime(5000);
@@ -230,10 +441,12 @@ CCharacter* SubMap::ChaSpawn(Long lChaInfoID, Char chCtrlType, Short sAngle, Poi
 // 
 void SubMap::Notice(const char *szString)
 {
+	if (!szString)
+		return;
 	//  :   
 	auto WtPk = net::msg::serialize(net::msg::McSysInfoMessage{szString});
 
-	CPlayer	*pHeadPlayer = 0, *pLastPlayer = 0;
+	std::vector<uplayer> targets;
 	CEyeshotCell	*pCEyeCell;
 	CCharacter		*pCCha;
 	Long			lChaCount, lChaNum;
@@ -249,26 +462,22 @@ void SubMap::Notice(const char *szString)
 			{
 				//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
 				ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}]fact entity nubmer{}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+				pCEyeCell->RepairCharacterList();
 				break;
 			}
 
 			if(pCCha->IsPlayerFocusCha())
 			{
-				if (!pHeadPlayer)
-				{
-					pHeadPlayer = pCCha->GetPlayer();
-					pLastPlayer = pHeadPlayer;
-				}
-				else
-				{
-					pLastPlayer->GetNextPlayer() = pCCha->GetPlayer();
-					pLastPlayer = (CPlayer *)pLastPlayer->GetNextPlayer();
-				}
+				AddPlayerRouteSnapshot(targets, pCCha);
 
 				if (!pCCha->GetSubMap())
+				{
+					CCharacter* pCtrlCha = pCCha->GetPlyCtrlCha();
+					const char* ctrlName = pCtrlCha ? pCtrlCha->GetLogName() : "Unknown";
 					//LG("", " %s(%s)[%d,%d] \n",
 					ToLogService("errors", LogLevel::Error, "in the wind map notify character {}({})[{},{}] 's map is empty",
-						pCCha->GetLogName(), pCCha->GetPlyCtrlCha()->GetLogName(), pCCha->GetPos().x, pCCha->GetPos().y);
+						pCCha->GetLogName(), ctrlName, pCCha->GetPos().x, pCCha->GetPos().y);
+				}
 			}
 
 			if (pCCha->m_pCEyeshotCellNext)
@@ -278,14 +487,14 @@ void SubMap::Notice(const char *szString)
 		}
 	}
 
-	if (pLastPlayer)
-		pLastPlayer->GetNextPlayer() = NULL;
-	SENDTOCLIENT(WtPk, pHeadPlayer);
+	SendToPlayerRouteSnapshot(WtPk, targets);
 }
 
 dbc::Long SubMap::CountEyeshotPlyActiveNum(dbc::Long lCellX, dbc::Long lCellY)
 {
 	Long	lActNum = 0;
+	if (!IsValidEyeshotCell(lCellX, lCellY))
+		return 0;
 
 	CCharacter		*pCCha;
 	Long			lChaCount = 0, lChaNum;
@@ -297,6 +506,7 @@ dbc::Long SubMap::CountEyeshotPlyActiveNum(dbc::Long lCellX, dbc::Long lCellY)
 		{
 			//LG("", "[%d,%d] %d\n", lCellX, lCellY, lChaNum);
 			ToLogService("errors", LogLevel::Error, "account eyeshot cell [{},{}]'s activation character numberpractice character number{}", lCellX, lCellY, lChaNum);
+			m_pCEyeshotCell[lCellY][lCellX].RepairCharacterList();
 			break;
 		}
 
@@ -315,11 +525,135 @@ dbc::Long SubMap::CountEyeshotPlyActiveNum(dbc::Long lCellX, dbc::Long lCellY)
 	return lActNum;
 }
 
+void SubMap::SnapshotEntitiesInEyeshot(const Rect& rect, bool bIncludeCha, bool bIncludeItem, std::vector<EntitySnapshotEntry>& out)
+{
+	out.clear();
+	if (!m_pCEyeshotCell || (!bIncludeCha && !bIncludeItem))
+		return;
+
+	const Long lMaxCol = GetEyeshotCellCol();
+	const Long lMaxLin = GetEyeshotCellLin();
+	if (lMaxCol <= 0 || lMaxLin <= 0)
+		return;
+
+	Rect scan = rect;
+	if (scan.ltop.x < 0) scan.ltop.x = 0;
+	if (scan.ltop.y < 0) scan.ltop.y = 0;
+	if (scan.rbtm.x >= lMaxCol) scan.rbtm.x = lMaxCol - 1;
+	if (scan.rbtm.y >= lMaxLin) scan.rbtm.y = lMaxLin - 1;
+	if (scan.ltop.x > scan.rbtm.x || scan.ltop.y > scan.rbtm.y)
+		return;
+
+	std::unordered_set<Entity*> seen;
+	for (Long y = scan.ltop.y; y <= scan.rbtm.y; y++)
+	{
+		for (Long x = scan.ltop.x; x <= scan.rbtm.x; x++)
+		{
+			if (!IsValidEyeshotCell(x, y))
+				continue;
+
+			CEyeshotCell* pCell = &m_pCEyeshotCell[y][x];
+			if (bIncludeCha)
+				SnapshotEyeshotEntityList(pCell, pCell->m_pCChaL, pCell->GetChaNum(), true, out, seen);
+			if (bIncludeItem)
+				SnapshotEyeshotEntityList(pCell, pCell->m_pCItemL, pCell->GetItemNum(), false, out, seen);
+		}
+	}
+}
+
+void SubMap::SnapshotAllEntities(std::vector<EntitySnapshotEntry>& out)
+{
+	Rect rect;
+	rect.ltop.x = 0;
+	rect.ltop.y = 0;
+	rect.rbtm.x = GetEyeshotCellCol() - 1;
+	rect.rbtm.y = GetEyeshotCellLin() - 1;
+	SnapshotEntitiesInEyeshot(rect, true, true, out);
+}
+
+void SubMap::SnapshotActiveCharacters(std::vector<EntitySnapshotEntry>& out)
+{
+	out.clear();
+	std::unordered_set<Entity*> seen;
+	m_CEyeshotCellL.BeginGet();
+	CEyeshotCell* pCEyeCell = 0;
+	while (pCEyeCell = m_CEyeshotCellL.GetNext())
+	{
+		SnapshotEyeshotEntityList(pCEyeCell, pCEyeCell->m_pCChaL, pCEyeCell->GetChaNum(), true, out, seen);
+	}
+}
+
+void SubMap::SnapshotActiveEyeshotCells(std::vector<Point>& out)
+{
+	out.clear();
+	m_CEyeshotCellL.BeginGet();
+	CEyeshotCell* pCEyeCell = 0;
+	while (pCEyeCell = m_CEyeshotCellL.GetNext())
+	{
+		Point cell;
+		cell.x = pCEyeCell->m_sPosX;
+		cell.y = pCEyeCell->m_sPosY;
+		out.push_back(cell);
+	}
+}
+
+void SubMap::RunActiveCharacters(uLong ulCurTick, CCharacter*& pCLongTimeCha, DWORD& dwLongTime)
+{
+	std::vector<EntitySnapshotEntry> characters;
+	SnapshotActiveCharacters(characters);
+
+	MPTimer tRun;
+	for (const EntitySnapshotEntry& entry : characters)
+	{
+		if (!g_pGameApp)
+			break;
+
+		Entity* pCEnt = g_pGameApp->IsValidEntity(entry.ulID, entry.lHandle);
+		if (!pCEnt)
+			continue;
+
+		CCurrentEntityScope currentEntity(entry.ulID, entry.lHandle);
+		tRun.Begin();
+		pCEnt->Run(ulCurTick);
+		DWORD dwRunTime = tRun.End();
+
+		Entity* pValidEnt = g_pGameApp->IsValidEntity(entry.ulID, entry.lHandle);
+		CCharacter* pValidCha = pValidEnt ? pValidEnt->IsCharacter() : NULL;
+		if (pValidCha && dwRunTime > dwLongTime)
+		{
+			pCLongTimeCha = pValidCha;
+			dwLongTime = dwRunTime;
+		}
+
+		if (pValidCha)
+			pValidCha->RunEnd(ulCurTick);
+	}
+}
+
+void SubMap::RunActiveStateCells(uLong ulCurTick)
+{
+	long lActCount = 0;
+	long lTarNum = m_CStateCellL.GetActiveNum();
+	m_CStateCellL.BeginGet();
+	CStateCell* pCStateCell = 0;
+	while (pCStateCell = m_CStateCellL.GetNext())
+	{
+		if (++lActCount > lTarNum)
+		{
+			ToLogService("errors", LogLevel::Error, "fact activation number {}", lTarNum);
+			break;
+		}
+		pCStateCell->StateRun(ulCurTick, this);
+	}
+}
+
 // 
 bool SubMap::IsMoveAble(Entity *pCEnt, Long lPosX, Long lPosY)
 {
 	CFightAble	*pCCha = 0;
 	if (!pCEnt || !(pCCha = pCEnt->IsFightAble()))
+		return false;
+	if (!pCCha->m_pCChaRecord)
 		return false;
 	return g_IsMoveAble((char)pCCha->m_CChaAttr.GetAttr(ATTR_CHATYPE), pCCha->m_pCChaRecord->chTerritory, pCEnt->GetAreaAttr()); //
 }
@@ -327,9 +661,22 @@ bool SubMap::IsMoveAble(Entity *pCEnt, Long lPosX, Long lPosY)
 BOOL SubMap::LoadEventEntity()
 {
 	g_pScriptMap = this;
+	if (!IsSafeMapScriptName(GetName()))
+	{
+		ToLogService("errors", LogLevel::Error, "LoadEventEntity rejected unsafe map name {}", GetName() ? GetName() : "");
+		return FALSE;
+	}
 	char szMapEntity[256];
 	if (_snprintf_s(szMapEntity, sizeof(szMapEntity), _TRUNCATE, "%s\\%s%s", GetName(), GetName(), "entity.lua") < 0) szMapEntity[0] = '\0';
-	ReloadEntity( GetResPath(szMapEntity) );
+	const char* pszEntityPath = GetResPath(szMapEntity);
+	if (pszEntityPath)
+	{
+		if (!g_luaAPI.DoFile(pszEntityPath, "SubMap::LoadEventEntity"))
+		{
+			ToLogService("lua", LogLevel::Error, "LoadEventEntity failed to load {} for map {}", pszEntityPath, GetName());
+			return FALSE;
+		}
+	}
 	return TRUE;
 }
 
@@ -357,10 +704,22 @@ CNpcRecord* SubMap::GetNpcInfo( USHORT sNpcID )
 // 
 void SubMap::Add(Entity* pCEnt)
 {
+	if (!pCEnt)
+		return;
 	CCharacter	*pCCha = pCEnt->IsCharacter();
 	CItem		*pCItem;
 	Point		l_pt = pCEnt->GetPos();
+	if (!IsValidPos(l_pt.x, l_pt.y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} add entity {} at invalid position [{},{}]", GetName(), pCEnt->GetLogName(), l_pt.x, l_pt.y);
+		return;
+	}
 	Rect		l_rect = GetEyeshot(l_pt);
+	if (!IsValidEyeshotCell(l_pt.x, l_pt.y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} add entity {} resolved invalid eyeshot cell [{},{}]", GetName(), pCEnt->GetLogName(), l_pt.x, l_pt.y);
+		return;
+	}
 
 	if (pCEnt->m_pCEyeshotHost)
 	{
@@ -418,8 +777,15 @@ void SubMap::Add(Entity* pCEnt)
 
 void SubMap::Delete(Entity* pCEnt)
 {
+	if (!pCEnt)
+		return;
 	CCharacter	*pCCha = pCEnt->IsCharacter();
 	Point		l_pt = pCEnt->GetPos();
+	if (!IsValidPos(l_pt.x, l_pt.y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} delete entity {} at invalid position [{},{}]", GetName(), pCEnt->GetLogName(), l_pt.x, l_pt.y);
+		return;
+	}
 	//const Rect	&m_area = GetRange();
 	//if (l_pt.x < m_area.ltop.x || l_pt.x >= m_area.rbtm.x || l_pt.y < m_area.ltop.y || l_pt.y >= m_area.rbtm.y)
 	//{
@@ -427,6 +793,11 @@ void SubMap::Delete(Entity* pCEnt)
 	//	return;
 	//}
 	Rect		l_rect = GetEyeshot(l_pt);
+	if (!IsValidEyeshotCell(l_pt.x, l_pt.y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} delete entity {} resolved invalid eyeshot cell [{},{}]", GetName(), pCEnt->GetLogName(), l_pt.x, l_pt.y);
+		return;
+	}
 
 	if (!pCEnt->m_pCEyeshotHost)
 	{
@@ -461,8 +832,10 @@ void SubMap::Delete(Entity* pCEnt)
 	{
 		while (pCNode)
 		{
-			StateCellDelCha(pCNode->m_pCStateCell->m_sPosX, pCNode->m_pCStateCell->m_sPosY, pCNode->m_pCChaNode);
-			pCNode = pCNode->m_pCNext;
+			CStateCellNode *pCNext = pCNode->m_pCNext;
+			if (pCNode->m_pCStateCell)
+				StateCellDelCha(pCNode->m_pCStateCell->m_sPosX, pCNode->m_pCStateCell->m_sPosY, pCNode->m_pCChaNode);
+			pCNode = pCNext;
 		}
 	}
 }
@@ -470,6 +843,8 @@ void SubMap::Delete(Entity* pCEnt)
 // 
 void SubMap::MoveInStateCell(CCharacter* pCCha, const Point &SSrcPos, const Point &STarPos)
 {
+	if (!pCCha)
+		return;
 	Point	l_src = SSrcPos;
 	Point	l_dst = STarPos;
 	Long	lRadius = pCCha->GetRadius();
@@ -486,8 +861,10 @@ void SubMap::MoveInStateCell(CCharacter* pCCha, const Point &SSrcPos, const Poin
 	{
 		while (pCNode)
 		{
-			StateCellDelCha(pCNode->m_pCStateCell->m_sPosX, pCNode->m_pCStateCell->m_sPosY, pCNode->m_pCChaNode);
-			pCNode = pCNode->m_pCNext;
+			CStateCellNode *pCNext = pCNode->m_pCNext;
+			if (pCNode->m_pCStateCell)
+				StateCellDelCha(pCNode->m_pCStateCell->m_sPosX, pCNode->m_pCStateCell->m_sPosY, pCNode->m_pCChaNode);
+			pCNode = pCNext;
 		}
 	}
 	// 
@@ -507,6 +884,8 @@ void SubMap::MoveInStateCell(CCharacter* pCCha, const Point &SSrcPos, const Poin
 
 void SubMap::MoveInMapMask(CCharacter* pCCha, const Point &SSrcPos, const Point &STarPos)
 {
+	if (!pCCha)
+		return;
 	if (!pCCha->IsPlayerCha())
 		return;
 	Point	l_src, l_dst;
@@ -684,6 +1063,10 @@ void SubMap::MoveInMapMask(CCharacter* pCCha, const Point &SSrcPos, const Point 
 //=============================================================================
 bool SubMap::Enter(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 {
+	if (!pSEntShape || !ent)
+		return false;
+	if (!IsValidPos(pSEntShape->centre.x, pSEntShape->centre.y))
+		return false;
 	ent->SetInitShape(*pSEntShape);
 
 	const	Point l_pt = pSEntShape->centre;
@@ -694,8 +1077,10 @@ bool SubMap::Enter(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 	Rect	l_rect = GetEyeshot(l_pt1);
 	long	lStep = pSEntShape->radius;
 
-	if (lStep == 0) // 0
+	if (lStep <= 0) // 0
 		lStep = 40;
+	if (clSearchRadius > 0 && GetBlockCellWidth() <= 0)
+		return false;
 
 	//
 	ent->m_submap	=this;
@@ -713,13 +1098,16 @@ bool SubMap::Enter(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 				for(short dir=0;dir<4;dir++){
 					l_pt1	=l_pt;
 					//long l_radius	=2 * lStep * l_dist;
-					long l_radius	=GetBlockCellWidth() * l_dist;
-					if(l_radius >clSearchRadius){
+					const long long llRadius = static_cast<long long>(GetBlockCellWidth()) * l_dist;
+					if(llRadius > clSearchRadius || llRadius > LONG_MAX){
 						l_retval	=false;
 						l_overflag	=false;
 						break;
 					}
+					long l_radius = static_cast<long>(llRadius);
 					l_pt1.move(dir*90,l_radius);
+					if (!IsValidPos(l_pt1.x, l_pt1.y))
+						continue;
 					l_pt2	=l_pt1;
 					l_rect =GetEyeshot(l_pt2);
 
@@ -763,7 +1151,10 @@ bool SubMap::Enter(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 		ent->m_lastpos	=ent->GetPos();
 	}
 	else
+	{
+		ent->SetPos(l_pt);
 		ent->m_submap = 0;
+	}
 
 
 	return l_retval;
@@ -772,6 +1163,10 @@ bool SubMap::Enter(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 // Enter
 bool SubMap::EnsurePos(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 {
+	if (!pSEntShape || !ent)
+		return false;
+	if (!IsValidPos(pSEntShape->centre.x, pSEntShape->centre.y))
+		return false;
 	ent->SetInitShape(*pSEntShape);
 
 	const	Point l_pt = pSEntShape->centre;
@@ -781,7 +1176,7 @@ bool SubMap::EnsurePos(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 	l_pt1 = l_pt;
 	long	lStep = pSEntShape->radius;
 
-	if (lStep == 0) // 0
+	if (lStep <= 0) // 0
 		lStep = 40;
 
 	//
@@ -799,13 +1194,16 @@ bool SubMap::EnsurePos(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 				l_dist++;
 				for(short dir=0;dir<6;dir++){
 					l_pt1	=l_pt;
-					long l_radius	=2 * lStep * l_dist;
-					if(l_radius >clSearchRadius){
+					const long long llRadius = 2LL * lStep * l_dist;
+					if(llRadius > clSearchRadius || llRadius > LONG_MAX){
 						l_retval	=false;
 						l_overflag	=false;
 						break;
 					}
+					long l_radius = static_cast<long>(llRadius);
 					l_pt1.move(dir*60,l_radius);
+					if (!IsValidPos(l_pt1.x, l_pt1.y))
+						continue;
 					l_pt2	=l_pt1;
 
 					ent->SetPos(l_pt1);
@@ -828,7 +1226,10 @@ bool SubMap::EnsurePos(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 	{}
 	//beginsee
 	if(!l_retval)
+	{
+		ent->SetPos(l_pt);
 		ent->m_submap = 0;
+	}
 
 
 	return l_retval;
@@ -840,7 +1241,14 @@ bool SubMap::EnsurePos(Square* pSEntShape, Entity * ent, cLong clSearchRadius)
 //=============================================================================
 void SubMap::GoOut(Entity * ent)
 {
+	if (!ent)
+		return;
 	Point l_pt =ent->GetShape().centre;
+	if (!IsValidPos(l_pt.x, l_pt.y))
+	{
+		ent->m_submap = 0;
+		return;
+	}
 	Rect l_rect =GetEyeshot(l_pt);
 	//
 	Delete(ent);
@@ -855,24 +1263,30 @@ void SubMap::GoOut(Entity * ent)
 			if (bActive)
 				InactiveEyeshotCell(x, y);
 
-			m_pCEyeshotCell[y][x].OutEyeshot(ent);
+			if (IsValidEyeshotCell(x, y))
+				m_pCEyeshotCell[y][x].OutEyeshot(ent);
 		}
 	}
 
 	ent->m_submap =0;
 }
 
-// 
+//
 void SubMap::RefreshEyeshot(Entity *pCEnt, bool bEyeshot, bool bHide, bool bShow)
 {
+	if (!pCEnt)
+		return;
 	Point l_pt = pCEnt->GetShape().centre;
+	if (!IsValidPos(l_pt.x, l_pt.y))
+		return;
 	Rect l_rect = GetEyeshot(l_pt);
 
 	for(long y =l_rect.ltop.y;y <=l_rect.rbtm.y;y++)
 	{
 		for(long x =l_rect.ltop.x;x <=l_rect.rbtm.x;x++)
 		{
-			m_pCEyeshotCell[y][x].RefreshEyeshot(pCEnt, bEyeshot, bHide, bShow);
+			if (IsValidEyeshotCell(x, y))
+				m_pCEyeshotCell[y][x].RefreshEyeshot(pCEnt, bEyeshot, bHide, bShow);
 		}
 	}
 }
@@ -918,7 +1332,7 @@ Rect SubMap::GetHoldStateCell(Point &pt, Long lRadius) const
 		l_rect.ltop.x = (pt.x - lRadius - m_area.ltop.x) / GetStateCellWidth();
 		l_rect.ltop.y = (pt.y - lRadius - m_area.ltop.y) / GetStateCellHeight();
 		l_rect.rbtm.x = (pt.x + lRadius - m_area.ltop.x) / GetStateCellWidth();
-		l_rect.rbtm.y = (pt.y + lRadius - m_area.ltop.x) / GetStateCellHeight();
+		l_rect.rbtm.y = (pt.y + lRadius - m_area.ltop.y) / GetStateCellHeight();
 
 		if (l_rect.ltop.x < 0) l_rect.ltop.x = 0;
 		if (l_rect.rbtm.x >= GetStateCellCol()) l_rect.rbtm.x = GetStateCellCol() -1;
@@ -927,10 +1341,18 @@ Rect SubMap::GetHoldStateCell(Point &pt, Long lRadius) const
 	}
 	else
 	{
-		l_rect.ltop.x = pt.x / GetStateCellWidth();
-		l_rect.ltop.y = pt.y / GetStateCellHeight();
-		l_rect.rbtm.x = pt.x / GetStateCellWidth();
-		l_rect.rbtm.y = pt.y / GetStateCellHeight();
+		l_rect.ltop.x = (pt.x - m_area.ltop.x) / GetStateCellWidth();
+		l_rect.ltop.y = (pt.y - m_area.ltop.y) / GetStateCellHeight();
+		l_rect.rbtm.x = l_rect.ltop.x;
+		l_rect.rbtm.y = l_rect.ltop.y;
+		if (l_rect.ltop.x < 0) l_rect.ltop.x = 0;
+		if (l_rect.rbtm.x < 0) l_rect.rbtm.x = 0;
+		if (l_rect.rbtm.x >= GetStateCellCol()) l_rect.rbtm.x = GetStateCellCol() -1;
+		if (l_rect.ltop.x >= GetStateCellCol()) l_rect.ltop.x = GetStateCellCol() -1;
+		if (l_rect.ltop.y < 0) l_rect.ltop.y = 0;
+		if (l_rect.rbtm.y < 0) l_rect.rbtm.y = 0;
+		if (l_rect.rbtm.y >= GetStateCellLin()) l_rect.rbtm.y = GetStateCellLin() -1;
+		if (l_rect.ltop.y >= GetStateCellLin()) l_rect.ltop.y = GetStateCellLin() -1;
 	}
 	pt.x = (pt.x - m_area.ltop.x) / GetStateCellWidth();
 	pt.y = (pt.y - m_area.ltop.y) / GetStateCellHeight();
@@ -951,8 +1373,9 @@ CCharacter*	SubMap::FindCharacter( dbc::uLong ulID, const Point& point )
 	CCharacter* pCha = NULL;
 	Long	lRangeB[] = {point.x, point.y, 0};
 	Long	lRangeE[] = {enumRANGE_TYPE_CIRCLE, 10 * 100};
-	BeginSearchInRange(lRangeB, lRangeE);
-	while (pCha = GetNextCharacterInRange())
+	RangeSearchContext context;
+	BeginSearchInRange(context, lRangeB, lRangeE);
+	while (pCha = GetNextCharacterInRange(context))
 	{
 		if(pCha->GetID() == ulID)
 			break;
@@ -968,9 +1391,16 @@ CCharacter*	SubMap::FindCharacter( dbc::uLong ulID, const Point& point )
 //=============================================================================
 void SubMap::BeginSearchInRange(Long *plRangeBParam, Long *plRangeEParam, bool bIncludeHideEnti)
 {
-    m_sRangeCurMgrUnit = -1;
-	m_pRangeCurEntiNode = 0;
-	m_bIncludeHideEnti = bIncludeHideEnti;
+	BeginSearchInRange(m_defaultRangeSearchContext, plRangeBParam, plRangeEParam, bIncludeHideEnti);
+}
+
+void SubMap::BeginSearchInRange(RangeSearchContext& context, Long *plRangeBParam, Long *plRangeEParam, bool bIncludeHideEnti)
+{
+	context.Clear();
+	if (!plRangeBParam || !plRangeEParam)
+		return;
+	if (GetStateCellWidth() <= 0 || GetStateCellHeight() <= 0 || GetStateCellCol() <= 0 || GetStateCellLin() <= 0)
+		return;
 
 	Long	lCx = plRangeBParam[0];
 	Long	lCy = plRangeBParam[1];
@@ -979,93 +1409,140 @@ void SubMap::BeginSearchInRange(Long *plRangeBParam, Long *plRangeEParam, bool b
 
 	Long	lUnitSX, lUnitEX, lUnitSY, lUnitEY;
 	Long	lMaxRadius;
+	CRangeStick stickRange;
+	CRangeFan fanRange;
+	CRangeSquare squareRange;
+	CRangeCircle circleRange;
+	CRangeBase* pRange = 0;
 	if (lRangeType == enumRANGE_TYPE_STICK)
 	{
 		Long	lRadius = plRangeEParam[1];
 		Long	lWidth = plRangeEParam[2];
+		if (lRadius < 0 || lWidth < 0)
+			return;
 
-		m_pCBaseRange = &m_CStickRange;
-		m_CStickRange.setPos(lCx, lCy);
-		m_CStickRange.setAngle(lAngle);
-		m_CStickRange.setRadius(lRadius);
-		m_CStickRange.setWidth(lWidth);
+		pRange = &stickRange;
+		stickRange.setPos(lCx, lCy);
+		stickRange.setAngle(lAngle);
+		stickRange.setRadius(lRadius);
+		stickRange.setWidth(lWidth);
 
-		lMaxRadius = (Long)sqrt(double(lRadius * lRadius + (lWidth / 2) * (lWidth / 2)));
+		const double dRadius = static_cast<double>(lRadius);
+		const double dHalfWidth = static_cast<double>(lWidth) / 2.0;
+		lMaxRadius = (Long)sqrt(dRadius * dRadius + dHalfWidth * dHalfWidth);
 	}
 	else if (lRangeType == enumRANGE_TYPE_FAN)
 	{
 		Long	lRadius = plRangeEParam[1];
 		Long	lAngleD = plRangeEParam[2];
+		if (lRadius < 0 || lAngleD < 0)
+			return;
 
-		m_pCBaseRange = &m_CFanRange;
-		m_CFanRange.setPos(lCx, lCy);
+		pRange = &fanRange;
+		fanRange.setPos(lCx, lCy);
 		lAngle = lAngle - lAngleD / 2;
 		if (lAngle < 0)
 			lAngle += 360;
-		m_CFanRange.setAngle(lAngle);
-		m_CFanRange.setAngleStep(lAngleD);
-		m_CFanRange.setRadius(lRadius);
+		fanRange.setAngle(lAngle);
+		fanRange.setAngleStep(lAngleD);
+		fanRange.setRadius(lRadius);
 
 		lMaxRadius = lRadius;
 	}
 	else if (lRangeType == enumRANGE_TYPE_SQUARE)
 	{
 		Long	lRadius = plRangeEParam[1];
+		if (lRadius < 0)
+			return;
 
-		m_pCBaseRange = &m_CSquareCRange;
-		m_CSquareCRange.setPos(lCx, lCy);
-		m_CSquareCRange.setAngle(lAngle);
-		m_CSquareCRange.setRadius(lRadius);
+		pRange = &squareRange;
+		squareRange.setPos(lCx, lCy);
+		squareRange.setAngle(lAngle);
+		squareRange.setRadius(lRadius);
 
 		lMaxRadius = lRadius;
 	}
 	else if (lRangeType == enumRANGE_TYPE_CIRCLE)
 	{
 		Long	lRadius = plRangeEParam[1];
+		if (lRadius < 0)
+			return;
 
-		m_pCBaseRange = &m_CCircleRange;
-		m_CCircleRange.setPos(lCx, lCy);
-		m_CCircleRange.setRadius(lRadius);
+		pRange = &circleRange;
+		circleRange.setPos(lCx, lCy);
+		circleRange.setRadius(lRadius);
 
 		lMaxRadius = lRadius;
 	}
-	else
-		m_pCBaseRange = 0;
 
-	if (!m_pCBaseRange)
+	if (!pRange)
 		return;
 
-	m_lRangeCentUnit[0] = lCx / GetStateCellWidth();
-	m_lRangeCentUnit[1] = lCy / GetStateCellHeight();
+	const Rect &MapRange = GetRange();
+	context.centerCellX = (lCx - MapRange.ltop.x) / GetStateCellWidth();
+	context.centerCellY = (lCy - MapRange.ltop.y) / GetStateCellHeight();
+	if (context.centerCellX < 0) context.centerCellX = 0;
+	if (context.centerCellY < 0) context.centerCellY = 0;
+	if (context.centerCellX >= GetStateCellCol()) context.centerCellX = GetStateCellCol() - 1;
+	if (context.centerCellY >= GetStateCellLin()) context.centerCellY = GetStateCellLin() - 1;
 
-	lUnitSX = (lCx - lMaxRadius) / GetStateCellWidth();
-	lUnitEX = (lCx + lMaxRadius) / GetStateCellWidth();
-	lUnitSY = (lCy - lMaxRadius) / GetStateCellHeight();
-	lUnitEY = (lCy + lMaxRadius) / GetStateCellHeight();
+	lUnitSX = (lCx - lMaxRadius - MapRange.ltop.x) / GetStateCellWidth();
+	lUnitEX = (lCx + lMaxRadius - MapRange.ltop.x) / GetStateCellWidth();
+	lUnitSY = (lCy - lMaxRadius - MapRange.ltop.y) / GetStateCellHeight();
+	lUnitEY = (lCy + lMaxRadius - MapRange.ltop.y) / GetStateCellHeight();
 	lUnitSX = lUnitSX < 0 ? 0 : lUnitSX;
+	lUnitSX = lUnitSX > GetStateCellCol() -1 ? GetStateCellCol() -1 : lUnitSX;
+	lUnitEX = lUnitEX < 0 ? 0 : lUnitEX;
 	lUnitEX = lUnitEX > GetStateCellCol() -1 ? GetStateCellCol() -1 : lUnitEX;
 	lUnitSY = lUnitSY < 0 ? 0 : lUnitSY;
+	lUnitSY = lUnitSY > GetStateCellLin() -1 ? GetStateCellLin() -1 : lUnitSY;
+	lUnitEY = lUnitEY < 0 ? 0 : lUnitEY;
 	lUnitEY = lUnitEY > GetStateCellLin() -1 ? GetStateCellLin() -1 : lUnitEY;
+	if (lUnitSX > lUnitEX || lUnitSY > lUnitEY)
+		return;
 
-	m_sRangeMgrUnitNum = 0;
+	std::unordered_set<Entity*> seen;
+	Long lRangeMgrUnitNum = 0;
 	Long	sx, sy, ex, ey;
 	for (int i = lUnitSY; i <= lUnitEY; i++)
 		for (int j = lUnitSX; j <= lUnitEX; j++)
 		{
-			sx = j * GetStateCellWidth();
+			sx = MapRange.ltop.x + j * GetStateCellWidth();
 			ex = sx + GetStateCellWidth() - 1;
-			sy = i * GetStateCellHeight();
+			sy = MapRange.ltop.y + i * GetStateCellHeight();
 			ey = sy + GetStateCellHeight() - 1;
-			if (m_pCBaseRange->RectHitTest(sx, sy, ex, ey)) // 
+			if (pRange->RectHitTest(sx, sy, ex, ey))
 			{
-				m_lRangeMgrUnit[m_sRangeMgrUnitNum][0] = j;
-				m_lRangeMgrUnit[m_sRangeMgrUnitNum][1] = i;
-				m_sRangeMgrUnitNum++;
-				if (m_sRangeMgrUnitNum >= defRANGE_MGRUNIU_NUM)
+				if (lRangeMgrUnitNum >= defRANGE_MGRUNIU_NUM)
 				{
-					//MessageBox(NULL, "", "", MB_OK);
-					MessageBox(NULL, RES_STRING(GM_SUBMAP_CPP_00004), RES_STRING(GM_SUBMAP_CPP_00005), MB_OK);
+					ToLogService("errors", LogLevel::Error, "SubMap::BeginSearchInRange truncated range at {} cells on map {}", defRANGE_MGRUNIU_NUM, GetName());
 					return;
+				}
+				Point cell;
+				cell.x = j;
+				cell.y = i;
+				context.stateCells.push_back(cell);
+				lRangeMgrUnitNum++;
+
+				if (!IsValidStateCellIndex(j, i) || !m_pCStateCell[i][j])
+					continue;
+
+				CStateCell* pStateCell = m_pCStateCell[i][j];
+				CChaListNode* pNode = pStateCell->m_pCChaIn;
+				Long lNodeCount = 0;
+				Long lNodeMax = pStateCell->GetChaNum();
+				while (pNode)
+				{
+					if (++lNodeCount > lNodeMax)
+					{
+						ToLogService("errors", LogLevel::Error, "range search state cell[{},{}] character count mismatch expected {}", j, i, lNodeMax);
+						break;
+					}
+
+					CCharacter* pCha = pNode->m_pCCha;
+					if (pCha && (bIncludeHideEnti || !pCha->IsHide()))
+						AddEntitySnapshot(context.characters, seen, pCha);
+					pNode = pNode->m_pCNext;
 				}
 			}
 		}
@@ -1073,37 +1550,20 @@ void SubMap::BeginSearchInRange(Long *plRangeBParam, Long *plRangeEParam, bool b
 
 CCharacter* SubMap::GetNextCharacterInRange(void)
 {
-	if (!m_pCBaseRange)
-		return 0;
+	return GetNextCharacterInRange(m_defaultRangeSearchContext);
+}
 
-Research:
-	if (m_pRangeCurEntiNode)
-		m_pRangeCurEntiNode = m_pRangeCurEntiNode->m_pCNext;
-
-	while (!m_pRangeCurEntiNode)
+CCharacter* SubMap::GetNextCharacterInRange(RangeSearchContext& context)
+{
+	while (context.index < context.characters.size())
 	{
-		m_sRangeCurMgrUnit++;
-		if (m_sRangeCurMgrUnit >= m_sRangeMgrUnitNum)
-			return 0;
-		if (m_pCStateCell[m_lRangeMgrUnit[m_sRangeCurMgrUnit][1]][m_lRangeMgrUnit[m_sRangeCurMgrUnit][0]])
-			m_pRangeCurEntiNode = m_pCStateCell[m_lRangeMgrUnit[m_sRangeCurMgrUnit][1]][m_lRangeMgrUnit[m_sRangeCurMgrUnit][0]]->m_pCChaIn;
+		const EntitySnapshotEntry entry = context.characters[context.index++];
+		Entity* pEnt = g_pGameApp ? g_pGameApp->IsValidEntity(entry.ulID, entry.lHandle) : entry.pEntity;
+		CCharacter* pCha = pEnt ? pEnt->IsCharacter() : 0;
+		if (pCha)
+			return pCha;
 	}
-
-	if (m_pRangeCurEntiNode)
-	{
-		if (!m_bIncludeHideEnti)
-		{
-			CCharacter	*pCCha = m_pRangeCurEntiNode->m_pCCha;
-			if (pCCha && pCCha->IsHide())
-				goto Research;
-			else
-				return pCCha;
-		}
-		else
-			return m_pRangeCurEntiNode->m_pCCha;
-	}
-	else
-		return 0;
+	return 0;
 }
 
 //=============================================================================
@@ -1112,10 +1572,18 @@ Research:
 bool SubMap::RangeAddState(uChar uchFightID, uLong ulSrcWorldID, Long lSrcHandle,
 						   Char chObjType, Char chObjHabitat, Char chEffType, Short *sStateParam)
 {
-	if (sStateParam[0] > AREA_STATE_MAXID || sStateParam[1] > SKILL_STATE_LEVEL)
+	return RangeAddState(m_defaultRangeSearchContext, uchFightID, ulSrcWorldID, lSrcHandle, chObjType, chObjHabitat, chEffType, sStateParam);
+}
+
+bool SubMap::RangeAddState(const RangeSearchContext& context, uChar uchFightID, uLong ulSrcWorldID, Long lSrcHandle,
+						   Char chObjType, Char chObjHabitat, Char chEffType, Short *sStateParam)
+{
+	if (!sStateParam)
+		return false;
+	if (sStateParam[0] < 0 || sStateParam[0] > AREA_STATE_MAXID || sStateParam[1] < 0 || sStateParam[1] > SKILL_STATE_LEVEL)
 		return false;
 
-	if (!m_pCBaseRange)
+	if (context.stateCells.empty())
 		return false;
 
 	CSkillStateRecord	*pSStateR = 0;
@@ -1127,15 +1595,18 @@ bool SubMap::RangeAddState(uChar uchFightID, uLong ulSrcWorldID, Long lSrcHandle
 	uLong	ulStartTick = GetTickCount();
 	bool	bAddSuc;
 	bool	bAlreadyHas;
-	for (Short i = 0; i < m_sRangeMgrUnitNum; i++)
+	for (const Point& cell : context.stateCells)
 	{
 		bAddSuc = false;
 		bAlreadyHas = false;
-		x = m_lRangeMgrUnit[i][0], y = m_lRangeMgrUnit[i][1];
+		x = cell.x;
+		y = cell.y;
+		if (!IsValidStateCellIndex(x, y))
+			continue;
 
 		if (m_pCStateCell[y][x] && m_pCStateCell[y][x]->m_CSkillState.HasState((uChar)sStateParam[0]))
 			bAlreadyHas = true;
-		if (x == m_lRangeCentUnit[0] && y == m_lRangeCentUnit[1])
+		if (x == context.centerCellX && y == context.centerCellY)
 			bAddSuc = AddCellState(uchFightID, ulSrcWorldID, lSrcHandle, chObjType, chObjHabitat, chEffType, x, y, (uChar)sStateParam[0], (uChar)sStateParam[1], ulStartTick, sStateParam[2], pSStateR->chAddType, 1);
 		else
 			bAddSuc = AddCellState(uchFightID, ulSrcWorldID, lSrcHandle, chObjType, chObjHabitat, chEffType, x, y, (uChar)sStateParam[0], (uChar)sStateParam[1], ulStartTick, sStateParam[2], pSStateR->chAddType, 0);
@@ -1151,7 +1622,11 @@ bool SubMap::RangeAddState(uChar uchFightID, uLong ulSrcWorldID, Long lSrcHandle
 bool SubMap::RangeAddState(Rect *pSRange, uChar uchFightID, uLong ulSrcWorldID, Long lSrcHandle,
 						   Char chObjType, Char chObjHabitat, Char chEffType, Short *sStateParam)
 {
-	if (sStateParam[0] > AREA_STATE_MAXID || sStateParam[1] > SKILL_STATE_LEVEL)
+	if (!pSRange || !sStateParam)
+		return false;
+	if (sStateParam[0] < 0 || sStateParam[0] > AREA_STATE_MAXID || sStateParam[1] < 0 || sStateParam[1] > SKILL_STATE_LEVEL)
+		return false;
+	if (pSRange->ltop.x > pSRange->rbtm.x || pSRange->ltop.y > pSRange->rbtm.y)
 		return false;
 
 	CSkillStateRecord	*pSStateR = 0;
@@ -1160,14 +1635,23 @@ bool SubMap::RangeAddState(Rect *pSRange, uChar uchFightID, uLong ulSrcWorldID, 
 		return false;
 
 	Long	lUnitSX, lUnitEX, lUnitSY, lUnitEY, lUnitCX, lUnitCY;
-	lUnitSX = pSRange->ltop.x / GetStateCellWidth();
-	lUnitEX = pSRange->rbtm.x / GetStateCellWidth();
-	lUnitSY = pSRange->ltop.y / GetStateCellHeight();
-	lUnitEY = pSRange->rbtm.y / GetStateCellHeight();
+	const Rect &MapRange = GetRange();
+	lUnitSX = (pSRange->ltop.x - MapRange.ltop.x) / GetStateCellWidth();
+	lUnitEX = (pSRange->rbtm.x - MapRange.ltop.x) / GetStateCellWidth();
+	lUnitSY = (pSRange->ltop.y - MapRange.ltop.y) / GetStateCellHeight();
+	lUnitEY = (pSRange->rbtm.y - MapRange.ltop.y) / GetStateCellHeight();
+	if (lUnitEX < 0 || lUnitEY < 0 || lUnitSX > GetStateCellCol() - 1 || lUnitSY > GetStateCellLin() - 1)
+		return false;
 	lUnitSX = lUnitSX < 0 ? 0 : lUnitSX;
+	lUnitSX = lUnitSX > GetStateCellCol() -1 ? GetStateCellCol() -1 : lUnitSX;
+	lUnitEX = lUnitEX < 0 ? 0 : lUnitEX;
 	lUnitEX = lUnitEX > GetStateCellCol() -1 ? GetStateCellCol() -1 : lUnitEX;
 	lUnitSY = lUnitSY < 0 ? 0 : lUnitSY;
+	lUnitSY = lUnitSY > GetStateCellLin() -1 ? GetStateCellLin() -1 : lUnitSY;
+	lUnitEY = lUnitEY < 0 ? 0 : lUnitEY;
 	lUnitEY = lUnitEY > GetStateCellLin() -1 ? GetStateCellLin() -1 : lUnitEY;
+	if (lUnitSX > lUnitEX || lUnitSY > lUnitEY)
+		return false;
 
 	lUnitCX = lUnitSX + (lUnitEX - lUnitSX) / 2;
 	lUnitCY = lUnitSY + (lUnitEY - lUnitSY) / 2;
@@ -1199,7 +1683,11 @@ bool SubMap::RangeAddState(Rect *pSRange, uChar uchFightID, uLong ulSrcWorldID, 
 
 void SubMap::NotiStateCellToEyeshot(Short sCellX, Short sCellY)
 {
+	if (!IsValidStateCellIndex(sCellX, sCellY))
+		return;
 	if (!m_pCStateCell[sCellY][sCellX])
+		return;
+	if (!m_pCStateCell[sCellY][sCellX]->m_pCEyeshotCell)
 		return;
 
 	//  :   
@@ -1211,35 +1699,34 @@ void SubMap::NotiStateCellToEyeshot(Short sCellX, Short sCellY)
 	Rect	l_rect = GetEyeshot(m_pCStateCell[sCellY][sCellX]->m_pCEyeshotCell->m_sPosX, m_pCStateCell[sCellY][sCellX]->m_pCEyeshotCell->m_sPosY);
 	Entity		*pCEnt;
 	CCharacter	*pCCha;
-	CPlayer	*pHeadPlayer = 0, *pLastPlayer = 0;
+	std::vector<uplayer> targets;
 	for (long y = l_rect.ltop.y; y <= l_rect.rbtm.y; y++)
 	{
 		for (long x = l_rect.ltop.x; x <= l_rect.rbtm.x; x++)
 		{
+			if (!IsValidEyeshotCell(x, y))
+				continue;
+
 			pCEnt = m_pCEyeshotCell[y][x].m_pCChaL;
+			Long lChaCount = 0;
+			Long lChaNum = m_pCEyeshotCell[y][x].GetChaNum();
 			while (pCEnt)
 			{
-				pCCha = pCEnt->IsCharacter();
-				if(pCCha->IsPlayerFocusCha())
+				if (++lChaCount > lChaNum)
 				{
-					if (!pHeadPlayer)
-					{
-						pHeadPlayer = pCCha->GetPlayer();
-						pLastPlayer = pHeadPlayer;
-					}
-					else
-					{
-						pLastPlayer->GetNextPlayer() = pCCha->GetPlayer();
-						pLastPlayer = (CPlayer *)pLastPlayer->GetNextPlayer();
-					}
+					ToLogService("errors", LogLevel::Error, "state notify eyeshot cell[{},{}] fact entity number {}", x, y, lChaNum);
+					m_pCEyeshotCell[y][x].RepairCharacterList();
+					break;
 				}
+
+				pCCha = pCEnt->IsCharacter();
+				if (pCCha)
+					AddPlayerRouteSnapshot(targets, pCCha);
 				pCEnt = pCEnt->m_pCEyeshotCellNext;
 			}
 		}
 	}
-	if (pLastPlayer)
-		pLastPlayer->GetNextPlayer() = NULL;
-	SENDTOCLIENT(pk, pHeadPlayer);
+	SendToPlayerRouteSnapshot(pk, targets);
 }
 
 //=============================================================================
@@ -1247,6 +1734,19 @@ void SubMap::NotiStateCellToEyeshot(Short sCellX, Short sCellY)
 //=============================================================================
 void SubMap::MoveTo(Entity *pCEnt, const Point &STar)
 {
+	if (!pCEnt)
+		return;
+	CCharacter *pCCha = pCEnt->IsCharacter();
+	if (!pCCha)
+	{
+		ToLogService("errors", LogLevel::Error, "map {} MoveTo rejected non-character entity {}", GetName(), pCEnt->GetLogName());
+		return;
+	}
+	if (!IsValidPos(STar.x, STar.y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} MoveTo rejected invalid target [{},{}] for entity {}", GetName(), STar.x, STar.y, pCEnt->GetLogName());
+		return;
+	}
 	if (pCEnt->GetPos() != pCEnt->m_lastpos)
 	{
 		Char	szMess[512];
@@ -1257,18 +1757,33 @@ void SubMap::MoveTo(Entity *pCEnt, const Point &STar)
 		ToLogService("errors", LogLevel::Error, "{}", szMess);
 		pCEnt->SetPos(pCEnt->m_lastpos);
 	}
+	if (!IsValidPos(pCEnt->GetPos().x, pCEnt->GetPos().y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} MoveTo rejected invalid source [{},{}] for entity {}", GetName(), pCEnt->GetPos().x, pCEnt->GetPos().y, pCEnt->GetLogName());
+		return;
+	}
 	Point	l_src = pCEnt->GetPos();
 	Point	l_dst = STar;
 	Point	SrcPos = l_src;
 	const Rect l_srcEyeshot = GetEyeshot(l_src);
 	const Rect l_dstEyeshot = GetEyeshot(l_dst);
+	if (!IsValidEyeshotCell(l_src.x, l_src.y) || !IsValidEyeshotCell(l_dst.x, l_dst.y))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} MoveTo resolved invalid eyeshot cell src[{},{}] dst[{},{}] for entity {}", GetName(), l_src.x, l_src.y, l_dst.x, l_dst.y, pCEnt->GetLogName());
+		return;
+	}
+	if (l_src != l_dst && (!pCEnt->m_pCEyeshotHost || pCEnt->m_pCEyeshotHost != &m_pCEyeshotCell[l_src.y][l_src.x]))
+	{
+		ToLogService("errors", LogLevel::Error, "map {} MoveTo rejected inconsistent eyeshot host for entity {} at cell [{},{}]", GetName(), pCEnt->GetLogName(), l_src.x, l_src.y);
+		return;
+	}
 
 	MPTimer tMoveState, tMoveMMask, tMoveEyeshot, tMoveArea;
 	tMoveState.Begin();
-	MoveInStateCell(pCEnt->IsCharacter(), pCEnt->GetPos(), STar);
+	MoveInStateCell(pCCha, pCEnt->GetPos(), STar);
 	tMoveState.End();
 	tMoveMMask.Begin();
-	MoveInMapMask(pCEnt->IsCharacter(), pCEnt->GetPos(), STar);
+	MoveInMapMask(pCCha, pCEnt->GetPos(), STar);
 	tMoveMMask.End();
 	tMoveEyeshot.Begin();
 	pCEnt->SetPos(STar);
@@ -1279,12 +1794,14 @@ void SubMap::MoveTo(Entity *pCEnt, const Point &STar)
 		{
 			//LG("", " %s [%d, %d] %s \n", GetName(), l_src.x, l_src.y, pCEnt->GetLogName());
 			ToLogService("errors", LogLevel::Error, "(move)map  {} from eyeshot cell[{}, {}]delete entity {} find it isn't in the eyeshot cell.", GetName(), l_src.x, l_src.y, pCEnt->GetLogName());
+			pCEnt->SetPos(SrcPos);
 			return;
 		}
 		if (pCEnt->m_pCEyeshotHost != &m_pCEyeshotCell[l_src.y][l_src.x])
 		{
 			//LG("", " %s [%d, %d] %s [%d, %d]\n", GetName(), l_src.x, l_src.y, pCEnt->GetLogName(), pCEnt->m_pCEyeshotHost->m_sPosX, pCEnt->m_pCEyeshotHost->m_sPosY);
 			ToLogService("errors", LogLevel::Error, "(move)map {} from eyeshot cell[{}, {}]delete entity {} ,find it isn't agree with log eyeshot cell[{}, {}].", GetName(), l_src.x, l_src.y, pCEnt->GetLogName(), pCEnt->m_pCEyeshotHost->m_sPosX, pCEnt->m_pCEyeshotHost->m_sPosY);
+			pCEnt->SetPos(SrcPos);
 			return;
 		}
 		pCEnt->m_pCEyeshotHost = 0;
@@ -1461,7 +1978,7 @@ void SubMap::MoveTo(Entity *pCEnt, const Point &STar)
 			return;
 		}
 		pCEnt->m_pCEyeshotHost = &m_pCEyeshotCell[l_dst.y][l_dst.x];
-		m_pCEyeshotCell[l_dst.y][l_dst.x].AddEntity(pCEnt->IsCharacter());
+		m_pCEyeshotCell[l_dst.y][l_dst.x].AddEntity(pCCha);
 	}
 	tMoveEyeshot.End();
 
@@ -1513,6 +2030,7 @@ void SubMap::ResetNotPlyCha()
 				{
 					//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
 					ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}] practice entity numbers{}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+					pCEyeCell->RepairCharacterList();
 					break;
 				}
 
@@ -1548,6 +2066,7 @@ void SubMap::ClearPlayerCha()
 			{
 				//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
 				ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}]practice entity numbers {}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+				pCEyeCell->RepairCharacterList();
 				break;
 			}
 
@@ -1604,6 +2123,7 @@ void SubMap::ClearAllMonster(void)
 				{
 					//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
 					ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}]practice entity number {}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+					pCEyeCell->RepairCharacterList();
 					break;
 				}
 
@@ -1621,6 +2141,8 @@ void SubMap::ClearAllMonster(void)
 
 void SubMap::ClearAllMonsterByName(const char* szMonsName)
 {
+	if (!szMonsName)
+		return;
 	CCharacter	*pCCha;
 	Long		lChaCount, lChaNum;
 	CEyeshotCell	*pCEyeCell;
@@ -1639,6 +2161,7 @@ void SubMap::ClearAllMonsterByName(const char* szMonsName)
 				{
 					//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
 					ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}]practice entity number {}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+					pCEyeCell->RepairCharacterList();
 					break;
 				}
 
@@ -1664,53 +2187,57 @@ void SubMap::ClearAllCha()
 	long			lChaCount, lChaNum;
 	//LG("enter_map", " %s %d!\n", GetName(), GetCopyNO());
 	ToLogService("map", "map {}(copyID {})start clean out all monsters", GetName(), GetCopyNO());
-	m_CEyeshotCellL.BeginGet();
-	while (pCEyeCell = m_CEyeshotCellL.GetNext())
+	for (Short y = 0; y < GetEyeshotCellLin(); y++)
 	{
-		lChaCount = 0;
-		lChaNum = pCEyeCell->GetChaNum();
-		pCCha = pCEyeCell->m_pCChaL;
-		while (pCCha)
+		for (Short x = 0; x < GetEyeshotCellCol(); x++)
 		{
-			if (++lChaCount > lChaNum)
+			pCEyeCell = &m_pCEyeshotCell[y][x];
+			lChaCount = 0;
+			lChaNum = pCEyeCell->GetChaNum();
+			pCCha = pCEyeCell->m_pCChaL;
+			while (pCCha)
 			{
-				//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
-				ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}]practice entity numbers {}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
-				break;
-			}
-
-			pCProcCha = pCCha;
-			if (pCCha->m_pCEyeshotCellNext)
-				pCCha = pCCha->m_pCEyeshotCellNext->IsCharacter();
-			else
-				pCCha = 0;
-
-			if(!pCProcCha->IsPlayerFocusCha())
-			{
-				pCProcCha->Free();
-			}
-			else
-			{
-				if (!pCProcCha->GetSubMap())
-					//LG("", " %s(%s)[%d,%d] \n",
-					ToLogService("errors", LogLevel::Error, "in the wind map notify character {}({})[{},{}] 's map is empty",
-					pCProcCha->GetLogName(), pCProcCha->GetPlyCtrlCha()->GetLogName(), pCProcCha->GetPos().x, pCProcCha->GetPos().y);
-
-				//LG("enter_map", " %s  %s[%s]!\n", GetName(), pCProcCha->GetName(), pCProcCha->GetPlyMainCha()->GetName());
-				ToLogService("map", "map {} close,clean out character {}[{}]!", GetName(), pCProcCha->GetName(), pCProcCha->GetPlyMainCha()->GetName());
-				if (!pCProcCha->IsLiveing())
+				if (++lChaCount > lChaNum)
 				{
-					g_luaAPI.Call("Relive", pCProcCha);
+					//LG("", "[%d,%d] %d\n", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+					ToLogService("errors", LogLevel::Error, "eyeshot cell[{},{}]practice entity numbers {}", pCEyeCell->m_sPosX, pCEyeCell->m_sPosY, lChaNum);
+					pCEyeCell->RepairCharacterList();
+					break;
+				}
 
-					pCProcCha->m_chSelRelive = enumEPLAYER_RELIVE_NONE;
-					pCProcCha->m_chReliveLv = 0;
-					pCProcCha->BackToCityEx(true);
+				pCProcCha = pCCha;
+				if (pCCha->m_pCEyeshotCellNext)
+					pCCha = pCCha->m_pCEyeshotCellNext->IsCharacter();
+				else
+					pCCha = 0;
+
+				if(!pCProcCha->IsPlayerFocusCha())
+				{
+					GoOut(pCProcCha);
+					pCProcCha->Free();
 				}
 				else
-					pCProcCha->BackToCityEx();
+				{
+					if (!pCProcCha->GetSubMap())
+						//LG("", " %s(%s)[%d,%d] \n",
+						ToLogService("errors", LogLevel::Error, "in the wind map notify character {}({})[{},{}] 's map is empty",
+						pCProcCha->GetLogName(), pCProcCha->GetPlyCtrlCha()->GetLogName(), pCProcCha->GetPos().x, pCProcCha->GetPos().y);
+
+					//LG("enter_map", " %s  %s[%s]!\n", GetName(), pCProcCha->GetName(), pCProcCha->GetPlyMainCha()->GetName());
+					ToLogService("map", "map {} close,clean out character {}[{}]!", GetName(), pCProcCha->GetName(), pCProcCha->GetPlyMainCha()->GetName());
+					if (!pCProcCha->IsLiveing())
+					{
+						g_luaAPI.Call("Relive", pCProcCha);
+
+						pCProcCha->m_chSelRelive = enumEPLAYER_RELIVE_NONE;
+						pCProcCha->m_chReliveLv = 0;
+						pCProcCha->BackToCityEx(true);
+					}
+					else
+						pCProcCha->BackToCityEx();
+				}
 			}
 		}
-		pCEyeCell->m_pCChaL = NULL;
 	}
 	//LG("enter_map", " %s %d !\n", GetName(), GetCopyNO());
 	ToLogService("map", "map {}(copyID {})clean out monster succeed!", GetName(), GetCopyNO());
@@ -1780,6 +2307,8 @@ void SubMap::Close()
 
 void SubMap::BeforePlyOutMap(CCharacter *pCCha)
 {
+	if (!pCCha)
+		return;
 	m_pCMapRes->SubEntryPlayer(GetCopyNO());
 
 	string	strScript = "before_leave_";
@@ -1789,6 +2318,8 @@ void SubMap::BeforePlyOutMap(CCharacter *pCCha)
 
 void SubMap::AfterPlyEnterMap(CCharacter *pCCha)
 {
+	if (!pCCha)
+		return;
 	string	strScript = "after_enter_";
 	strScript += GetName();
 	g_luaAPI.Call(strScript.c_str(), pCCha, this);
@@ -1918,7 +2449,7 @@ COutMapCha::~COutMapCha()
 
 void COutMapCha::Add(CCharacter *pCObj, dbc::uLong	ulChaID, SSwitchMapInfo *pSwitchInfo, Char chAction, Long lLeftTick1, Long lLeftTick2)
 {
-	if (!pCObj)
+	if (!pCObj || !pSwitchInfo || !pSwitchInfo->pSrcMap)
 		return;
 
 	auto pSCarrier = std::make_unique<SMgrUnit>();
@@ -1956,6 +2487,10 @@ void COutMapCha::Run(unsigned long ulCurTick)
 				}
 
 				if (!pSCarrier->IsValidCha())
+				{
+					return true;
+				}
+				if (!pSCarrier->SwitchInfo.pSrcMap)
 				{
 					return true;
 				}
@@ -2033,9 +2568,12 @@ void COutMapCha::Drop()
 
 	for (const auto& pSCarrier : spawnQueue)
 	{
-		if (pSCarrier)
+		if (!pSCarrier)
+			continue;
+		for (int i = 0; i < 2; i++)
 		{
-			ExecTimeCha(pSCarrier.get());
+			if (!pSCarrier->IsValidCha() || !pSCarrier->SwitchInfo.pSrcMap || pSCarrier->chStep > 2)
+				break;
 			ExecTimeCha(pSCarrier.get());
 		}
 	}
@@ -2045,6 +2583,10 @@ void COutMapCha::Drop()
 
 void COutMapCha::ExecTimeCha(SMgrUnit *pChaInfo)
 {
+	if (!pChaInfo)
+		return;
+	if (!pChaInfo->pCCha || !pChaInfo->SwitchInfo.pSrcMap)
+		return;
 	if (pChaInfo->chStep == 1)
 	{
 		pChaInfo->SwitchInfo.pSrcMap->GoOut(pChaInfo->pCCha);
@@ -2074,9 +2616,7 @@ void COutMapCha::ExecTimeCha(SMgrUnit *pChaInfo)
 				pCCha->SetInOutMapQueue(false);
 				pCCha->m_chSelRelive = enumEPLAYER_RELIVE_NONE;
 
-				g_ulCurID = pCCha->GetID();
-				g_lCurHandle = pCCha->GetHandle();
-
+				CCurrentEntityScope currentEntity(pCCha->GetID(), pCCha->GetHandle());
 				pCCha->setAttr(ATTR_HP, pCCha->m_CChaAttr.GetAttr(ATTR_MXHP));	// HP
 				pCCha->setAttr(ATTR_SP, pCCha->m_CChaAttr.GetAttr(ATTR_MXSP));	// SP
 				//pCCha->m_timerScripts.Reset();
@@ -2085,9 +2625,6 @@ void COutMapCha::ExecTimeCha(SMgrUnit *pChaInfo)
 				pCCha->SwitchMap(pChaInfo->SwitchInfo.pSrcMap, pChaInfo->SwitchInfo.szTarMapName, pChaInfo->SwitchInfo.STarPos.x, pChaInfo->SwitchInfo.STarPos.y, false, enumSWITCHMAP_DIE, pChaInfo->SwitchInfo.pSrcMap->GetCopyNO());
 
 				pCCha->ResetAIState();	// ai
-
-				g_ulCurID = defINVALID_CHA_ID;
-				g_lCurHandle = defINVALID_CHA_HANDLE;
 			}
 			break;
 		}

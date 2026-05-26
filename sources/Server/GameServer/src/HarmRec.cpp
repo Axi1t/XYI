@@ -1,6 +1,6 @@
 ﻿#include "stdafx.h"
 #include "character.h"
 #include "gameapp.h"
+#include "HarmRec.h"
 
-BOOL g_bLogHarmRec = FALSE;
-
+std::atomic_bool g_bLogHarmRec{false};

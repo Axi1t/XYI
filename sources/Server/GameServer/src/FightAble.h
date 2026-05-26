@@ -8,6 +8,8 @@
 #ifndef FIGHTABLE_H
 #define FIGHTABLE_H
 
+#include <array>
+
 #include "Attachable.h"
 #include "ChaAttr.h"
 #include "CharacterRecord.h"
@@ -50,6 +52,41 @@ struct SFireUnit
 	CSkillRecord	*pCSkillRecord;
 	CSkillTempData	*pCSkillTData;
 };
+
+struct SFightScratchContext
+{
+	Point _skillPoint{};
+	bool _beatBack{false};
+	dbc::uChar _fightId{0};
+	std::array<dbc::uChar, defCHA_INIT_ITEM_NUM + 1> _itemFall{};
+};
+
+class CFightScratchScope final
+{
+public:
+	CFightScratchScope();
+	~CFightScratchScope();
+
+	CFightScratchScope(const CFightScratchScope&) = delete;
+	CFightScratchScope& operator=(const CFightScratchScope&) = delete;
+
+private:
+	SFightScratchContext _context{};
+	SFightScratchContext* _previous{};
+};
+
+SFightScratchContext& GetFightScratchContext();
+Point GetFightScratchSkillPoint();
+void SetFightScratchSkillPoint(const Point& point);
+dbc::uChar GetFightScratchFightId();
+void SetFightScratchFightId(dbc::uChar fightId);
+void MarkFightScratchBeatBack();
+bool ConsumeFightScratchBeatBack();
+void ResetFightScratchItemFall();
+void SetFightScratchItemFallCount(dbc::uChar count);
+dbc::uChar GetFightScratchItemFallRawCount();
+bool SetFightScratchItemFallIndex(int pos, dbc::uChar itemId);
+dbc::uChar GetFightScratchItemFallRawIndex(int pos);
 
 struct SFightInit
 {
@@ -157,6 +194,7 @@ public:
 	// 	
 	void	SpawnResource( CCharacter *pCAtk, dbc::Long lSkillLv );
 	void	ItemCount(CCharacter *pAtk);
+	void	ItemCountCppFallback(CCharacter *pAtk);
 	void	ItemInstance(dbc::Char chType, SItemGrid *pGridContent, BOOL isTradable = 1, LONG expiration = 0);
 	bool	GetTrowItemPos(dbc::Long *plPosX, dbc::Long *plPosY);
 	bool	SkillExpend(dbc::Short sExecTime = 1);
@@ -274,6 +312,5 @@ private:
 };
 
 extern CTimeSkillMgr	g_CTimeSkillMgr;
-extern char	g_chItemFall[defCHA_INIT_ITEM_NUM + 1];
 
 #endif // FIGHTABLE_H

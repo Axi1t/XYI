@@ -128,6 +128,9 @@
     <ClInclude Include="..\src\LuaAPI.h">
       <Filter>Script System</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\LuaUserdataRegistry.h">
+      <Filter>Script System</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\Script.h">
       <Filter>Script System</Filter>
     </ClInclude>
@@ -299,6 +302,9 @@
       <Filter>Script System</Filter>
     </ClCompile>
     <ClCompile Include="..\src\LuaAPI.cpp">
+      <Filter>Script System</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\LuaUserdataRegistry.cpp">
       <Filter>Script System</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Script.cpp">

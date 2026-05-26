@@ -7,8 +7,10 @@
 #include "SubMap.h"
 #include "lua_gamectrl.h"
 #include "GameDB.h"
+#include <climits>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 
 using namespace std;
 //---------------------------------------------------------
@@ -17,6 +19,145 @@ mission::CStallSystem g_StallSystem;
 namespace mission
 {
 	#define MAX_STALL_MONEY 1000000000 // 1
+	static constexpr DWORD kMaxStallCharacterMoney = 2000000000UL;
+	static constexpr int kBarterPriceBase = 2000000000;
+	static constexpr int kBarterPriceScale = 100000;
+
+	static bool DecodeBarterPrice(DWORD encodedPrice, int& quantity, int& itemID, CItemRecord*& itemInfo)
+	{
+		if (encodedPrice <= kBarterPriceBase)
+		{
+			return false;
+		}
+		if (encodedPrice > 2147483647UL)
+		{
+			return false;
+		}
+
+		const int price = static_cast<int>(encodedPrice - kBarterPriceBase);
+		quantity = price / kBarterPriceScale;
+		itemID = price - (quantity * kBarterPriceScale);
+		itemInfo = GetItemRecordInfo(itemID);
+		if (!itemInfo || itemInfo->sType == 43 || !itemInfo->chIsTrade)
+		{
+			return false;
+		}
+
+		return quantity > 0 && quantity <= itemInfo->nPileMax;
+	}
+
+	static bool ReadStallMoney(CCharacter& character, DWORD& money, const char* context)
+	{
+		const Long rawMoney = character.getAttr(ATTR_GD);
+		if (rawMoney < 0 || static_cast<unsigned long long>(rawMoney) > kMaxStallCharacterMoney)
+		{
+			ToLogService("store", LogLevel::Error, "{} invalid money valuecharacter{}money{}",
+				context ? context : "stall", character.GetName(), rawMoney);
+			return false;
+		}
+
+		money = static_cast<DWORD>(rawMoney);
+		return true;
+	}
+
+	static bool AddStallMoney(DWORD currentMoney, DWORD deltaMoney, DWORD& resultMoney, const char* characterName)
+	{
+		const unsigned long long total = static_cast<unsigned long long>(currentMoney) + static_cast<unsigned long long>(deltaMoney);
+		if (total > kMaxStallCharacterMoney)
+		{
+			ToLogService("store", LogLevel::Error, "stall money cap exceededcharacter{}current{}delta{}total{}",
+				characterName ? characterName : "", currentMoney, deltaMoney, total);
+			return false;
+		}
+
+		resultMoney = static_cast<DWORD>(total);
+		return true;
+	}
+
+	class StallCommandLockPair
+	{
+	public:
+		StallCommandLockPair(CPlayer* buyer, CPlayer* seller)
+		{
+			if (!buyer || !seller)
+				return;
+
+			m_BuyerLock = std::unique_lock<std::recursive_mutex>(buyer->GetCommandMutex(), std::try_to_lock);
+			if (!m_BuyerLock.owns_lock())
+				return;
+			if (buyer == seller)
+			{
+				m_Locked = true;
+				return;
+			}
+
+			m_SellerLock = std::unique_lock<std::recursive_mutex>(seller->GetCommandMutex(), std::try_to_lock);
+			if (!m_SellerLock.owns_lock())
+				return;
+			m_Locked = true;
+		}
+
+		bool Locked() const { return m_Locked; }
+
+	private:
+		std::unique_lock<std::recursive_mutex> m_BuyerLock;
+		std::unique_lock<std::recursive_mutex> m_SellerLock;
+		bool m_Locked = false;
+	};
+
+	static Short StageKitbagMove(CCharacter* pTargetCha, CKitbag& srcBag, Short sSrcGridID, Short sSrcNum,
+		CKitbag& tarBag, Short sTarGridID, Short sExpectedItemID, SItemGrid* pMovedItem = nullptr)
+	{
+		if (sSrcNum <= 0)
+			return enumKBACT_ERROR_POPNUM;
+
+		SItemGrid movedItem;
+		movedItem.sNum = sSrcNum;
+		Short sOpRet = srcBag.Pop(&movedItem, sSrcGridID);
+		if (sOpRet != enumKBACT_SUCCESS)
+			return sOpRet;
+		if (sExpectedItemID > 0 && movedItem.sID != sExpectedItemID)
+			return enumKBACT_ERROR_PUSHITEMID;
+
+		if (pMovedItem)
+			*pMovedItem = movedItem;
+
+		if (pTargetCha)
+			pTargetCha->CheckItemValid(&movedItem);
+
+		Short sPushPos = sTarGridID;
+		sOpRet = tarBag.Push(&movedItem, sPushPos);
+		if (sOpRet != enumKBACT_SUCCESS)
+			return sOpRet;
+		if (movedItem.sNum != 0)
+			return enumKBACT_ERROR_FULL;
+
+		return enumKBACT_SUCCESS;
+	}
+
+	static bool PersistStallAssetsTransaction(CCharacter& buyer, CCharacter& seller, DWORD transferredBoatID = 0, DWORD transferredBoatOwnerID = 0)
+	{
+		if (!game_db.BeginTran())
+			return false;
+
+		bool saved = seller.SaveAssets() && buyer.SaveAssets();
+		if (saved && transferredBoatID != 0)
+			saved = game_db.SaveBoatTempData(transferredBoatID, transferredBoatOwnerID, 0) != FALSE;
+
+		if (!saved)
+		{
+			game_db.RollBack();
+			return false;
+		}
+
+		if (!game_db.CommitTran())
+		{
+			game_db.RollBack();
+			return false;
+		}
+
+		return true;
+	}
 
 	static void CopyStallText(char* dest, size_t destSize, const char* src, const char* context)
 	{
@@ -138,10 +279,11 @@ namespace mission
 			return;
 		}
 
-		CStallData* pData = g_pGameApp->m_StallDataHeap.Get();
-		if (!pData)
+		if (msg.num <= 0 || msg.num > byStallNum || msg.num > ROLE_MAXNUM_STALL_GOODS ||
+			msg.items.size() < static_cast<size_t>(msg.num))
 		{
-			staller.SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00009) );
+			staller.SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00014), staller.GetName(), static_cast<int>(msg.num) );
+			ToLogService("store", LogLevel::Error, "start to stallcharacter{}submit goods data over range[{}]", staller.GetName(), msg.num );
 			return;
 		}
 
@@ -177,11 +319,12 @@ namespace mission
 		CCharacter	*pCTempCha = NULL;
 		Long	lRangeB[] = {x, y, 0};
 		Long	lRangeE[] = {enumRANGE_TYPE_CIRCLE, r};
-		pMap->BeginSearchInRange(lRangeB, lRangeE);
+		SubMap::RangeSearchContext rangeContext;
+		pMap->BeginSearchInRange(rangeContext, lRangeB, lRangeE);
 
 
 		 /*
-		while (pCTempCha = pMap->GetNextCharacterInRange())
+		while (pCTempCha = pMap->GetNextCharacterInRange(rangeContext))
 		{
 			if(pCTempCha->IsNpc())
 			{
@@ -215,7 +358,7 @@ namespace mission
 		lRangeB[2] = 0;
 		pCTempCha = NULL;
 		*/
-		while (pCTempCha = pMap->GetNextCharacterInRange())
+		while (pCTempCha = pMap->GetNextCharacterInRange(rangeContext))
 		{
 			if (pCTempCha->IsNpc())
 			{
@@ -231,6 +374,13 @@ namespace mission
 					return;
 				}
 			}
+		}
+
+		CStallData* pData = g_pGameApp->m_StallDataHeap.Get();
+		if (!pData)
+		{
+			staller.SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00009) );
+			return;
 		}
 
 
@@ -262,25 +412,33 @@ namespace mission
 		for( BYTE i = 0;i < pData->m_byNum; i++ )
 		{
 
+			if (msg.items[i].grid < 0 || msg.items[i].grid > 255 ||
+				msg.items[i].index < 0 || msg.items[i].index > 255 ||
+				msg.items[i].count < 0 || msg.items[i].count > 255 ||
+				msg.items[i].money < 0 || static_cast<unsigned long long>(msg.items[i].money) > 0xFFFFFFFFULL)
+			{
+				pData->Free();
+				staller.SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00014), staller.GetName(), pData->m_byNum );
+				ToLogService("store", LogLevel::Error, "start to stallcharacter{}submit invalid raw goods data", staller.GetName());
+				return;
+			}
+
 			int grid = static_cast<short>(msg.items[i].grid);
-			int gold = static_cast<int>(msg.items[i].money);
+			DWORD gold = static_cast<DWORD>(msg.items[i].money);
 			int count = static_cast<BYTE>(msg.items[i].count);
 			int index = static_cast<short>(msg.items[i].index);
 
 			//validation for item stall.
-			if (gold > 2000000000){
-				int price = gold - 2000000000;
-				int num = price / 100000;
-				int ID = price - (num * 100000);
-
-				CItemRecord* pInfo = GetItemRecordInfo(ID);
-
-				if (!pInfo || pInfo->sType == 43 || !pInfo->chIsTrade){
-					//if is invalid, just dont show item rather thanclosing the stall.
-					continue;
-				}
-				else if(pInfo->nPileMax < num){
-					num = pInfo->nPileMax;
+			if (gold > kBarterPriceBase){
+				int barterQuantity = 0;
+				int barterItemID = 0;
+				CItemRecord* pInfo = nullptr;
+				if (!DecodeBarterPrice(gold, barterQuantity, barterItemID, pInfo))
+				{
+					pData->Free();
+					staller.SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00017) );
+					ToLogService("store", LogLevel::Error, "start to stallcharacter{}submit invalid barter price[{}]", staller.GetName(), gold);
+					return;
 				}
 			}
 
@@ -308,7 +466,7 @@ namespace mission
 				return;
 			}
 
-			// 
+			//
 			if( staller.m_CKitbag.HasItem( pData->m_Goods[i].byIndex ) )
 			{
 				pData->m_Goods[i].sItemID = staller.m_CKitbag.GetID( pData->m_Goods[i].byIndex );
@@ -369,7 +527,7 @@ namespace mission
 				return;
 			}
 
-			// 
+			//
 			for( BYTE j = 0; j < i + 1; j++ )
 			{
 				if( i == j ) continue;
@@ -467,8 +625,14 @@ return;
 			return;
 		}
 
+		SubMap* pMap = character.GetSubMap();
+		if (!pMap)
+		{
+			return;
+		}
+
 		DWORD dwCharID = static_cast<DWORD>(msg.charId);
-		CCharacter* pStaller = character.GetSubMap()->FindCharacter(dwCharID, character.GetShape().centre);
+		CCharacter* pStaller = pMap->FindCharacter(dwCharID, character.GetShape().centre);
 		if (!pStaller)
 		{
 			return;
@@ -490,7 +654,7 @@ return;
 		struct StallResult {
 			const char* name;
 			const char* stallName;
-			char location[16];
+			char location[32];
 			DWORD count;
 			DWORD cost;
 		};
@@ -498,6 +662,10 @@ return;
 
 		CCharacter * pCha;
 		SubMap* map = ply.GetSubMap();
+		if (!map)
+		{
+			return;
+		}
 		map->BeginGetPlyCha();
 		while ((pCha = map->GetNextPlyCha())){
 			if (results.size() >= 255){
@@ -538,6 +706,12 @@ return;
 
 	void CStallSystem::BuyGoods( CCharacter& character, const net::msg::CmStallBuyMessage& msg )
 	{
+		CPlayer* pBuyerPlayer = character.GetPlayer();
+		if (!pBuyerPlayer || !pBuyerPlayer->IsValid())
+		{
+			return;
+		}
+
 		if( character.m_CKitbag.IsPwdLocked())
 		{
 			//character.SystemNotice( "," );
@@ -567,7 +741,7 @@ return;
 			return;
 		}
 
-		if( character.GetPlayer()->IsLuanchOut() )
+		if( pBuyerPlayer->IsLuanchOut() )
 		{
 			//character.SystemNotice( "" );
 			character.SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00030) );
@@ -581,9 +755,36 @@ return;
 			return;
 		}
 
+		SubMap* pMap = character.GetSubMap();
+		if (!pMap)
+		{
+			return;
+		}
+
 		DWORD dwCharID = static_cast<DWORD>(msg.charId);
-		CCharacter* pStaller = character.GetSubMap()->FindCharacter( dwCharID, character.GetShape().centre );
+		CCharacter* pStaller = pMap->FindCharacter( dwCharID, character.GetShape().centre );
 		if( !pStaller || !pStaller->GetStallData() )
+		{
+			return;
+		}
+		if (pStaller == &character)
+		{
+			return;
+		}
+
+		CPlayer* pSellerPlayer = pStaller->GetPlayer();
+		if (!pSellerPlayer || !pSellerPlayer->IsValid())
+		{
+			return;
+		}
+
+		StallCommandLockPair commandLocks(pBuyerPlayer, pSellerPlayer);
+		if (!commandLocks.Locked())
+		{
+			return;
+		}
+
+		if (!pBuyerPlayer->IsValid() || !pSellerPlayer->IsValid() || pStaller->GetPlayer() != pSellerPlayer || !pStaller->GetStallData())
 		{
 			return;
 		}
@@ -617,95 +818,112 @@ return;
 		{
 			byCount = pData->m_Goods[byIndex].byCount;
 		}
+		if (byCount == 0)
+		{
+			return;
+		}
 
-		if (pData->m_Goods[byIndex].dwMoney > 2000000000){
-			int price = pData->m_Goods[byIndex].dwMoney-2000000000;
-			int quantity = price / 100000;
-			int itemID = price - (quantity * 100000);
-			//consider changing this to check a given slot?
-			CItemRecord* pInfo = GetItemRecordInfo(itemID);
-			if (pInfo){
-				if (!pInfo->chIsTrade || pInfo->sType == 43){
-					character.SystemNotice("Invalid Item.");
-					return;
-				}
-				//check if char has item.
-				SItemGrid	*pSItem = 0;
-				int slot = static_cast<dbc::Char>(msg.gridId);
-				pSItem = character.GetItem2(2, slot);
-				if (!pSItem->GetInstAttr(ITEMATTR_TRADABLE)) {
-					character.SystemNotice("Item is untradable!");
-					return;
-				}
-
-				CKitbag& Bag = pStaller->m_CKitbag;
-				Bag.UnLock();
-				bool traded = false;
-				for (int i = 0; i < byCount; i++){
-					if (pSItem && pSItem->sNum >= quantity && pSItem->sID == itemID){
-						//check if seller has inv space
-						//check if char has inv space
-						if (character.m_CKitbag.GetCapacity() - character.m_CKitbag.GetUseGridNum() < 1){
-							character.SystemNotice("Your inventory is full.");
-							Bag.Lock();
-							return;
-						}
-						else if (Bag.GetCapacity() - Bag.GetUseGridNum() < 1){
-							character.SystemNotice("The sellers inventory is full.");
-							Bag.Lock();
-							return;
-						}
-						else{
-							Short sPushPos = defKITBAG_DEFPUSH_POS;
-							//give seller item
-							SItemGrid Grid;
-							Grid.sNum = quantity;
-							Grid.sID = itemID;
-
-							Bag.UnLock();
-							if (character.KbPopItem(true, false, &Grid, slot) != enumKBACT_SUCCESS){
-								Bag.Lock();
-								return;
-							}
-							Short sPushRet = pStaller->KbPushItem(true, false, &Grid, sPushPos);
-							//give char item
-							SItemGrid Grid2;
-							Grid2.sNum = 1;
-							Grid2.sID = pData->m_Goods[byIndex].sItemID;
-
-							Bag.UnLock();
-							if (pStaller->KbPopItem(true, false, &Grid2, pData->m_Goods[byIndex].byIndex) != enumKBACT_SUCCESS){
-								Bag.Lock();
-								return;
-							}
-							Short sPushRet2 = character.KbPushItem(true, false, &Grid2, sPushPos);
-							pData->m_Goods[byIndex].byCount -= 1;
-
-							character.SynAttr(enumATTRSYN_TRADE);
-							character.SyncBoatAttr(enumATTRSYN_TRADE);
-							character.SynKitbagNew(enumSYN_KITBAG_TRADE);
-							pStaller->SynAttr(enumATTRSYN_TRADE);
-							pStaller->SyncBoatAttr(enumATTRSYN_TRADE);
-							pStaller->SynKitbagNew(enumSYN_KITBAG_TRADE);
-							DelGoods(*pStaller, pData->m_Goods[byIndex].byGrid, 1);
-							pStaller->RefreshNeedItem(Grid2.sID);
-							character.RefreshNeedItem(Grid2.sID);
-
-							traded = true;
-
-						}
-					}
-					else{
-						if (!traded){
-							character.SystemNotice("Please drag over the item you are using to trade.");
-						}
-						Bag.Lock();
-						return;
-					}
-				}
-				Bag.Lock();
+		if (pData->m_Goods[byIndex].dwMoney > kBarterPriceBase){
+			int quantity = 0;
+			int itemID = 0;
+			CItemRecord* pInfo = nullptr;
+			if (!DecodeBarterPrice(pData->m_Goods[byIndex].dwMoney, quantity, itemID, pInfo))
+			{
+				character.SystemNotice("Invalid Item.");
+				return;
 			}
-			
+			if (itemID <= 0 || itemID > SHRT_MAX)
+			{
+				character.SystemNotice("Invalid Item.");
+				return;
+			}
+			if (!pInfo->chIsTrade || pInfo->sType == 43){
+				character.SystemNotice("Invalid Item.");
+				return;
+			}
+
+			if (msg.gridId < 0 || msg.gridId >= character.m_CKitbag.GetCapacity())
+			{
+				character.SystemNotice("Please drag over the item you are using to trade.");
+				return;
+			}
+			Short paymentSlot = static_cast<Short>(msg.gridId);
+			SItemGrid* pSItem = character.GetItem2(2, paymentSlot);
+			const int totalPayment = quantity * static_cast<int>(byCount);
+			if (!pSItem || pSItem->sID != itemID || pSItem->sNum < totalPayment)
+			{
+				character.SystemNotice("Please drag over the item you are using to trade.");
+				return;
+			}
+			if (!pSItem->GetInstAttr(ITEMATTR_TRADABLE)) {
+				character.SystemNotice("Item is untradable!");
+				return;
+			}
+
+			CKitbag originalBuyerBag = character.m_CKitbag;
+			CKitbag originalSellerBag = pStaller->m_CKitbag;
+			CKitbag stagedBuyerBag = originalBuyerBag;
+			CKitbag stagedSellerBag = originalSellerBag;
+			stagedSellerBag.UnLock();
+			stagedBuyerBag.SetChangeFlag(false);
+			stagedSellerBag.SetChangeFlag(false);
+
+			SItemGrid lastSellerItem;
+			for (int i = 0; i < byCount; i++)
+			{
+				Short sStageRet = StageKitbagMove(&character, stagedSellerBag,
+					pData->m_Goods[byIndex].byIndex, 1, stagedBuyerBag, defKITBAG_DEFPUSH_POS,
+					pData->m_Goods[byIndex].sItemID, &lastSellerItem);
+				if (sStageRet != enumKBACT_SUCCESS)
+				{
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00044), pStaller->GetName(), pData->m_Goods[byIndex].byIndex);
+					ToLogService("store", LogLevel::Error, "stall barter staging failed: seller item move rejected. seller={}, buyer={}, item_id={}, count={}, ret={}",
+						pStaller->GetName(), character.GetName(), pData->m_Goods[byIndex].sItemID, static_cast<int>(byCount), static_cast<int>(sStageRet));
+					return;
+				}
+
+				SItemGrid movedPayment;
+				sStageRet = StageKitbagMove(pStaller, stagedBuyerBag,
+					paymentSlot, static_cast<Short>(quantity), stagedSellerBag, defKITBAG_DEFPUSH_POS,
+					static_cast<Short>(itemID), &movedPayment);
+				if (sStageRet != enumKBACT_SUCCESS)
+				{
+					if (sStageRet == enumKBACT_ERROR_FULL)
+						character.SystemNotice("The sellers inventory is full.");
+					else
+						character.SystemNotice("Please drag over the item you are using to trade.");
+					ToLogService("store", LogLevel::Error, "stall barter staging failed: buyer payment move rejected. seller={}, buyer={}, payment_item_id={}, quantity={}, count={}, ret={}",
+						pStaller->GetName(), character.GetName(), itemID, quantity, static_cast<int>(byCount), static_cast<int>(sStageRet));
+					return;
+				}
+			}
+
+			stagedSellerBag.Lock();
+			character.m_CKitbag = stagedBuyerBag;
+			pStaller->m_CKitbag = stagedSellerBag;
+
+			if (!PersistStallAssetsTransaction(character, *pStaller))
+			{
+				character.m_CKitbag = originalBuyerBag;
+				pStaller->m_CKitbag = originalSellerBag;
+				character.SynKitbagNew(enumSYN_KITBAG_TRADE);
+				pStaller->SynKitbagNew(enumSYN_KITBAG_TRADE);
+				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00045));
+				ToLogService("store", LogLevel::Error, "stall barter persistence failed; memory rolled back. seller={}, buyer={}, item_id={}, payment_item_id={}, count={}",
+					pStaller->GetName(), character.GetName(), pData->m_Goods[byIndex].sItemID, itemID, static_cast<int>(byCount));
+				return;
+			}
+
+			pData->m_Goods[byIndex].byCount -= byCount;
+			character.SynAttr(enumATTRSYN_TRADE);
+			character.SyncBoatAttr(enumATTRSYN_TRADE);
+			character.SynKitbagNew(enumSYN_KITBAG_TRADE);
+			pStaller->SynAttr(enumATTRSYN_TRADE);
+			pStaller->SyncBoatAttr(enumATTRSYN_TRADE);
+			pStaller->SynKitbagNew(enumSYN_KITBAG_TRADE);
+			DelGoods(*pStaller, pData->m_Goods[byIndex].byGrid, byCount);
+			pStaller->RefreshNeedItem(lastSellerItem.sID);
+			character.RefreshNeedItem(lastSellerItem.sID);
 		}
 		else{
 
@@ -718,7 +936,22 @@ return;
 				return;
 			}
 
-			if (pData->m_Goods[byIndex].dwMoney * byCount > (DWORD)character.getAttr(ATTR_GD))
+			DWORD buyerMoney = 0;
+			DWORD sellerMoney = 0;
+			if (!ReadStallMoney(character, buyerMoney, "stall buy buyer") ||
+				!ReadStallMoney(*pStaller, sellerMoney, "stall buy seller"))
+			{
+				return;
+			}
+			const DWORD totalPrice = static_cast<DWORD>(n64Temp);
+			DWORD sellerMoneyAfter = 0;
+			if (!AddStallMoney(sellerMoney, totalPrice, sellerMoneyAfter, pStaller->GetName()))
+			{
+				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00036));
+				return;
+			}
+
+			if (totalPrice > buyerMoney)
 			{
 				//character.SystemNotice( "" );
 				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00037));
@@ -770,108 +1003,132 @@ return;
 				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00042));
 				return;
 			}
-
-			SItemGrid Grid;
-			Grid.sNum = byCount;
-			Grid.sID = pData->m_Goods[byIndex].sItemID;
-			Short sPushPos = defKITBAG_DEFPUSH_POS;
-			if (character.m_CKitbag.CanPush(&Grid, sPushPos) != enumKBACT_SUCCESS)
+			if (pItem->sType == enumItemTypeBoat && byCount != 1)
 			{
-				//character.SystemNotice( "!" );
-				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00043));
+				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00042));
 				return;
 			}
-			Grid.sNum = byCount;
+
+			CCharacter* pBoat = NULL;
+			if (pItem->sType == enumItemTypeBoat)
+			{
+				const DWORD dwBoatID = static_cast<DWORD>(Bag.GetDBParam(enumITEMDBP_INST_ID, pData->m_Goods[byIndex].byIndex));
+				pBoat = pStaller->GetPlayer()->GetBoat(dwBoatID);
+				if (!pBoat)
+				{
+					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00046), dwBoatID);
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00046), dwBoatID);
+					ToLogService("store", LogLevel::Error, "Stall:it cannot find boat information that captain confirm in tradeID[0x{:X}]", dwBoatID);
+					return;
+				}
+
+				if (!game_db.SaveBoat(*pBoat, enumSAVE_TYPE_OFFLINE))
+				{
+					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00049), pBoat->GetName(), dwBoatID);
+					ToLogService("store", LogLevel::Error, "BuyGoods:boat data save failedboat{}ID[0x{:X}]", pBoat->GetName(), dwBoatID);
+					return;
+				}
+			}
+
+			CKitbag originalBuyerBag = character.m_CKitbag;
+			CKitbag originalSellerBag = pStaller->m_CKitbag;
+			const Long originalBuyerMoney = character.getAttr(ATTR_GD);
+			const Long originalSellerMoney = pStaller->getAttr(ATTR_GD);
+			auto restoreStallState = [&]() {
+				character.m_CKitbag = originalBuyerBag;
+				pStaller->m_CKitbag = originalSellerBag;
+				character.setAttr(ATTR_GD, originalBuyerMoney);
+				pStaller->setAttr(ATTR_GD, originalSellerMoney);
+			};
+
+			CKitbag stagedBuyerBag = originalBuyerBag;
+			CKitbag stagedSellerBag = originalSellerBag;
+			stagedSellerBag.UnLock();
+			stagedBuyerBag.SetChangeFlag(false);
+			stagedSellerBag.SetChangeFlag(false);
+
+			SItemGrid movedSellerItem;
+			Short sStageRet = StageKitbagMove(&character, stagedSellerBag,
+				pData->m_Goods[byIndex].byIndex, byCount, stagedBuyerBag, defKITBAG_DEFPUSH_POS,
+				pData->m_Goods[byIndex].sItemID, &movedSellerItem);
+			if (sStageRet != enumKBACT_SUCCESS)
+			{
+				if (sStageRet == enumKBACT_ERROR_FULL)
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00043));
+				else
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00044), pStaller->GetName(), pData->m_Goods[byIndex].byIndex);
+				ToLogService("store", LogLevel::Error, "stall gold staging failed. seller={}, buyer={}, item_id={}, count={}, ret={}",
+					pStaller->GetName(), character.GetName(), pData->m_Goods[byIndex].sItemID, static_cast<int>(byCount), static_cast<int>(sStageRet));
+				return;
+			}
 
 			pStaller->m_CChaAttr.ResetChangeFlag();
 			pStaller->SetBoatAttrChangeFlag(false);
 			character.m_CChaAttr.ResetChangeFlag();
 			character.SetBoatAttrChangeFlag(false);
 
-			Bag.UnLock();
-			pStaller->m_CKitbag.SetChangeFlag(false);
-			character.m_CKitbag.SetChangeFlag(false);
-
-			if (pStaller->KbPopItem(true, false, &Grid, pData->m_Goods[byIndex].byIndex) != enumKBACT_SUCCESS)
-			{
-				Bag.Lock();
-				/*character.SystemNotice( "%sID[%d]", pStaller->GetName(), pData->m_Goods[byIndex].byIndex );
-				ToLogService("common", "{}ID[{}]", pStaller->GetName(), pData->m_Goods[byIndex].byIndex);*/
-				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00044), pStaller->GetName(), pData->m_Goods[byIndex].byIndex);
-				ToLogService("store", LogLevel::Error, "goods of stall trade fail that get from charcters%bagID[{}]", pStaller->GetName(), pData->m_Goods[byIndex].byIndex);
-				return;
-			}
-
-			Short sPushRet = character.KbPushItem(true, false, &Grid, sPushPos);
-			if (sPushRet != enumKBACT_SUCCESS)
-			{
-				Bag.Lock();
-				/*character.SystemNotice( "" );
-				ToLogService("common", "ID[{}]", pData->m_Goods[byIndex].sItemID);*/
-				character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00045));
-				ToLogService("store", LogLevel::Error, "inside error:the res that you bought failed to put in bagID[{}]", pData->m_Goods[byIndex].sItemID);
-				return;
-			}
-
-			// 
-			pData->m_Goods[byIndex].byCount -= byCount;
+			stagedSellerBag.Lock();
+			character.m_CKitbag = stagedBuyerBag;
+			pStaller->m_CKitbag = stagedSellerBag;
+			character.setAttr(ATTR_GD, buyerMoney - totalPrice);
+			pStaller->setAttr(ATTR_GD, sellerMoneyAfter);
 
 			char szLog[128] = "";
 			char szNotice[255] = "";
+			DWORD transferredBoatID = 0;
+			bool boatTransferred = false;
 
 			if (pItem->sType == enumItemTypeBoat)
 			{
-				CCharacter* pBoat = pStaller->GetPlayer()->GetBoat((DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-				if (!pBoat)
-				{
-					/*pStaller->SystemNotice( "ID[0x%X]", (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
-					character.SystemNotice( "ID[0x%X]", (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
-					ToLogService("common", "ID[0x{:X}]", (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ));
-					// sprintf( szLog, "%sID[0x%X]", character.GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) ); */
-					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00046), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00046), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					ToLogService("store", LogLevel::Error, "Stall:it cannot find boat information that captain confirm in tradeID[0x{:X}]", (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, RES_STRING(GM_CHARSTALL_CPP_00047), character.GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID)) < 0) szLog[0] = '\0';
-				}
-				else
-				{
-					if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, RES_STRING(GM_CHARSTALL_CPP_00048), pBoat->GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID)) < 0) szLog[0] = '\0';
-				}
+				transferredBoatID = static_cast<DWORD>(movedSellerItem.GetDBParam(enumITEMDBP_INST_ID));
+				if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, RES_STRING(GM_CHARSTALL_CPP_00048), pBoat->GetName(), transferredBoatID) < 0) szLog[0] = '\0';
 
-				if (!game_db.SaveBoat(*pBoat, enumSAVE_TYPE_OFFLINE))
-				{
-					Bag.Lock();
-
-					/*pStaller->SystemNotice( "BuyGoods:%sID[0x%X]", pBoat->GetName(),
-						(DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
-						ToLogService("common", "BuyGoods:{}ID[0x{:X}]", pBoat->GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ));*/
-					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00049), pBoat->GetName(),
-						(DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					ToLogService("store", LogLevel::Error, "BuyGoods:boat data save failedboat{}ID[0x{:X}]", pBoat->GetName(),
-						(DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					return;
-				}
-
-				if (!pStaller->BoatClear((DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID)))
+				if (!pStaller->BoatTransferTo(character, transferredBoatID))
 				{
 					/*pStaller->SystemNotice( "%sID[0x%X]", pStaller->GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
 					character.SystemNotice( "%sID[0x%X]", pStaller->GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
 					ToLogService("common", "{}ID[0x{:X}]", pStaller->GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ));*/
-					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00050), pStaller->GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00050), pStaller->GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					ToLogService("store", LogLevel::Error, "stalldelete boat failed that charcter{}haveID[0x{:X}]", pStaller->GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
+					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00050), pStaller->GetName(), transferredBoatID);
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00050), pStaller->GetName(), transferredBoatID);
+					ToLogService("store", LogLevel::Error, "stall boat ownership transfer failed from {} to {} ID[0x{:X}]",
+						pStaller->GetName(), character.GetName(), transferredBoatID);
+					restoreStallState();
+					return;
 				}
+				boatTransferred = true;
 			}
 			else
 			{
 				if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, RES_STRING(GM_CHARSTALL_CPP_00051), pItem->szName.c_str()) < 0) szLog[0] = '\0';
 			}
-			Bag.Lock();
 
-			character.setAttr(ATTR_GD, character.getAttr(ATTR_GD) - pData->m_Goods[byIndex].dwMoney * byCount);
+			if (!PersistStallAssetsTransaction(character, *pStaller, transferredBoatID, pBuyerPlayer->GetDBChaId()))
+			{
+				if (boatTransferred)
+					character.BoatTransferTo(*pStaller, transferredBoatID);
+				restoreStallState();
+				character.SynKitbagNew(enumSYN_KITBAG_TRADE);
+				pStaller->SynKitbagNew(enumSYN_KITBAG_TRADE);
+				character.SynAttr(enumATTRSYN_TRADE);
+				pStaller->SynAttr(enumATTRSYN_TRADE);
+				if (transferredBoatID != 0)
+				{
+					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00053), character.GetName(), transferredBoatID);
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00053), character.GetName(), transferredBoatID);
+				}
+				else
+				{
+					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00045));
+				}
+				ToLogService("store", LogLevel::Error, "stall gold persistence failed; memory rolled back. seller={}, buyer={}, item_id={}, count={}, boat_id={}",
+					pStaller->GetName(), character.GetName(), pData->m_Goods[byIndex].sItemID, static_cast<int>(byCount), transferredBoatID);
+				return;
+			}
+
+			//
+			pData->m_Goods[byIndex].byCount -= byCount;
 			character.SynAttr(enumATTRSYN_TRADE);
 			character.SyncBoatAttr(enumATTRSYN_TRADE);
-			pStaller->setAttr(ATTR_GD, pStaller->getAttr(ATTR_GD) + (pData->m_Goods[byIndex].dwMoney * byCount));
 			/*pStaller->SystemNotice( "%s%d%s%d%d%d", character.GetName(), byCount, pItem->szName,
 				byCount * pData->m_Goods[byIndex].dwMoney, pData->m_Goods[byIndex].dwMoney, pStaller->getAttr( ATTR_GD ) );*/
 
@@ -879,12 +1136,12 @@ return;
 			param.setString(0, character.GetName());
 			param.setLong(1, byCount);
 			param.setString(2, pItem->szName.c_str());
-			param.setLong(3, pData->m_Goods[byIndex].dwMoney * byCount);
+			param.setLong(3, totalPrice);
 			param.setLong(4, pData->m_Goods[byIndex].dwMoney);
 			param.setLong(5, (long)pStaller->getAttr(ATTR_GD));
 
 			RES_FORMAT_STRING(GM_CHARSTALL_CPP_00052, param, szNotice);
-			
+
 
 
 			pStaller->SystemNotice(szNotice);
@@ -894,22 +1151,9 @@ return;
 			pStaller->SynKitbagNew(enumSYN_KITBAG_TRADE);
 			DelGoods(*pStaller, pData->m_Goods[byIndex].byGrid, byCount);
 
-			// 
-			pStaller->RefreshNeedItem(Grid.sID);
-			character.RefreshNeedItem(Grid.sID);
-
-			if (pItem->sType == enumItemTypeBoat)
-			{
-				if (!character.BoatAdd((DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID)))
-				{
-					/*pStaller->SystemNotice( "%sID[0xX]", character.GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
-					character.SystemNotice( "%sID[0xX]", character.GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ) );
-					ToLogService("common", "{}ID[0xX]", character.GetName(), (DWORD)Grid.GetDBParam( enumITEMDBP_INST_ID ));*/
-					pStaller->SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00053), character.GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					character.SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00053), character.GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-					ToLogService("store", LogLevel::Error, "stalladd boat failed that charcter{}boughtID[0xX]", character.GetName(), (DWORD)Grid.GetDBParam(enumITEMDBP_INST_ID));
-				}
-			}
+			//
+			pStaller->RefreshNeedItem(movedSellerItem.sID);
+			character.RefreshNeedItem(movedSellerItem.sID);
 
 			// The two parameters are different
 			param.setString(0, pStaller->GetName());
@@ -921,7 +1165,7 @@ return;
 
 			char szTemp[1024] = "";
 			if (_snprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, RES_STRING(GM_CHARSTALL_CPP_00055),
-				szLog, pData->m_Goods[byIndex].dwMoney, byCount, pData->m_Goods[byIndex].dwMoney * byCount,
+				szLog, pData->m_Goods[byIndex].dwMoney, byCount, totalPrice,
 				pStaller->getAttr(ATTR_GD), character.getAttr(ATTR_GD)) < 0) szTemp[0] = '\0';
 			ToLogService("trade", "[CHA_VENDOR] {} -> {} : {}", pStaller->GetName(), character.GetName(), szTemp);
 		}

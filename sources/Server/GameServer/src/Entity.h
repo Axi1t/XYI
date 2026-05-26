@@ -75,7 +75,7 @@ public:
 	void			SetAngle(short sAngle)		{m_sAngle = sAngle;}
 	const Circle	&GetTerritory() {return m_STerritory;}
 	void			SetTerritory(Circle &STerritory) {m_STerritory = STerritory;}
-	void			NotiChgToEyeshot(net::WPacket chginf, bool bIncludeOwn = true);
+	void			NotiChgToEyeshot(const net::WPacket& chginf, bool bIncludeOwn = true);
 	void			SetLogName(const char *szName) {strncpy_s(m_szLogName, sizeof(m_szLogName), szName ? szName : "", _TRUNCATE);}
 	const char*		GetLogName() { return m_szLogName; }
 	void			SetName(dbc::cChar *cszName) {strncpy_s(m_name, sizeof(m_name), cszName ? cszName : "", _TRUNCATE);}

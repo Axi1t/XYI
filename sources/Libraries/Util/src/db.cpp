@@ -11,13 +11,19 @@ using namespace std;
 
 const char g_cchLogUtilDb = 0;
 
-cfl_db::cfl_db() : _henv(SQL_NULL_HENV), _hdbc(SQL_NULL_HDBC), _rslist()
+cfl_db::cfl_db()
+	: _transaction_depth(0), _henv(SQL_NULL_HENV), _hdbc(SQL_NULL_HDBC), _rslist()
 {
     _connected = false;
     _dump_errinfo = false;
 	_connstr = "";
 
 	_rslist.clear();
+}
+
+std::recursive_mutex& cfl_db::connection_mutex()
+{
+	return _mutex;
 }
 
 cfl_db::~cfl_db()
@@ -253,8 +259,9 @@ bool cfl_db::_connect(string& errinfo)
 
 bool cfl_db::connect(const char* source, const char* userid, const char* passwd, string& err_info)
 {
-    if (_connected)
-    {
+	std::lock_guard<std::recursive_mutex> lock(_mutex);
+	if (_connected)
+	{
         err_info = "Already connected\n";
         return false;
     }
@@ -325,6 +332,7 @@ bool cfl_db::connect(const char* source, const char* userid, const char* passwd,
 bool cfl_db::connect(const char* servername, const char* database, const char* userid, const char* passwd,
                      string& err_info)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mutex);
     if (_connected)
     {
         err_info = "Already connected\n";
@@ -347,6 +355,7 @@ bool cfl_db::connect(const char* servername, const char* database, const char* u
 
 bool cfl_db::connect(const char* connstr, string& err_info)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mutex);
     if (_connected)
     {
         err_info = "Already connected\n";
@@ -359,6 +368,7 @@ bool cfl_db::connect(const char* connstr, string& err_info)
 
 void cfl_db::disconn()
 {
+	std::lock_guard<std::recursive_mutex> lock(_mutex);
     if (_connected)
     {
         SQLDisconnect(_hdbc);
@@ -373,6 +383,7 @@ void cfl_db::disconn()
 
 SQLRETURN cfl_db::exec_sql_direct(char const* sql, unsigned short timeout /* = 5 */)
 {
+	std::lock_guard<std::recursive_mutex> lock(_mutex);
 	if (!_connected) return SQL_ERROR;
 
 RECONNECT:
@@ -429,12 +440,32 @@ RECONNECT:
 bool cfl_db::begin_tran()
 {
 #if 1
-	if (!_connected) return false;
+	_mutex.lock();
+	if (!_connected)
+	{
+		_mutex.unlock();
+		return false;
+	}
+
+	const std::thread::id currentThread = std::this_thread::get_id();
+	if (_transaction_depth > 0 && _transaction_owner == currentThread)
+	{
+		++_transaction_depth;
+		return true;
+	}
 
 	SQLRETURN sqlret = SQLSetConnectAttr(_hdbc, SQL_ATTR_AUTOCOMMIT,
 										 (SQLPOINTER)SQL_AUTOCOMMIT_OFF,
                                          SQL_IS_POINTER);
-	return (DBFAIL(sqlret)) ? false : true;
+	if (DBFAIL(sqlret))
+	{
+		_mutex.unlock();
+		return false;
+	}
+
+	_transaction_owner = currentThread;
+	_transaction_depth = 1;
+	return true;
 #endif
 
     return true;
@@ -443,14 +474,31 @@ bool cfl_db::begin_tran()
 bool cfl_db::commit_tran()
 {
 #if 1
-	if (!_connected) return false;
+	std::unique_lock<std::recursive_mutex> lock(_mutex);
+	if (!_connected || _transaction_depth == 0 || _transaction_owner != std::this_thread::get_id())
+	{
+		return false;
+	}
 
-	SQLEndTran(SQL_HANDLE_DBC, _hdbc, SQL_COMMIT);
+	if (_transaction_depth > 1)
+	{
+		--_transaction_depth;
+		lock.unlock();
+		_mutex.unlock();
+		return true;
+	}
+
+	SQLRETURN tranRet = SQLEndTran(SQL_HANDLE_DBC, _hdbc, SQL_COMMIT);
 
 	SQLRETURN sqlret = SQLSetConnectAttr(_hdbc, SQL_ATTR_AUTOCOMMIT,
 										 (SQLPOINTER)SQL_AUTOCOMMIT_ON,
                                          SQL_IS_POINTER);
-	return (DBFAIL(sqlret)) ? false : true;
+	const bool ok = !DBFAIL(tranRet) && !DBFAIL(sqlret);
+	_transaction_owner = std::thread::id();
+	_transaction_depth = 0;
+	lock.unlock();
+	_mutex.unlock();
+	return ok;
 #endif
 
     return true;
@@ -459,14 +507,27 @@ bool cfl_db::commit_tran()
 bool cfl_db::rollback()
 {
 #if 1
-	if (!_connected) return false;
+	std::unique_lock<std::recursive_mutex> lock(_mutex);
+	if (!_connected || _transaction_depth == 0 || _transaction_owner != std::this_thread::get_id())
+	{
+		return false;
+	}
 
-	SQLEndTran(SQL_HANDLE_DBC, _hdbc, SQL_ROLLBACK);
+	SQLRETURN tranRet = SQLEndTran(SQL_HANDLE_DBC, _hdbc, SQL_ROLLBACK);
 
 	SQLRETURN sqlret = SQLSetConnectAttr(_hdbc, SQL_ATTR_AUTOCOMMIT,
 										 (SQLPOINTER)SQL_AUTOCOMMIT_ON,
 										 SQL_IS_POINTER);
-	return (DBFAIL(sqlret)) ? false : true;
+	const bool ok = !DBFAIL(tranRet) && !DBFAIL(sqlret);
+	const unsigned int lockDepth = _transaction_depth;
+	_transaction_owner = std::thread::id();
+	_transaction_depth = 0;
+	lock.unlock();
+	for (unsigned int i = 0; i < lockDepth; ++i)
+	{
+		_mutex.unlock();
+	}
+	return ok;
 #endif
 
     return true;
@@ -570,6 +631,7 @@ int cfl_rs::get_identity()
 // Add bynlark.li 20080808 begin
 bool cfl_rs::_get_bin_field(char* field_text, int& len, char* param, char* filter, int* affect_rows)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
     bool ret = false;
     char sql[SQL_MAXLEN];
     int i = 0;
@@ -725,6 +787,7 @@ RECONNECT:
 bool cfl_rs::_get_row(string field_text[], int field_max_cnt, const char* param,
                       const char* filter, int* affect_rows /* = NULL */)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
     bool ret = false;
     char sql[SQL_MAXLEN];
     int i = 0;
@@ -886,6 +949,7 @@ RECONNECT:
 bool cfl_rs::_get_row3(string field_text[], int field_max_cnt, const char* param,
                        const char* filter, int* affect_rows /* = NULL */)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
     bool ret = false;
     char sql[SQL_MAXLEN];
     int i = 0;
@@ -1052,6 +1116,7 @@ RECONNECT:
 bool cfl_rs::_get_rowOderby(string field_text[], int field_max_cnt, const char* param,
 					const char* filter, int* affect_rows/* = NULL*/)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
     bool ret = false;
     char sql[SQL_MAXLEN];
     int i = 0;
@@ -1217,6 +1282,7 @@ RECONNECT:
 
 SQLRETURN cfl_rs::exec_sql_direct(char const* sql, unsigned short timeout /* = 5 */)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
 RECONNECT:
 
 	SQLRETURN sqlret;
@@ -1274,6 +1340,7 @@ RECONNECT:
 
 SQLRETURN cfl_rs::exec_sql(char const* sql, char const* pdata, int len, unsigned short timeout /* = 30 */)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
 RECONNECT:
 
     SQLRETURN sqlret;
@@ -1354,6 +1421,7 @@ RECONNECT:
 // Add by lark.li 20080808 begin
 SQLRETURN cfl_rs::exec_param_sql(char const* sql, char const* pdata, int len, unsigned short timeout /* = 30 */)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
 RECONNECT:
 
     SQLRETURN sqlret;
@@ -1435,6 +1503,7 @@ RECONNECT:
 
 bool cfl_rs::getalldata(const char* sql, vector< vector< string > >& data, unsigned short timeout)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
 	bool ret;
 
     // 
@@ -1520,6 +1589,7 @@ bool cfl_rs::getalldata(const char* sql, vector< vector< string > >& data, unsig
 bool cfl_rs::get_page_data(char* tablename, char* param, int pagesize, int pageindex, char* filter, char* sort, int sorttype, int& totalpage, int& totalrecord,
 					  vector< vector< string > > &data, unsigned short timeout)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
 	bool ret;
 
     // 
@@ -1649,6 +1719,7 @@ bool cfl_rs::get_page_data(char* tablename, char* param, int pagesize, int pagei
 
 bool cfl_rs::get(char const* sql, char const* pdata, int len, unsigned short timeout /* = 30 */)
 {
+	std::lock_guard<std::recursive_mutex> dbLock(_db->connection_mutex());
 RECONNECT:
 
     bool ret = false;
@@ -2120,4 +2191,3 @@ bool friend_tbl::get_gm_dat(friend_dat* farray, int& array_num, bool* drop)
 
     return ret;
 }
-

@@ -10,11 +10,77 @@
 #include "GameAppNet.h"
 #include "CommFunc.h"
 #include "GameApp.h"
+#include <cstdint>
+#include <limits>
 
 _DBC_USING
 
 unsigned long	g_ulElapse;
 unsigned long	g_ulDist;
+
+namespace
+{
+	const uShort kMaxMovePingMs = 500;
+	const uint64_t kMaxAreaOverlapCells = 4096;
+	const uint64_t kMaxAreaOverlapCellsPerAxis = 256;
+
+	uShort ClampMovePing(uShort ping)
+	{
+		return ping > kMaxMovePingMs ? kMaxMovePingMs : ping;
+	}
+
+	uint64_t SquareDistance(const Point& a, const Point& b)
+	{
+		const int64_t dxSigned = static_cast<int64_t>(a.x) - static_cast<int64_t>(b.x);
+		const int64_t dySigned = static_cast<int64_t>(a.y) - static_cast<int64_t>(b.y);
+		const uint64_t dx = dxSigned < 0 ? static_cast<uint64_t>(-dxSigned) : static_cast<uint64_t>(dxSigned);
+		const uint64_t dy = dySigned < 0 ? static_cast<uint64_t>(-dySigned) : static_cast<uint64_t>(dySigned);
+		const uint64_t dx2 = dx * dx;
+		const uint64_t dy2 = dy * dy;
+		const uint64_t maxValue = (std::numeric_limits<uint64_t>::max)();
+		return maxValue - dx2 < dy2 ? maxValue : dx2 + dy2;
+	}
+
+	uint64_t SquareUnsigned(uint64_t value)
+	{
+		const uint64_t maxValue = (std::numeric_limits<uint64_t>::max)();
+		if (value != 0 && value > maxValue / value)
+			return maxValue;
+		return value * value;
+	}
+
+	bool ReadTerrainCellAttrChecked(SubMap* submap, int64_t unitX, int64_t unitY, uShort& attr)
+	{
+		if (!submap
+			|| unitX < (std::numeric_limits<Long>::min)()
+			|| unitX > (std::numeric_limits<Long>::max)()
+			|| unitY < (std::numeric_limits<Long>::min)()
+			|| unitY > (std::numeric_limits<Long>::max)())
+		{
+			return false;
+		}
+
+		attr = 0;
+		return submap->GetTerrainCellAttr(static_cast<Long>(unitX), static_cast<Long>(unitY), attr);
+	}
+
+	bool IsAreaScanTooLarge(int64_t unitSX, int64_t unitEX, int64_t unitSY, int64_t unitEY)
+	{
+		const uint64_t width = static_cast<uint64_t>(unitEX >= unitSX ? unitEX - unitSX : unitSX - unitEX) + 1;
+		const uint64_t height = static_cast<uint64_t>(unitEY >= unitSY ? unitEY - unitSY : unitSY - unitEY) + 1;
+		return width > kMaxAreaOverlapCellsPerAxis
+			|| height > kMaxAreaOverlapCellsPerAxis
+			|| (height != 0 && width > kMaxAreaOverlapCells / height);
+	}
+
+	bool AddNoticePoint(CMoveAble::SPointList& points, const Point& point)
+	{
+		if (points.sNum < 0 || points.sNum >= defMOVE_INFLEXION_NUM)
+			return false;
+		points.SList[points.sNum++] = point;
+		return true;
+	}
+}
 
 CMoveAble::CMoveAble()
 {
@@ -224,22 +290,40 @@ bool CMoveAble::AreaOverlap(long &xdist, long &ydist)
 {
 	if (!m_submap)
 		return false;
+	if (!m_pCChaRecord)
+	{
+		xdist = 0, ydist = 0;
+		return true;
+	}
 
-	uShort	usAreaAttr;
-	Short	sUnitSX, sUnitEX, sUnitSY, sUnitEY;
+	uShort	usAreaAttr = 0;
+	int64_t	sUnitSX, sUnitEX, sUnitSY, sUnitEY;
 	Short	sUnitWidth, sUnitHeight;
 	Point	SPos = GetPos();
 
-	m_submap->GetTerrainCellSize(&sUnitWidth, &sUnitHeight);
+	if (!m_submap->GetTerrainCellSize(&sUnitWidth, &sUnitHeight) || sUnitWidth <= 0 || sUnitHeight <= 0)
+	{
+		xdist = 0, ydist = 0;
+		return true;
+	}
 
-	sUnitSX = Short(SPos.x / sUnitWidth);
-	sUnitEX = Short((SPos.x + xdist) / sUnitWidth);
-	sUnitSY = Short(SPos.y / sUnitHeight);
-	sUnitEY = Short((SPos.y + ydist) / sUnitHeight);
+	sUnitSX = static_cast<int64_t>(SPos.x) / sUnitWidth;
+	sUnitEX = (static_cast<int64_t>(SPos.x) + xdist) / sUnitWidth;
+	sUnitSY = static_cast<int64_t>(SPos.y) / sUnitHeight;
+	sUnitEY = (static_cast<int64_t>(SPos.y) + ydist) / sUnitHeight;
+	if (IsAreaScanTooLarge(sUnitSX, sUnitEX, sUnitSY, sUnitEY))
+	{
+		xdist = 0, ydist = 0;
+		return true;
+	}
 
 	if (sUnitSX == sUnitEX && sUnitSY == sUnitEY)
 	{
-		m_submap->GetTerrainCellAttr(sUnitSX, sUnitSY, usAreaAttr);
+		if (!ReadTerrainCellAttrChecked(m_submap, sUnitSX, sUnitSY, usAreaAttr))
+		{
+			xdist = 0, ydist = 0;
+			return true;
+		}
 		if (!g_IsMoveAble((char)m_CChaAttr.GetAttr(ATTR_CHATYPE), m_pCChaRecord->chTerritory, usAreaAttr))
 		{
 			xdist = 0, ydist = 0;
@@ -253,15 +337,15 @@ bool CMoveAble::AreaOverlap(long &xdist, long &ydist)
 	// 
 	if (xdist == ydist)
 	{
-		Short	sModelX = Short(SPos.x % sUnitWidth);
-		Short	sModelY = Short(SPos.y % sUnitHeight);
+		int64_t	sModelX = static_cast<int64_t>(SPos.x) % sUnitWidth;
+		int64_t	sModelY = static_cast<int64_t>(SPos.y) % sUnitHeight;
 		if (sModelX == sModelY)
 			bIs45Dir = true;
 	}
 	else if (-1 * xdist == ydist)
 	{
-		Short	sModelX = Short(SPos.x % sUnitWidth);
-		Short	sModelY = Short(SPos.y % sUnitHeight);
+		int64_t	sModelX = static_cast<int64_t>(SPos.x) % sUnitWidth;
+		int64_t	sModelY = static_cast<int64_t>(SPos.y) % sUnitHeight;
 		if (sUnitWidth - sModelX == sModelY || sModelX == sUnitHeight - sModelY)
 			bIs45Dir = true;
 	}
@@ -275,10 +359,14 @@ bool CMoveAble::AreaOverlap(long &xdist, long &ydist)
 		if (sUnitSY > sUnitEY)
 			chYDir = -1;
 
-		Short	sLoop = (sUnitEX - sUnitSX) * chXDir;
-		for (Short i = 0; i <= sLoop; i++)
+		int64_t	sLoop = (sUnitEX - sUnitSX) * chXDir;
+		for (int64_t i = 0; i <= sLoop; i++)
 		{
-			m_submap->GetTerrainCellAttr(sUnitSX + i * chXDir, sUnitSY + i * chYDir, usAreaAttr);
+			if (!ReadTerrainCellAttrChecked(m_submap, sUnitSX + i * chXDir, sUnitSY + i * chYDir, usAreaAttr))
+			{
+				xdist = 0, ydist = 0;
+				return true;
+			}
 			if (!g_IsMoveAble((char)m_CChaAttr.GetAttr(ATTR_CHATYPE), m_pCChaRecord->chTerritory, usAreaAttr))
 			{
 				xdist = 0, ydist = 0;
@@ -290,25 +378,29 @@ bool CMoveAble::AreaOverlap(long &xdist, long &ydist)
 	{
 		if (sUnitSX > sUnitEX)
 		{
-			Short	sTemp = sUnitSX;
+			int64_t	sTemp = sUnitSX;
 			sUnitSX = sUnitEX;
 			sUnitEX = sTemp;
 		}
 		if (sUnitSY > sUnitEY)
 		{
-			Short	sTemp = sUnitSY;
+			int64_t	sTemp = sUnitSY;
 			sUnitSY = sUnitEY;
 			sUnitEY = sTemp;
 		}
 
 		float v0[2]; v0[0] = (float)SPos.x, v0[1] = (float)SPos.y;
-		float v1[2]; v1[0] = (float)(SPos.x + xdist), v1[1] = (float)(SPos.y + ydist);
+		float v1[2]; v1[0] = (float)(static_cast<int64_t>(SPos.x) + xdist), v1[1] = (float)(static_cast<int64_t>(SPos.y) + ydist);
 		float p1[2], p2[2], p3[2], p4[2];
-		for (Short x = sUnitSX; x <= sUnitEX; x++)
+		for (int64_t x = sUnitSX; x <= sUnitEX; x++)
 		{
-			for (Short y = sUnitSY; y <= sUnitEY; y++)
+			for (int64_t y = sUnitSY; y <= sUnitEY; y++)
 			{
-				m_submap->GetTerrainCellAttr(x, y, usAreaAttr);
+				if (!ReadTerrainCellAttrChecked(m_submap, x, y, usAreaAttr))
+				{
+					xdist = 0, ydist = 0;
+					return true;
+				}
 				if (!g_IsMoveAble((char)m_CChaAttr.GetAttr(ATTR_CHATYPE), m_pCChaRecord->chTerritory, usAreaAttr))
 				{
 					p1[0] = (float)(x * sUnitWidth), p1[1] = (float)(y * sUnitHeight);
@@ -344,6 +436,10 @@ bool CMoveAble::overlap(long &xdist, long &ydist)
 
 bool CMoveAble::DesireMoveBegin(SMoveInit *pSMoveInit)
 {
+	if (!pSMoveInit)
+	{
+		return false;
+	}
 	if (m_usHeartbeatFreq == 0)
 	{
 		if (IsCharacter()->IsPlayerCha())
@@ -353,22 +449,27 @@ bool CMoveAble::DesireMoveBegin(SMoveInit *pSMoveInit)
 	}
 
 	if (m_lSetPing >= 0)
-		pSMoveInit->usPing = (uShort)m_lSetPing;
+		pSMoveInit->usPing = ClampMovePing((uShort)m_lSetPing);
+	else
+		pSMoveInit->usPing = ClampMovePing(pSMoveInit->usPing);
 
+	if (pSMoveInit->SInflexionInfo.sNum < 0)
+		pSMoveInit->SInflexionInfo.sNum = 0;
 	if (pSMoveInit->SInflexionInfo.sNum > defMOVE_INFLEXION_NUM)
 		pSMoveInit->SInflexionInfo.sNum = defMOVE_INFLEXION_NUM;
 	uLong	ulNowTick = GetTickCount();
+	const Long lMoveReduElapsed = Long(ulNowTick - m_SMoveRedu.ulStartTick);
 
-	if (ulNowTick >= m_SMoveRedu.ulStartTick)
+	if (lMoveReduElapsed >= 0)
 	{
 		SetExistState(enumEXISTS_MOVING);
-		if (ulNowTick - m_SMoveRedu.ulStartTick >= m_SMoveRedu.ulLeftTime)
+		if (lMoveReduElapsed >= Long(m_SMoveRedu.ulLeftTime))
 		{
 			memcpy(&m_SMoveInit, pSMoveInit, sizeof(SMoveInit));
 			m_SMoveProc.chRequestState = 0;
 			m_SMoveProc.chLagMove = 0;
 			m_SMoveRedu.ulLeftTime = 0;
-			m_SMoveRedu.ulStartTick = 0xffffffff;
+			m_SMoveRedu.ulStartTick = ulNowTick;
 			BeginMove();
 		}
 		else
@@ -391,18 +492,41 @@ bool CMoveAble::DesireMoveBegin(SMoveInit *pSMoveInit)
 
 void CMoveAble::BeginMove(uLong ulElapse)
 {
+	if (m_SMoveInit.SInflexionInfo.sNum <= 0)
+	{
+		m_SMoveProc.chRequestState = 0;
+		m_SMoveProc.sState = enumMSTATE_ARRIVE;
+		m_SMoveProc.SNoticePoint.sNum = 2;
+		m_SMoveProc.SNoticePoint.SList[0] = m_SMoveProc.SNoticePoint.SList[1] = GetPos();
+		NotiSelfMov();
+		SubsequenceMove();
+		return;
+	}
+
 	if (GetPos() != m_SMoveInit.SInflexionInfo.SList[0]
 	&& IsCharacter()->IsRangePoint2(m_SMoveInit.SInflexionInfo.SList[0], 25 * 25 * 2)) // 
 	{
-		if (m_SMoveInit.SInflexionInfo.sNum < defMOVE_INFLEXION_NUM)
-		{
-			Short i = m_SMoveInit.SInflexionInfo.sNum;
-			for (; i > 0; i--) {
-				m_SMoveInit.SInflexionInfo.SList[i] = m_SMoveInit.SInflexionInfo.SList[i - 1];
-			}
-			m_SMoveInit.SInflexionInfo.SList[i] = GetPos();
+		Short i = m_SMoveInit.SInflexionInfo.sNum;
+		if (i >= defMOVE_INFLEXION_NUM)
+			i = defMOVE_INFLEXION_NUM - 1;
+		else
 			m_SMoveInit.SInflexionInfo.sNum += 1;
+
+		for (; i > 0; i--) {
+			m_SMoveInit.SInflexionInfo.SList[i] = m_SMoveInit.SInflexionInfo.SList[i - 1];
 		}
+		m_SMoveInit.SInflexionInfo.SList[0] = GetPos();
+	}
+
+	if (m_SMoveInit.SInflexionInfo.sNum < 2)
+	{
+		m_SMoveProc.chRequestState = 0;
+		m_SMoveProc.sState = enumMSTATE_ARRIVE;
+		m_SMoveProc.SNoticePoint.sNum = 2;
+		m_SMoveProc.SNoticePoint.SList[0] = m_SMoveProc.SNoticePoint.SList[1] = GetPos();
+		NotiSelfMov();
+		SubsequenceMove();
+		return;
 	}
 
 	// log
@@ -419,7 +543,6 @@ void CMoveAble::BeginMove(uLong ulElapse)
 		m_SMoveProc.sState = enumMSTATE_ON;
 
 	Square	STarShape = {{0, 0}, 0};
-	uLong	ulDistXY2 = 0;
 	if (m_SMoveInit.STargetInfo.chType > 0) // 
 	{
 		if (!GetMoveTargetShape(&STarShape)) // 
@@ -434,9 +557,9 @@ void CMoveAble::BeginMove(uLong ulElapse)
 		}
 
 		Point	SPos = GetShape().centre;
-		ulDistXY2 = (SPos.x - STarShape.centre.x) * (SPos.x - STarShape.centre.x)
-			+ (SPos.y - STarShape.centre.y) * (SPos.y - STarShape.centre.y);
-		if (ulDistXY2 <= m_SMoveInit.STargetInfo.ulDist * m_SMoveInit.STargetInfo.ulDist)
+		const uint64_t ulDistXY2 = SquareDistance(SPos, STarShape.centre);
+		const uint64_t ulReqDist2 = SquareUnsigned(m_SMoveInit.STargetInfo.ulDist);
+		if (ulDistXY2 <= ulReqDist2)
 		{
 			m_SMoveProc.sState |= enumMSTATE_INRANGE;
 
@@ -466,6 +589,7 @@ void CMoveAble::BeginMove(uLong ulElapse)
 	}
 
 	m_ulHeartbeatTick = GetTickCount();
+	m_SMoveInit.usPing = ClampMovePing(m_SMoveInit.usPing);
 	m_SMoveRedu.ulLeftTime = ulElapse + m_usHeartbeatFreq + m_SMoveInit.usPing;
 	//m_SMoveRedu.ulLeftTime = ulElapse + m_usHeartbeatFreq + m_SMoveInit.usPing + 100;
 	uLong	ulAttemptDist = m_SMoveRedu.ulLeftTime * (long)m_CChaAttr.GetAttr(ATTR_MSPD) / 1000;
@@ -571,12 +695,12 @@ void CMoveAble::OnMove(uLong dwCurTime)
 	{
 		//LG("", "\t %u %u %u\n", ulNowTick, m_SMoveRedu.ulLeftTime, ulNowTick - m_SMoveRedu.ulStartTick);
 		Long	lBal = Long(ulCurTick - m_SMoveRedu.ulStartTick) - (Long)m_SMoveRedu.ulLeftTime;
-		if (ulCurTick > m_SMoveRedu.ulStartTick && lBal >= 0)
+		if (lBal >= 0)
 		{
 
 			m_SMoveProc.chLagMove = 0;
 			m_SMoveRedu.ulLeftTime = 0;
-			m_SMoveRedu.ulStartTick = 0xffffffff;
+			m_SMoveRedu.ulStartTick = ulCurTick;
 			m_SMoveProc.chLagMove = 0;
 			memcpy(&m_SMoveInit, &m_SMoveInitCache, sizeof(SMoveInit));
 			OnMoveEnd();
@@ -645,23 +769,23 @@ Char CMoveAble::AttemptMove(double dPreMoveDist, bool bNotiInflexion)
 	SBeforePos = SSrc = GetShape().centre;
 
 	m_SMoveProc.SNoticePoint.sNum = 0;
-	m_SMoveProc.SNoticePoint.SList[m_SMoveProc.SNoticePoint.sNum++] = SSrc;
+	if (!AddNoticePoint(m_SMoveProc.SNoticePoint, SSrc))
+		return enumMSTATE_BLOCK;
 
 	m_SMoveProc.ulElapse = 0;
 
 	dCurStep = dLeftDist;
 	Square	SReqShape = {{0, 0}, 0};
-	Long	lReqDist = 0;
+	uint64_t	ulReqDist = 0;
 	if (m_SMoveInit.STargetInfo.chType > 0) // 
 	{
 		dCurStep = csStep;
 
 		GetMoveTargetShape(&SReqShape);
-		lReqDist = m_SMoveInit.STargetInfo.ulDist;
+		ulReqDist = m_SMoveInit.STargetInfo.ulDist;
 	}
 
 	Long	lMoveDist = 0;
-	Long	lDistX2, lDistY2;
 	Long	lPreMoveDist = 0;
 	if (!bNotiInflexion)
 		lPreMoveDist = m_SMoveRedu.ulLeftTime * (long)m_CChaAttr.GetAttr(ATTR_MSPD) / 1000;
@@ -674,17 +798,13 @@ Char CMoveAble::AttemptMove(double dPreMoveDist, bool bNotiInflexion)
 		chAttemptMove = LinearAttemptMove(SAttemptTar, dCurStep, &ulElapse);
 		m_SMoveProc.ulElapse += ulElapse;
 
-		lDistX2 = (SSrc.x - GetPos().x) * (SSrc.x - GetPos().x);
-		lDistY2 = (SSrc.y - GetPos().y) * (SSrc.y - GetPos().y);
-		lMoveDist += (Long)sqrt((double)lDistX2 + lDistY2);
+		lMoveDist += (Long)sqrt(static_cast<double>(SquareDistance(SSrc, GetPos())));
 		SPos = GetShape().centre;
 		if (m_SMoveInit.STargetInfo.chType > 0) // 
 		{
-			long	lDistX2 = (SPos.x - SReqShape.centre.x)
-				* (SPos.x - SReqShape.centre.x);
-			long	lDistY2 = (SPos.y - SReqShape.centre.y)
-				* (SPos.y - SReqShape.centre.y);
-			if (lDistX2 + lDistY2 < lReqDist * lReqDist) // 
+			const uint64_t lDist2 = SquareDistance(SPos, SReqShape.centre);
+			const uint64_t lReqDist2 = SquareUnsigned(ulReqDist);
+			if (lDist2 < lReqDist2) //
 			{
 				chRet |= enumMSTATE_INRANGE;
 				break;
@@ -705,8 +825,12 @@ Char CMoveAble::AttemptMove(double dPreMoveDist, bool bNotiInflexion)
 				SAttemptTar = m_SMoveInit.SInflexionInfo.SList[m_SMoveProc.sCurInflexion];
 				if (bNotiInflexion || lMoveDist >= lPreMoveDist)
 				{
-					if (ulElapse > 0)
-						m_SMoveProc.SNoticePoint.SList[m_SMoveProc.SNoticePoint.sNum++] = m_SMoveInit.SInflexionInfo.SList[m_SMoveProc.sCurInflexion - 1];
+					if (ulElapse > 0
+						&& !AddNoticePoint(m_SMoveProc.SNoticePoint, m_SMoveInit.SInflexionInfo.SList[m_SMoveProc.sCurInflexion - 1]))
+					{
+						chRet |= enumMSTATE_BLOCK;
+						break;
+					}
 				}
 			}
 			else
@@ -732,10 +856,11 @@ Char CMoveAble::AttemptMove(double dPreMoveDist, bool bNotiInflexion)
 	if (ulElapse > 0)
 	{
 		m_sAngle = arctan(SSrc, SPos);
-		m_SMoveProc.SNoticePoint.SList[m_SMoveProc.SNoticePoint.sNum++] = SPos;
+		if (!AddNoticePoint(m_SMoveProc.SNoticePoint, SPos))
+			chRet |= enumMSTATE_BLOCK;
 	}
 	if (m_SMoveProc.SNoticePoint.sNum == 1) // 
-		m_SMoveProc.SNoticePoint.SList[m_SMoveProc.SNoticePoint.sNum++] = SPos;
+		AddNoticePoint(m_SMoveProc.SNoticePoint, SPos);
 	DWORD dwMoveTime = t.End();
 
 	t.Begin();
@@ -763,7 +888,8 @@ Char CMoveAble::LinearAttemptMove(Point STar, double distance, uLong *ulElapse)
 	uLong	ulMoveSpd = (long)m_CChaAttr.GetAttr(ATTR_MSPD);
 	if (ulMoveSpd == 0)
 	{
-		ulElapse = 0;
+		if (ulElapse)
+			*ulElapse = 0;
 		return 2;
 	}
 
@@ -832,8 +958,8 @@ Char CMoveAble::LinearAttemptMove(Point STar, double distance, uLong *ulElapse)
 		m_shape.centre.y = l_src.y + l_ydist;
 		if (l_lap) //
 		{
-			long l_x2y2 = l_xdist * l_xdist + l_ydist * l_ydist;
-			double l_tmp = double(l_x2y2) * 1000 * 1000;
+			const uint64_t l_x2y2 = SquareDistance(l_src, GetShape().centre);
+			double l_tmp = static_cast<double>(l_x2y2) * 1000 * 1000;
 			l_tmp /= ulMoveSpd;
 			l_tmp /= ulMoveSpd;
 			l_elapse = long(sqrt(l_tmp));
@@ -846,7 +972,8 @@ Char CMoveAble::LinearAttemptMove(Point STar, double distance, uLong *ulElapse)
 		}
 	}
 
-	*ulElapse = l_elapse;
+	if (ulElapse)
+		*ulElapse = l_elapse;
 
 	return l_retval;
 }
@@ -977,7 +1104,7 @@ Point CMoveAble::NearlyPointFromPointToLine(const Point *pSPort1, const Point *p
 		SNearlyPoint.y = Long(dSlope * (SNearlyPoint.x - pSPort1->x) + pSPort1->y);
 		// 
 		if (SNearlyPoint.x < lMinX || SNearlyPoint.x > lMaxX
-			|| SNearlyPoint.y < lMinY && SNearlyPoint.y > lMaxY) // 
+			|| SNearlyPoint.y < lMinY || SNearlyPoint.y > lMaxY) //
 		{
 			if (double(SNearlyPoint.x - pSPort1->x) * double(SNearlyPoint.x - pSPort1->x)
 				+ double(SNearlyPoint.y - pSPort1->y) * double(SNearlyPoint.y - pSPort1->y)

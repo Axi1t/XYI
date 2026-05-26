@@ -31,8 +31,8 @@ void CItem::Initially()
 	m_SGridContent.sID = 0;
 	m_chSpawType = enumITEM_APPE_NATURAL;
 	m_ulStartTick = GetTickCount();
-	m_ulOnTick = g_Config.m_lItemShowTime * 1000;
-	m_ulProtOnTick = g_Config.m_lItemProtTime * 1000;
+	m_ulOnTick = g_Config.m_lItemShowTime;
+	m_ulProtOnTick = g_Config.m_lItemProtTime;
 	m_ulProtID = 0;
 	m_ulProtHandle = 0;
 	m_chProtType = enumITEM_PROT_OWN;
@@ -47,6 +47,8 @@ void CItem::Finally()
 
 void CItem::OnBeginSeen(CCharacter *pCMainCha)
 {
+	if (!pCMainCha)
+		return;
 	//  :     
 	auto pk = net::msg::serialize(net::msg::McItemCreateMessage{
 		m_ID, static_cast<int64_t>(m_lHandle), static_cast<int64_t>(m_pCItemRecord->lID),
@@ -61,6 +63,8 @@ void CItem::OnBeginSeen(CCharacter *pCMainCha)
 
 void CItem::OnEndSeen(CCharacter *pCMainCha)
 {
+	if (!pCMainCha)
+		return;
 	//  :     
 	auto pk = net::msg::serialize(net::msg::McItemDestroyMessage{m_ID});
 	pCMainCha->ReflectINFof(this,pk);

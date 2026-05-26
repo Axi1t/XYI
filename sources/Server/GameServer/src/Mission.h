@@ -71,13 +71,13 @@ namespace mission
 		BOOL	MisIsValidRecord( WORD wRec );
 
 		// NPC
-		BOOL	MisAddMissionState( DWORD dwNpcID, BYTE byID, BYTE byState );
+		BOOL	MisAddMissionState( DWORD dwNpcID, WORD wID, BYTE byState );
 		BOOL	MisGetMissionState( DWORD dwNpcID, BYTE& byState );
 		BOOL    MisClearMissionState( DWORD dwNpcID );
 		BOOL	MisGetNumMission( DWORD dwNpcID, BYTE& byNum );
-		BOOL	MisGetMissionInfo( DWORD dwNpcID, BYTE byIndex, BYTE& byID, BYTE& byState );
-		BOOL	MisGetCharMission( DWORD dwNpcID, BYTE byID, BYTE& byState );
-		BOOL	MisGetNextMission( DWORD dwNpcID, BYTE& byIndex, BYTE& byID, BYTE& byState );
+		BOOL	MisGetMissionInfo( DWORD dwNpcID, BYTE byIndex, WORD& wID, BYTE& byState );
+		BOOL	MisGetCharMission( DWORD dwNpcID, WORD wID, BYTE& byState );
+		BOOL	MisGetNextMission( DWORD dwNpcID, BYTE& byIndex, WORD& wID, BYTE& byState );
 
 		// 
 		void	MisSetMissionPage( DWORD dwNpcID, BYTE byPrev, BYTE byNext, BYTE byState );
