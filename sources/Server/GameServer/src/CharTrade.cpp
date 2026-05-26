@@ -8,7 +8,14 @@
 #include "Player.h"
 #include "GameDB.h"
 #include "lua_gamectrl.h"
+#include "LuaAPI.h"
 #include "CommandMessages.h"
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <vector>
 //---------------------------------------------------------
 using namespace std;
 
@@ -16,13 +23,386 @@ mission::CTradeSystem g_TradeSystem;
 
 namespace mission
 {
+	namespace
+	{
+		constexpr DWORD kTradeSessionTimeoutMs = 60 * 1000;
+		constexpr int kMaxTradeImp = 2000000;
+		constexpr DWORD kTradeDistanceWorldUnitsPerTradeUnit = 10;
+		constexpr DWORD kTradeDistanceFinalizeMarginSquaredTradeUnits = 20 * 20;
+		constexpr DWORD kTradeDistanceLimitSquaredTradeUnits =
+			ROLE_MAXSIZE_TRADEDIST - kTradeDistanceFinalizeMarginSquaredTradeUnits;
+
+		constexpr uint64_t SaturatingMultiply(uint64_t left, uint64_t right)
+		{
+			const uint64_t maxValue = (std::numeric_limits<uint64_t>::max)();
+			if (left != 0 && right > maxValue / left)
+				return maxValue;
+			return left * right;
+		}
+
+		constexpr uint64_t SaturatingAdd(uint64_t left, uint64_t right)
+		{
+			const uint64_t maxValue = (std::numeric_limits<uint64_t>::max)();
+			return maxValue - left < right ? maxValue : left + right;
+		}
+
+		constexpr uint64_t TradeDistanceLimitWorldSquared(DWORD distanceSquaredTradeUnits)
+		{
+			return SaturatingMultiply(distanceSquaredTradeUnits,
+				SaturatingMultiply(kTradeDistanceWorldUnitsPerTradeUnit, kTradeDistanceWorldUnitsPerTradeUnit));
+		}
+
+		constexpr bool IsInsideTradeDistance(uint64_t distanceSquaredWorldUnits, DWORD limitSquaredTradeUnits)
+		{
+			return distanceSquaredWorldUnits < TradeDistanceLimitWorldSquared(limitSquaredTradeUnits);
+		}
+
+		static_assert(kTradeDistanceLimitSquaredTradeUnits == 6000);
+		static_assert(TradeDistanceLimitWorldSquared(kTradeDistanceLimitSquaredTradeUnits) == 600000);
+		static_assert(IsInsideTradeDistance(599999, kTradeDistanceLimitSquaredTradeUnits));
+		static_assert(!IsInsideTradeDistance(600000, kTradeDistanceLimitSquaredTradeUnits));
+
+		bool IsValidTradeType(BYTE byType)
+		{
+			return byType == mission::TRADE_CHAR || byType == mission::TRADE_BOAT;
+		}
+
+		bool HasTradeTimedOut(DWORD startTick)
+		{
+			return static_cast<DWORD>(GetTickCount() - startTick) > kTradeSessionTimeoutMs;
+		}
+
+		bool HasUsableMainCha(CCharacter* cha)
+		{
+			return cha && cha->GetPlyMainCha() && cha->GetPlyMainCha()->GetPlayer();
+		}
+
+		uint64_t AbsCoordinateDelta(Long left, Long right)
+		{
+			const int64_t delta = static_cast<int64_t>(left) - static_cast<int64_t>(right);
+			return delta < 0 ? static_cast<uint64_t>(-delta) : static_cast<uint64_t>(delta);
+		}
+
+		uint64_t CharacterDistanceWorldSquared(const CCharacter& left, const CCharacter& right)
+		{
+			const uint64_t dx = AbsCoordinateDelta(left.GetShape().centre.x, right.GetShape().centre.x);
+			const uint64_t dy = AbsCoordinateDelta(left.GetShape().centre.y, right.GetShape().centre.y);
+			return SaturatingAdd(SaturatingMultiply(dx, dx), SaturatingMultiply(dy, dy));
+		}
+
+		bool IsValidTradeItemSnapshot(CCharacter* owner, const TRADE_DATA::TRADE_ITEM_DATA& item)
+		{
+			if (!owner || item.sItemID == 0)
+				return true;
+			const int capacity = owner->m_CKitbag.GetCapacity();
+			if (item.byIndex >= capacity || item.byCount == 0)
+				return false;
+			if (!owner->m_CKitbag.HasItem(item.byIndex))
+				return false;
+			if (owner->m_CKitbag.GetID(item.byIndex) != item.sItemID)
+				return false;
+			if (owner->m_CKitbag.GetNum(item.byIndex) < item.byCount)
+				return false;
+			SItemGrid* grid = owner->m_CKitbag.GetGridContByID(item.byIndex);
+			if (!grid)
+				return false;
+			CItemRecord* record = GetItemRecordInfo(item.sItemID);
+			if (!record || !record->chIsTrade || !grid->GetInstAttr(ITEMATTR_TRADABLE) || grid->dwDBID)
+				return false;
+			return true;
+		}
+
+		bool ValidateTradeSnapshots(CTradeData* tradeData)
+		{
+			if (!tradeData || !tradeData->pRequest || !tradeData->pAccept)
+				return false;
+			for (int i = 0; i < ROLE_MAXNUM_TRADEDATA; ++i)
+			{
+				if (!IsValidTradeItemSnapshot(tradeData->pRequest, tradeData->ReqTradeData.ItemArray[i]) ||
+					!IsValidTradeItemSnapshot(tradeData->pAccept, tradeData->AcpTradeData.ItemArray[i]))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		void RestoreTradeMemory(CCharacter* request, CCharacter* accept, CKitbag& reqBagData, CKitbag& acpBagData,
+			DWORD reqMoney, DWORD acpMoney, int reqImp, int acpImp)
+		{
+			if (request)
+			{
+				request->m_CKitbag = reqBagData;
+				request->setAttr(ATTR_GD, reqMoney);
+				request->SetIMP(reqImp);
+			}
+			if (accept)
+			{
+				accept->m_CKitbag = acpBagData;
+				accept->setAttr(ATTR_GD, acpMoney);
+				accept->SetIMP(acpImp);
+			}
+		}
+
+		std::recursive_mutex& TradeSystemMutex()
+		{
+			static std::recursive_mutex mutex;
+			return mutex;
+		}
+
+		bool SimulateTradeSide(CCharacter* receiver, const TRADE_DATA& receiverOutgoing,
+			CCharacter* sender, const TRADE_DATA& incoming)
+		{
+			if (!receiver || !sender)
+			{
+				return false;
+			}
+
+			CKitbag simulatedBag = receiver->m_CKitbag;
+			simulatedBag.UnLock();
+
+			for (int i = 0; i < ROLE_MAXNUM_TRADEDATA; ++i)
+			{
+				const TRADE_DATA::TRADE_ITEM_DATA& outgoing = receiverOutgoing.ItemArray[i];
+				if (outgoing.sItemID == 0)
+				{
+					continue;
+				}
+
+				SItemGrid popped{};
+				popped.sNum = outgoing.byCount;
+				if (simulatedBag.Pop(&popped, outgoing.byIndex) != enumKBACT_SUCCESS ||
+					popped.sID != outgoing.sItemID)
+				{
+					return false;
+				}
+			}
+
+			for (int i = 0; i < ROLE_MAXNUM_TRADEDATA; ++i)
+			{
+				const TRADE_DATA::TRADE_ITEM_DATA& item = incoming.ItemArray[i];
+				if (item.sItemID == 0)
+				{
+					continue;
+				}
+
+				SItemGrid* sourceGrid = sender->m_CKitbag.GetGridContByID(item.byIndex);
+				if (!sourceGrid || sourceGrid->sID != item.sItemID || sourceGrid->sNum < item.byCount)
+				{
+					return false;
+				}
+
+				SItemGrid pushGrid = *sourceGrid;
+				pushGrid.sNum = item.byCount;
+				Short pushPos = defKITBAG_DEFPUSH_POS;
+				if (simulatedBag.Push(&pushGrid, pushPos) != enumKBACT_SUCCESS || pushGrid.sNum != 0)
+				{
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		bool CanFinalizeTradeInventory(CTradeData* tradeData)
+		{
+			if (!tradeData || !tradeData->pRequest || !tradeData->pAccept)
+			{
+				return false;
+			}
+
+			return SimulateTradeSide(tradeData->pRequest, tradeData->ReqTradeData,
+					tradeData->pAccept, tradeData->AcpTradeData) &&
+				SimulateTradeSide(tradeData->pAccept, tradeData->AcpTradeData,
+					tradeData->pRequest, tradeData->ReqTradeData);
+		}
+
+		bool IsBoatTradeItem(const TRADE_DATA::TRADE_ITEM_DATA& item)
+		{
+			if (item.sItemID == 0)
+			{
+				return false;
+			}
+
+			CItemRecord* record = GetItemRecordInfo(item.sItemID);
+			return record && record->sType == enumItemTypeBoat;
+		}
+
+		bool ValidateBoatTradeSide(CCharacter* source, CCharacter* receiver, const TRADE_DATA& outgoing, int& outgoingBoatCount)
+		{
+			if (!source || !receiver || !source->GetPlayer() || !receiver->GetPlayer())
+			{
+				return false;
+			}
+
+			outgoingBoatCount = 0;
+			std::vector<DWORD> seenBoatIds;
+			for (int i = 0; i < ROLE_MAXNUM_TRADEDATA; ++i)
+			{
+				const auto& item = outgoing.ItemArray[i];
+				if (!IsBoatTradeItem(item))
+				{
+					continue;
+				}
+
+				SItemGrid* grid = source->m_CKitbag.GetGridContByID(item.byIndex);
+				if (!grid || grid->sID != item.sItemID)
+				{
+					return false;
+				}
+
+				const DWORD boatId = static_cast<DWORD>(grid->GetDBParam(enumITEMDBP_INST_ID));
+				if (boatId == 0 || source->GetPlayer()->GetLuanchID() == boatId ||
+					!source->GetPlayer()->GetBoat(boatId) || receiver->GetPlayer()->GetBoat(boatId))
+				{
+					return false;
+				}
+
+				if (std::find(seenBoatIds.begin(), seenBoatIds.end(), boatId) != seenBoatIds.end())
+				{
+					return false;
+				}
+				seenBoatIds.push_back(boatId);
+				++outgoingBoatCount;
+			}
+
+			return true;
+		}
+
+		bool CanFinalizeTradeBoats(CTradeData* tradeData)
+		{
+			if (!tradeData || !tradeData->pRequest || !tradeData->pAccept ||
+				!tradeData->pRequest->GetPlayer() || !tradeData->pAccept->GetPlayer())
+			{
+				return false;
+			}
+
+			int reqOutgoingBoats = 0;
+			int acpOutgoingBoats = 0;
+			if (!ValidateBoatTradeSide(tradeData->pRequest, tradeData->pAccept, tradeData->ReqTradeData, reqOutgoingBoats) ||
+				!ValidateBoatTradeSide(tradeData->pAccept, tradeData->pRequest, tradeData->AcpTradeData, acpOutgoingBoats))
+			{
+				return false;
+			}
+
+			const int reqFinalBoats = static_cast<int>(tradeData->pRequest->GetPlayer()->GetNumBoat()) - reqOutgoingBoats + acpOutgoingBoats;
+			const int acpFinalBoats = static_cast<int>(tradeData->pAccept->GetPlayer()->GetNumBoat()) - acpOutgoingBoats + reqOutgoingBoats;
+			return reqFinalBoats >= 0 && reqFinalBoats <= MAX_CHAR_BOAT &&
+				acpFinalBoats >= 0 && acpFinalBoats <= MAX_CHAR_BOAT;
+		}
+
+		struct BoatOwnershipTransfer
+		{
+			CCharacter* from;
+			CCharacter* to;
+			DWORD boatId;
+			CCharacter* boat;
+			bool detached;
+			bool attached;
+		};
+
+		bool DetachBoatOwnershipForTrade(CCharacter* from, CCharacter* to, DWORD boatId, std::vector<BoatOwnershipTransfer>& transfers)
+		{
+			if (!from || !to || boatId == 0 || !from->GetPlayer() || !to->GetPlayer())
+			{
+				return false;
+			}
+
+			if (from->GetPlayer()->GetLuanchID() == boatId || !from->GetPlayer()->GetBoat(boatId) || to->GetPlayer()->GetBoat(boatId))
+			{
+				return false;
+			}
+
+			CCharacter* boat = from->GetPlayer()->DetachBoat(boatId, true);
+			if (!boat)
+			{
+				return false;
+			}
+
+			transfers.push_back({from, to, boatId, boat, true, false});
+			return true;
+		}
+
+		bool AttachBoatOwnershipTransfers(std::vector<BoatOwnershipTransfer>& transfers)
+		{
+			for (BoatOwnershipTransfer& transfer : transfers)
+			{
+				if (transfer.attached)
+				{
+					continue;
+				}
+
+				CPlayer* targetPlayer = transfer.to ? transfer.to->GetPlayer() : nullptr;
+				if (!targetPlayer || !transfer.boat || targetPlayer->GetBoat(transfer.boatId) || targetPlayer->IsBoatFull() ||
+					!targetPlayer->AttachBoat(*transfer.boat, true))
+				{
+					ToLogService("trade", LogLevel::Error, "trade boat ownership attach failed. boat_id={}, target={}",
+						transfer.boatId, transfer.to ? transfer.to->GetName() : "<null>");
+					return false;
+				}
+
+				g_luaAPI.Call("Ship_Tran", transfer.to, transfer.boat);
+				transfer.attached = true;
+			}
+
+			return true;
+		}
+
+		void RollbackBoatOwnershipTransfers(std::vector<BoatOwnershipTransfer>& transfers)
+		{
+			for (auto it = transfers.rbegin(); it != transfers.rend(); ++it)
+			{
+				CCharacter* boat = it->boat;
+				if (it->attached && it->to && it->to->GetPlayer())
+				{
+					CCharacter* detached = it->to->GetPlayer()->DetachBoat(it->boatId, true);
+					if (detached)
+					{
+						boat = detached;
+					}
+					else
+					{
+						ToLogService("trade", LogLevel::Error, "trade boat ownership rollback detach failed. boat_id={}, current_owner={}",
+							it->boatId, it->to->GetName());
+					}
+				}
+
+				if (!it->from || !it->from->GetPlayer() || !boat || !it->from->GetPlayer()->AttachBoat(*boat, true))
+				{
+					ToLogService("trade", LogLevel::Error, "trade boat ownership rollback failed. boat_id={}, from={}, to={}",
+						it->boatId, it->from ? it->from->GetName() : "<null>", it->to ? it->to->GetName() : "<null>");
+				}
+				else
+				{
+					g_luaAPI.Call("Ship_Tran", it->from, boat);
+				}
+			}
+			transfers.clear();
+		}
+
+		bool PersistBoatOwnershipTransfers(const std::vector<BoatOwnershipTransfer>& transfers)
+		{
+			for (const BoatOwnershipTransfer& transfer : transfers)
+			{
+				CPlayer* targetPlayer = transfer.to ? transfer.to->GetPlayer() : nullptr;
+				if (!targetPlayer || !game_db.SaveBoatTempData(transfer.boatId, targetPlayer->GetDBChaId(), 0))
+				{
+					ToLogService("trade", LogLevel::Error, "trade boat ownership persist failed. boat_id={}, target={}",
+						transfer.boatId, transfer.to ? transfer.to->GetName() : "<null>");
+					return false;
+				}
+			}
+			return true;
+		}
+	}
+
 	//----------------------------------------------------
 	// CTradeData implemented
 
 	CTradeData::CTradeData(dbc::uLong lSize)
 	: PreAllocStru(1)
 	{
-
+		Clear();
 	}
 
 	CTradeData::~CTradeData()
@@ -46,6 +426,13 @@ namespace mission
 	// 
 	BOOL CTradeSystem::Request( BYTE byType, CCharacter& character, DWORD dwAcceptID )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
+		if (!IsValidTradeType(byType) || !HasUsableMainCha(&character))
+		{
+			character.SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00010));
+			return FALSE;
+		}
 		if(character.GetPlyMainCha()->IsStoreEnable())
 		{
 			//character.SystemNotice("!");
@@ -96,11 +483,21 @@ namespace mission
         }
 
 		CCharacter* pMain = &character;
+		if (!pMain->GetSubMap())
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00007) );
+			return FALSE;
+		}
 		CCharacter* pChar = pMain->GetSubMap()->FindCharacter( dwAcceptID, pMain->GetShape().centre );
 		if( pChar == NULL || !pChar->IsPlayerCha() ) 
 		{
 			//pMain->SystemNotice( "!" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00007) );
+			return FALSE;
+		}
+		if (!HasUsableMainCha(pChar))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
 			return FALSE;
 		}
 
@@ -124,6 +521,7 @@ namespace mission
 			pChar->SystemNotice( "" );*/
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
 			pChar->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if(pMain->GetPlyMainCha()->GetLevel() < 6)
@@ -226,17 +624,20 @@ namespace mission
 		return TRUE;
 	}
 
-	BOOL CTradeSystem::IsTradeDist( CCharacter& Char1, CCharacter& Char2, DWORD dwDist )
+	BOOL CTradeSystem::IsTradeDist(CCharacter& Char1, CCharacter& Char2, DWORD dwDistSquaredTradeUnits)
 	{
-		DWORD dwxDist = (Char1.GetShape().centre.x - Char2.GetShape().centre.x) * 
-			(Char1.GetShape().centre.x - Char2.GetShape().centre.x);
-		DWORD dwyDist = (Char1.GetShape().centre.y - Char2.GetShape().centre.y) * 
-			(Char1.GetShape().centre.y - Char2.GetShape().centre.y);
-		return ( dwxDist + dwyDist < dwDist * 100 );
+		return IsInsideTradeDistance(CharacterDistanceWorldSquared(Char1, Char2), dwDistSquaredTradeUnits) ? TRUE : FALSE;
 	}
 
 	BOOL CTradeSystem::Accept( BYTE byType, CCharacter& character, DWORD dwRequestID )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
+		if (!IsValidTradeType(byType) || !HasUsableMainCha(&character))
+		{
+			character.SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00010));
+			return FALSE;
+		}
 		if( character.GetBoat() )
 		{
 			//character.SystemNotice( "" );
@@ -285,6 +686,11 @@ namespace mission
 			return FALSE;
 		}
 		CCharacter* pMain = &character;
+		if (!pMain->GetSubMap())
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00022) );
+			return FALSE;
+		}
 		if( pMain->GetID() == dwRequestID )
 		{
 			//pMain->SystemNotice( "" );
@@ -297,6 +703,11 @@ namespace mission
 		{
 			//pMain->SystemNotice( "!" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00022) );
+			return FALSE;
+		}
+		if (!HasUsableMainCha(pChar))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
 			return FALSE;
 		}
 		if (!pChar->IsLiveing()){
@@ -415,11 +826,10 @@ namespace mission
 			return FALSE;
 		}
 
-		//if( !IsTradeDist( *pMain, *pChar, ROLE_MAXSIZE_TRADEDIST - 400 ) )
-		//{
-		//	// 
-		//	return FALSE;
-		//}
+		if( !IsTradeDist( *pMain, *pChar, kTradeDistanceLimitSquaredTradeUnits ) )
+		{
+			return FALSE;
+		}
 
 		CTradeData* pTradeData1 = pChar->GetTradeData();
 		if( pTradeData1 )
@@ -475,11 +885,19 @@ namespace mission
 
 	BOOL CTradeSystem::Cancel( BYTE byType, CCharacter& character, DWORD dwCharID )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
 		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00028), byType );
+			return FALSE;
+		}
 		if( !pMain->GetPlyMainCha() )
 		{
 			//pMain->SystemNotice( "" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if( byType == mission::TRADE_CHAR )
@@ -566,11 +984,18 @@ namespace mission
 
 	BOOL CTradeSystem::Clear( BYTE byType, CCharacter& character )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
 		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			return FALSE;
+		}
 		if( !pMain->GetPlyMainCha() )
 		{
 			//pMain->SystemNotice( "" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if( byType == mission::TRADE_CHAR )
@@ -635,9 +1060,17 @@ namespace mission
 
 	BOOL CTradeSystem::AddIMP(BYTE byType, CCharacter& character, DWORD dwCharID, BYTE byOpType, DWORD dwMoney)
 	{
-			CCharacter* pMain = &character;
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
+		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00028), byType);
+			return FALSE;
+		}
 		if (!pMain->GetPlyMainCha()){
 			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00010));
+			return FALSE;
 		}
 
 		if (byType == mission::TRADE_CHAR)
@@ -658,6 +1091,15 @@ namespace mission
 				ToLogService("errors", "trade data error message format overflow");
 			}
 			g_logManager.InternalLog(LogLevel::Error, "trade", szData);
+			return FALSE;
+		}
+		if (HasTradeTimedOut(pTradeData->dwTradeTime))
+		{
+			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+			return FailTradeSession(pTradeData, pMain);
+		}
+		if (pTradeData->bTradeStart != ROLE_TRADE_START)
+		{
 			return FALSE;
 		}
 
@@ -697,10 +1139,16 @@ namespace mission
 			return FALSE;
 		}
 		else if (byOpType == TRADE_DRAGMONEY_TRADE){
-			DWORD dwCharIMP = pMain->GetIMP();
+			const int nCharIMP = pMain->GetIMP();
+			if (nCharIMP < 0 || nCharIMP > kMaxTradeImp)
+			{
+				pMain->SystemNotice("IMP in trading mode is incorrect, trading cannot be continued!");
+				return FALSE;
+			}
+			DWORD dwCharIMP = static_cast<DWORD>(nCharIMP);
 			pItemData->dwIMP = dwMoney;
-			if (pItemData->dwIMP > 2000000){
-				pItemData->dwIMP = 2000000;
+			if (pItemData->dwIMP > kMaxTradeImp){
+				pItemData->dwIMP = kMaxTradeImp;
 			}
 			if (pItemData->dwIMP > dwCharIMP){
 				pItemData->dwIMP = dwCharIMP;
@@ -723,9 +1171,17 @@ namespace mission
 
 	BOOL CTradeSystem::AddMoney( BYTE byType, CCharacter& character, DWORD dwCharID, BYTE byOpType, DWORD dwMoney )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
 		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00028), byType );
+			return FALSE;
+		}
 		if( !pMain->GetPlyMainCha() ){
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if( byType == mission::TRADE_CHAR )
@@ -745,6 +1201,15 @@ namespace mission
 				ToLogService("errors", "trade accept error message format overflow");
 			}
 			g_logManager.InternalLog(LogLevel::Error, "trade", szData );
+			return FALSE;
+		}
+		if (HasTradeTimedOut(pTradeData->dwTradeTime))
+		{
+			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+			return FailTradeSession(pTradeData, pMain);
+		}
+		if (pTradeData->bTradeStart != ROLE_TRADE_START)
+		{
 			return FALSE;
 		}
 
@@ -783,7 +1248,13 @@ namespace mission
 			return FALSE;
 		}
 		else if( byOpType == TRADE_DRAGMONEY_TRADE ){
-			DWORD dwCharMoney = (long)pMain->m_CChaAttr.GetAttr( ATTR_GD );
+			const long currentMoney = (long)pMain->m_CChaAttr.GetAttr( ATTR_GD );
+			if (currentMoney < 0)
+			{
+				pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00058), pMain->GetName() );
+				return FALSE;
+			}
+			DWORD dwCharMoney = static_cast<DWORD>(currentMoney);
 			pItemData->dwMoney = dwMoney;
 			if( pItemData->dwMoney > dwCharMoney )
 			{
@@ -807,7 +1278,14 @@ namespace mission
 	//     
 	BOOL CTradeSystem::AddItem( BYTE byType, CCharacter& character, DWORD dwCharID, BYTE byOpType, BYTE byIndex, BYTE byItemIndex, BYTE byCount )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
 		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00028), byType );
+			return FALSE;
+		}
 		if( pMain->GetPlayer() == NULL )
 		{		
 			return FALSE;
@@ -817,6 +1295,7 @@ namespace mission
 		{
 			//pMain->SystemNotice( "" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if( byType == mission::TRADE_CHAR )
@@ -834,7 +1313,6 @@ namespace mission
 		}
 
 		CKitbag& Bag = pMain->m_CKitbag;
-		SItemGrid* pGridCont = Bag.GetGridContByID( byItemIndex );
 
 		
 		CTradeData* pTradeData = pMain->GetTradeData();
@@ -846,6 +1324,15 @@ namespace mission
 				ToLogService("errors", "trade item error message format overflow");
 			}
 			g_logManager.InternalLog(LogLevel::Error, "trade", szData );
+			return FALSE;
+		}
+		if (HasTradeTimedOut(pTradeData->dwTradeTime))
+		{
+			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+			return FailTradeSession(pTradeData, pMain);
+		}
+		if (pTradeData->bTradeStart != ROLE_TRADE_START)
+		{
 			return FALSE;
 		}
 
@@ -944,7 +1431,10 @@ namespace mission
 			pItemData->ItemArray[byIndex].byCount = 0;
 			pItemData->ItemArray[byIndex].byType = 0;
 			pItemData->ItemArray[byIndex].byIndex = 0;
-			pItemData->byItemCount--;
+			if (pItemData->byItemCount > 0)
+			{
+				pItemData->byItemCount--;
+			}
 
 						pTradeData->pRequest->ReflectINFof( pMain, packet );
 			pTradeData->pAccept->ReflectINFof( pMain, packet );
@@ -962,6 +1452,13 @@ namespace mission
 			{
 				//pMain->SystemNotice( "" );
 				pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00044) );
+				return FALSE;
+			}
+
+			SItemGrid* pGridCont = Bag.GetGridContByID( byItemIndex );
+			if (!pGridCont)
+			{
+				pMain->SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00057), byItemIndex );
 				return FALSE;
 			}
 
@@ -987,7 +1484,7 @@ namespace mission
 				return FALSE;
 			}
 
-			if( !pItem->chIsTrade || !Bag.GetGridContByID(byItemIndex)->GetInstAttr(ITEMATTR_TRADABLE))
+			if( !pItem->chIsTrade || !pGridCont->GetInstAttr(ITEMATTR_TRADABLE))
 			{
 				//pMain->SystemNotice( "%s", pItem->szName );
 				pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00049), pItem->szName.c_str() );
@@ -1175,11 +1672,19 @@ namespace mission
 
 	BOOL CTradeSystem::ValidateItemData( BYTE byType, CCharacter& character, DWORD dwCharID )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
 		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00028), byType );
+			return FALSE;
+		}
 		if( !pMain->GetPlyMainCha() )
 		{
 			//pMain->SystemNotice( "" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if( byType == mission::TRADE_CHAR )
@@ -1205,6 +1710,15 @@ namespace mission
 				ToLogService("errors", "trade confirm error message format overflow");
 			}
 			g_logManager.InternalLog(LogLevel::Error, "trade", szData );
+			return FALSE;
+		}
+		if (HasTradeTimedOut(pTradeData->dwTradeTime))
+		{
+			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+			return FailTradeSession(pTradeData, pMain);
+		}
+		if (pTradeData->bTradeStart != ROLE_TRADE_START)
+		{
 			return FALSE;
 		}
 
@@ -1263,11 +1777,19 @@ namespace mission
 
 	BOOL CTradeSystem::ValidateTrade( BYTE byType, CCharacter& character, DWORD dwCharID )
 	{
+		std::lock_guard<std::recursive_mutex> tradeLock(TradeSystemMutex());
+
 		CCharacter* pMain = &character;
+		if (!IsValidTradeType(byType))
+		{
+			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00028), byType );
+			return FALSE;
+		}
 		if( !pMain->GetPlyMainCha() )
 		{
 			//pMain->SystemNotice( "" );
 			pMain->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00010) );
+			return FALSE;
 		}
 
 		if( byType == mission::TRADE_CHAR )
@@ -1293,6 +1815,15 @@ namespace mission
 				ToLogService("errors", "trade success error message format overflow");
 			}
 			g_logManager.InternalLog(LogLevel::Error, "trade", szData );
+			return FALSE;
+		}
+		if (HasTradeTimedOut(pTradeData->dwTradeTime))
+		{
+			pMain->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+			return FailTradeSession(pTradeData, pMain);
+		}
+		if (pTradeData->bTradeStart != ROLE_TRADE_START)
+		{
 			return FALSE;
 		}
 
@@ -1338,15 +1869,34 @@ namespace mission
 		{
 			CCharacter* pRequest = pTradeData->pRequest;
 			CCharacter* pAccept  = pTradeData->pAccept;
+			if (!pRequest || !pAccept || HasTradeTimedOut(pTradeData->dwTradeTime) ||
+				!IsTradeDist(*pRequest, *pAccept, kTradeDistanceLimitSquaredTradeUnits))
+			{
+				if (pAccept) pAccept->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+				if (pRequest) pRequest->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00022));
+				return FailTradeSession(pTradeData, pMain);
+			}
 			CKitbag& ReqBag = pRequest->m_CKitbag;
 			CKitbag& AcpBag = pAccept->m_CKitbag;
 			DWORD dwReqMoney = (long)pRequest->getAttr( ATTR_GD );
 			DWORD dwAcpMoney = (long)pAccept->getAttr( ATTR_GD );
+			if (pRequest->getAttr(ATTR_GD) < 0 || pAccept->getAttr(ATTR_GD) < 0)
+			{
+				pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00058), pRequest->GetName() );
+				pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00058), pRequest->GetName() );
+				return FALSE;
+			}
 
-			int dwReqIMP = pRequest->GetIMP();
-			int dwAcpIMP = pAccept->GetIMP();
+			const int dwReqIMP = pRequest->GetIMP();
+			const int dwAcpIMP = pAccept->GetIMP();
+			if (dwReqIMP < 0 || dwReqIMP > kMaxTradeImp || dwAcpIMP < 0 || dwAcpIMP > kMaxTradeImp)
+			{
+				pAccept->SystemNotice("IMP in trading mode is incorrect, trading cannot be continued!");
+				pRequest->SystemNotice("IMP in trading mode is incorrect, trading cannot be continued!");
+				return FALSE;
+			}
 
-			if (pTradeData->ReqTradeData.dwIMP > dwReqIMP)
+			if (pTradeData->ReqTradeData.dwIMP > static_cast<DWORD>(dwReqIMP))
 			{
 				pAccept->SystemNotice("Character (%s] IMP in trading mode is incorrect, trading cannot be continued!", pRequest->GetName());
 				pRequest->SystemNotice("Character (%s] IMP in trading mode is incorrect, trading cannot be continued!", pRequest->GetName());
@@ -1354,22 +1904,22 @@ namespace mission
 				return FALSE;
 			}
 
-			if (pTradeData->AcpTradeData.dwIMP > dwAcpIMP)
+			if (pTradeData->AcpTradeData.dwIMP > static_cast<DWORD>(dwAcpIMP))
 			{
 				pAccept->SystemNotice("Character (%s] IMP in trading mode is incorrect, trading cannot be continued!", pAccept->GetName());
 				pRequest->SystemNotice("Character (%s] IMP in trading mode is incorrect, trading cannot be continued!", pAccept->GetName());
 				return FALSE;
 			}
 
-			if (dwAcpIMP + pTradeData->ReqTradeData.dwIMP > 2000000){
-				pAccept->SystemNotice("Character (%s] IMP would exceed 2b, trading cannot be continued!", pAccept->GetName());
-				pRequest->SystemNotice("Character (%s] IMP would exceed 2b, trading cannot be continued!", pAccept->GetName());
+			if (static_cast<int64_t>(dwAcpIMP) + static_cast<int64_t>(pTradeData->ReqTradeData.dwIMP) > kMaxTradeImp){
+				pAccept->SystemNotice("Character (%s] IMP would exceed 2000000, trading cannot be continued!", pAccept->GetName());
+				pRequest->SystemNotice("Character (%s] IMP would exceed 2000000, trading cannot be continued!", pAccept->GetName());
 				return FALSE;
 			}
 
-			if (dwReqIMP + pTradeData->AcpTradeData.dwIMP > 2000000){
-				pAccept->SystemNotice("Character (%s] IMP would exceed 2b, trading cannot be continued!", pRequest->GetName());
-				pRequest->SystemNotice("Character (%s] IMP would exceed 2b, trading cannot be continued!", pRequest->GetName());
+			if (static_cast<int64_t>(dwReqIMP) + static_cast<int64_t>(pTradeData->AcpTradeData.dwIMP) > kMaxTradeImp){
+				pAccept->SystemNotice("Character (%s] IMP would exceed 2000000, trading cannot be continued!", pRequest->GetName());
+				pRequest->SystemNotice("Character (%s] IMP would exceed 2000000, trading cannot be continued!", pRequest->GetName());
 				return FALSE;
 			}
 
@@ -1392,6 +1942,23 @@ namespace mission
 				pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00058), pRequest->GetName() );
 				return FALSE;
 			}
+			if ((pTradeData->ReqTradeData.dwMoney > 0 &&
+				 static_cast<int64_t>(dwAcpMoney) + static_cast<int64_t>(pTradeData->ReqTradeData.dwMoney) > LONG_MAX) ||
+				(pTradeData->AcpTradeData.dwMoney > 0 &&
+				 static_cast<int64_t>(dwReqMoney) + static_cast<int64_t>(pTradeData->AcpTradeData.dwMoney) > LONG_MAX))
+			{
+				pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00058), pRequest->GetName() );
+				pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00058), pRequest->GetName() );
+				return FALSE;
+			}
+
+			if (!ValidateTradeSnapshots(pTradeData))
+			{
+				pAccept->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00047));
+				pRequest->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00047));
+				return FALSE;
+			}
+			pTradeData->bTradeStart = 0;
 
 			// 
 			ReqBag.UnLock();
@@ -1403,6 +1970,23 @@ namespace mission
 			CKitbag ReqBagData, AcpBagData;
 			ReqBagData = ReqBag;
 			AcpBagData = AcpBag;	
+			std::vector<BoatOwnershipTransfer> boatTransfers;
+			auto failFinalizedTrade = [&]() -> BOOL
+			{
+				RollbackBoatOwnershipTransfers(boatTransfers);
+				RestoreTradeMemory(pRequest, pAccept, ReqBagData, AcpBagData, dwReqMoney, dwAcpMoney, dwReqIMP, dwAcpIMP);
+				pAccept->SetTradeData(NULL);
+				pRequest->SetTradeData(NULL);
+				pAccept->TradeAction(FALSE);
+				pRequest->TradeAction(FALSE);
+				auto failPacket = net::msg::serialize(net::msg::McCharTradeResultMessage{
+					CMD_MC_CHARTRADE_RESULT, TRADE_FAILER
+				});
+				pAccept->ReflectINFof(pMain, failPacket);
+				pRequest->ReflectINFof(pMain, failPacket);
+				pTradeData->Free();
+				return FALSE;
+			};
 
 			// 
 			ReqBag.SetChangeFlag(false);
@@ -1412,9 +1996,6 @@ namespace mission
 			pAccept->m_CChaAttr.ResetChangeFlag();
 			pAccept->SetBoatAttrChangeFlag(false);
 
-			// 
-			int nAcpCapacity = pAccept->m_CKitbag.GetCapacity();
-			int nReqCapacity = pRequest->m_CKitbag.GetCapacity();
 			SItemGrid AcpGrid[ROLE_MAXNUM_TRADEDATA];
 			SItemGrid ReqGrid[ROLE_MAXNUM_TRADEDATA];
 
@@ -1446,40 +2027,27 @@ namespace mission
 				ToLogService("errors", "trade header format overflow");
 			}
 
-			//
-			BOOL bBagSucc = true;
-			if(!pTradeData->pAccept->HasLeaveBagGrid(pTradeData->ReqTradeData.byItemCount))
+			if(!CanFinalizeTradeInventory(pTradeData) || !CanFinalizeTradeBoats(pTradeData))
 			{
-				/*pTradeData->pRequest->SystemNotice(",!");
-				pTradeData->pAccept->SystemNotice(",!");*/
-				pTradeData->pRequest->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00060));
-				pTradeData->pAccept->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00061));
-				bBagSucc = false;
-			}
-			else if(!pTradeData->pRequest->HasLeaveBagGrid(pTradeData->AcpTradeData.byItemCount))
-			{
-				/*pTradeData->pAccept->SystemNotice(",!");
-				pTradeData->pRequest->SystemNotice(",!");*/
-				pTradeData->pAccept->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00060));
-				pTradeData->pRequest->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00061));
-				bBagSucc = false;	
-			}
-			if(!bBagSucc)
-			{
+				CCharacter* pFailAccept = pTradeData->pAccept;
+				CCharacter* pFailRequest = pTradeData->pRequest;
+				pFailRequest->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00060));
+				pFailAccept->SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00061));
+
 				pAccept->SetTradeData( NULL );
 				pRequest->SetTradeData( NULL );
-				pTradeData->Free();
 
 				// 
-				pTradeData->pAccept->TradeAction( FALSE );
-				pTradeData->pRequest->TradeAction( FALSE );
+				pFailAccept->TradeAction( FALSE );
+				pFailRequest->TradeAction( FALSE );
 
 				//  :   (   )
 				auto packet = net::msg::serialize(net::msg::McCharTradeResultMessage{
 					CMD_MC_CHARTRADE_RESULT, TRADE_FAILER
 				});
-				pTradeData->pAccept->ReflectINFof( pMain, packet );
-				pTradeData->pRequest->ReflectINFof( pMain, packet );
+				pFailAccept->ReflectINFof( pMain, packet );
+				pFailRequest->ReflectINFof( pMain, packet );
+				pTradeData->Free();
 				return FALSE;
 			}
 
@@ -1496,7 +2064,7 @@ namespace mission
 						ToLogService("common", "IDID = {}", pTradeData->AcpTradeData.ItemArray[i].sItemID);*/
 						pMain->SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00041), pTradeData->AcpTradeData.ItemArray[i].sItemID );
 						ToLogService("trade", LogLevel::Error, "res ID errorit cannot find this res informationID = {}", pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						return FALSE;
+						return failFinalizedTrade();
 					}
 					else
 					{
@@ -1514,7 +2082,7 @@ namespace mission
 								pAccept->GetName(), pTradeData->AcpTradeData.ItemArray[i].sItemID );
 							ToLogService("trade", LogLevel::Error, "it failed to get trade res d% from trade asker d%ID = {}", 
 								pAccept->GetName(), pTradeData->AcpTradeData.ItemArray[i].sItemID );
-							return FALSE;
+							return failFinalizedTrade();
 						}
 
 						if( pItem->sType == enumItemTypeBoat )
@@ -1541,7 +2109,7 @@ namespace mission
 								appendTradeLog(szTemp, "accept boat dbid");
 							}
 
-							if( !pAccept->BoatClear( AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
+							if( !DetachBoatOwnershipForTrade(pAccept, pRequest, static_cast<DWORD>(AcpGrid[i].GetDBParam(enumITEMDBP_INST_ID)), boatTransfers) )
 							{
 								/*pAccept->SystemNotice( "%sID[0x%X]", 
 									pAccept->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
@@ -1554,6 +2122,7 @@ namespace mission
 									pAccept->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
 								ToLogService("trade", LogLevel::Error, "it failed to delete captain confirm boat that {} have DBID[0x{:X}]", 
 									pAccept->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+								return failFinalizedTrade();
 							}
 						}
 						else
@@ -1589,7 +2158,7 @@ namespace mission
 						ToLogService("common", "IDID = {}", pTradeData->ReqTradeData.ItemArray[i].sItemID);*/
 						pMain->SystemNotice( RES_STRING(GM_CHARSTALL_CPP_00041), pTradeData->ReqTradeData.ItemArray[i].sItemID );
 						ToLogService("trade", LogLevel::Error, "res ID errorit cannot find this res informationID = {}", pTradeData->ReqTradeData.ItemArray[i].sItemID );
-						return FALSE;
+						return failFinalizedTrade();
 					}
 					else
 					{
@@ -1607,7 +2176,7 @@ namespace mission
 								pRequest->GetName(), pTradeData->ReqTradeData.ItemArray[i].sItemID );
 							ToLogService("trade", LogLevel::Error, "it failed get res from trade asker {}ID = {}",
 								pRequest->GetName(), static_cast<int>(pTradeData->ReqTradeData.ItemArray[i].sItemID) );
-							return FALSE;
+							return failFinalizedTrade();
 						}
 
 						if( pItem->sType == enumItemTypeBoat )
@@ -1639,7 +2208,7 @@ namespace mission
 								appendTradeLog(szTemp, "requester boat dbid");
 							}
 
-							if( !pRequest->BoatClear( ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
+							if( !DetachBoatOwnershipForTrade(pRequest, pAccept, static_cast<DWORD>(ReqGrid[i].GetDBParam(enumITEMDBP_INST_ID)), boatTransfers) )
 							{
 								/*pAccept->SystemNotice( "%sID[0x%X]", 
 									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
@@ -1652,6 +2221,7 @@ namespace mission
 									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
 								ToLogService("trade", LogLevel::Error, "it failed to delete boat that captain confirm of {} haveDBID[0x{:X}]", 
 									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+								return failFinalizedTrade();
 							}
 						}
 						else
@@ -1667,6 +2237,11 @@ namespace mission
 				}
 			}
 			appendTradeLog("}", "requester section close");
+
+			if (!AttachBoatOwnershipTransfers(boatTransfers))
+			{
+				return failFinalizedTrade();
+			}
 
 			for( int i = 0; i < ROLE_MAXNUM_TRADEDATA; i++ )
 			{
@@ -1686,7 +2261,7 @@ namespace mission
 							pTradeData->AcpTradeData.ItemArray[i].sItemID );
 						ToLogService("trade", LogLevel::Error, "res ID errorit cannot find res informationit cannot give you this resID = {}", 
 							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						continue;
+						return failFinalizedTrade();
 					}
 
 					// 					
@@ -1700,36 +2275,34 @@ namespace mission
 						USHORT sNum = sCount - AcpGrid[i].sNum;
 
 						CCharacter	*pCCtrlCha = pRequest->GetPlyCtrlCha(), *pCMainCha = pRequest->GetPlyMainCha();
+						if (!pCCtrlCha || !pCMainCha || !pCCtrlCha->GetSubMap())
+						{
+							return failFinalizedTrade();
+						}
 						Long	lPosX, lPosY;
 						pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
-						if( pCCtrlCha->GetSubMap()->ItemSpawn( AcpGrid + i, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle() ) == NULL )
-						{
-							/*pAccept->SystemNotice( "%s%sID[%d], Num[%d]", 
-								pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
-							pRequest->SystemNotice( "%s%sID[%d], Num[%d]", 
-								pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
-							ToLogService("trade", LogLevel::Error, "Error code[{}],{}{}ID[{}], Num[{}]", sPushRet, pRequest->GetName(), pItem->szName, AcpGrid[i].sID, AcpGrid[i].sNum);*/
-							pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
-								pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
-							pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
-								pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
-							ToLogService("trade", LogLevel::Error, "Error code[{}],when trading,{} bag is full,{}failed to put on floortrade res failedID[{}], Num[{}]", 
-								sPushRet, pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
-						}
+						pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
+							pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
+						pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
+							pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
+						ToLogService("trade", LogLevel::Error, "Error code[{}],when trading,{} bag is full,{} trade aborted before floor drop ID[{}], Num[{}]",
+							sPushRet, pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
+						return failFinalizedTrade();
 					}
 					else if( sPushRet != enumKBACT_SUCCESS )
 					{						
 						/*pAccept->SystemNotice( "%s%sID[%d], Num[%d]", pItem->szName, pRequest->GetName(), 
-							AcpGrid[i].sID, ReqGrid[i].sNum );
+							AcpGrid[i].sID, AcpGrid[i].sNum );
 						pRequest->SystemNotice( "%s%sID[%d], Num[%d]", pItem->szName, pRequest->GetName(), 
-							AcpGrid[i].sID, ReqGrid[i].sNum );
+							AcpGrid[i].sID, AcpGrid[i].sNum );
 						ToLogService("trade", LogLevel::Error, "Error code[{}],{}{}ID[{}], Num[{}]", sPushRet, pItem->szName, pRequest->GetName(), AcpGrid[i].sID, ReqGrid[i].sNum);*/
 						pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00071), pItem->szName.c_str(), pRequest->GetName(), 
-							AcpGrid[i].sID, ReqGrid[i].sNum );
+							AcpGrid[i].sID, AcpGrid[i].sNum );
 						pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00071), pItem->szName.c_str(), pRequest->GetName(), 
-							AcpGrid[i].sID, ReqGrid[i].sNum );
+							AcpGrid[i].sID, AcpGrid[i].sNum );
 						ToLogService("trade", LogLevel::Error, "Error code[{}],it failed to put res in {} bag when trading res {}trade res failedID[{}], Num[{}]", sPushRet, pItem->szName, pRequest->GetName(), 
-							AcpGrid[i].sID, ReqGrid[i].sNum );
+							AcpGrid[i].sID, AcpGrid[i].sNum );
+						return failFinalizedTrade();
 					}
 					else
 					{
@@ -1738,7 +2311,7 @@ namespace mission
 
 					if( sPushRet != enumKBACT_ERROR_FULL && pItem->sType == enumItemTypeBoat )
 					{
-						if( !pRequest->BoatAdd( AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
+						if( !pRequest->GetPlayer() || !pRequest->GetPlayer()->GetBoat(static_cast<DWORD>(AcpGrid[i].GetDBParam(enumITEMDBP_INST_ID))) )
 						{
 							/*pAccept->SystemNotice( "%sID[0x%X]", 
 								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
@@ -1751,6 +2324,7 @@ namespace mission
 								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
 							ToLogService("trade", LogLevel::Error, "add to {}captain confirm it hold boat failedDBID[0x{:X}]", 
 								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+							return failFinalizedTrade();
 						}
 					}
 				}
@@ -1772,7 +2346,7 @@ namespace mission
 							pTradeData->ReqTradeData.ItemArray[i].sItemID );
 						ToLogService("trade", LogLevel::Error, "res ID errorcannot find this res informationthis res cannot give youID = {}", 
 							pTradeData->ReqTradeData.ItemArray[i].sItemID );
-						continue;
+						return failFinalizedTrade();
 					}
 
 					// 
@@ -1786,22 +2360,19 @@ namespace mission
 						USHORT sNum = sCount - ReqGrid[i].sNum;
 
 						CCharacter	*pCCtrlCha = pAccept->GetPlyCtrlCha(), *pCMainCha = pAccept->GetPlyMainCha();
+						if (!pCCtrlCha || !pCMainCha || !pCCtrlCha->GetSubMap())
+						{
+							return failFinalizedTrade();
+						}
 						Long	lPosX, lPosY;
 						pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
-						if( pCCtrlCha->GetSubMap()->ItemSpawn( ReqGrid + i, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle() ) == NULL )
-						{
-							/*pAccept->SystemNotice( "%s%sID[%d], Num[%d]", 
-								pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
-							pRequest->SystemNotice( "%s%sID[%d], Num[%d]", 
-								pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
-							ToLogService("trade", LogLevel::Error, "Error code[{}],{}{}ID[{}], Num[{}]", sPushRet, pAccept->GetName(), pItem->szName, ReqGrid[i].sID, ReqGrid[i].sNum);*/
-							pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
-								pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
-							pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
-								pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
-							ToLogService("trade", LogLevel::Error, "Error code[{}],when trading,{} bag is full,{}failed to put on floortrade res failedID[{}], Num[{}]", 
-								sPushRet, pRequest->GetName(), pItem->szName.c_str(), AcpGrid[i].sID, AcpGrid[i].sNum );
-						}
+						pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
+							pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
+						pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00070), 
+							pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
+						ToLogService("trade", LogLevel::Error, "Error code[{}],when trading,{} bag is full,{} trade aborted before floor drop ID[{}], Num[{}]",
+							sPushRet, pAccept->GetName(), pItem->szName.c_str(), ReqGrid[i].sID, ReqGrid[i].sNum );
+						return failFinalizedTrade();
 					}
 					else if( sPushRet != enumKBACT_SUCCESS )
 					{						
@@ -1814,8 +2385,9 @@ namespace mission
 							ReqGrid[i].sID, ReqGrid[i].sNum );
 						pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00071), pItem->szName.c_str(), pAccept->GetName(), 
 							ReqGrid[i].sID, ReqGrid[i].sNum );
-						ToLogService("trade", LogLevel::Error, "Error code[{}],it failed to put res in {} bag when trading res {}trade res failedID[{}], Num[{}]", sPushRet, pItem->szName, pRequest->GetName(), 
-							AcpGrid[i].sID, ReqGrid[i].sNum );
+						ToLogService("trade", LogLevel::Error, "Error code[{}],it failed to put res in {} bag when trading res {}trade res failedID[{}], Num[{}]", sPushRet, pItem->szName, pAccept->GetName(), 
+							ReqGrid[i].sID, ReqGrid[i].sNum );
+						return failFinalizedTrade();
 					}
 					else 
 					{
@@ -1824,7 +2396,7 @@ namespace mission
 
 					if( sPushRet != enumKBACT_ERROR_FULL && pItem->sType == enumItemTypeBoat )
 					{
-						if( !pAccept->BoatAdd( ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
+						if( !pAccept->GetPlayer() || !pAccept->GetPlayer()->GetBoat(static_cast<DWORD>(ReqGrid[i].GetDBParam(enumITEMDBP_INST_ID))) )
 						{
 							/*pAccept->SystemNotice( "%sID[0x%X]", 
 								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
@@ -1832,11 +2404,12 @@ namespace mission
 								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
 							ToLogService("trade", LogLevel::Error, "{}DBID[0x{:X}]", pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ));*/
 							pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00072), 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+								pAccept->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
 							pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00072), 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+								pAccept->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
 							ToLogService("trade", LogLevel::Error, "add to {}captain confirm it hold boat failedDBID[0x{:X}]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+								pAccept->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
+							return failFinalizedTrade();
 						}
 					}
 				}
@@ -1880,161 +2453,25 @@ namespace mission
 
 			pAccept->SetTradeData( NULL );
 			pRequest->SetTradeData( NULL );
-			pTradeData->Free();	
 
 			// 
-			game_db.BeginTran();
-			if( !pRequest->SaveAssets() || !pAccept->SaveAssets() )
+			if( !game_db.BeginTran() || !pRequest->SaveAssets() || !pAccept->SaveAssets() || !PersistBoatOwnershipTransfers(boatTransfers) )
 			{
 				game_db.RollBack();
-
-				// 
-				ReqBag = ReqBagData;
-				AcpBag = AcpBagData;
-				pRequest->setAttr( ATTR_GD, dwReqMoney );
-				pAccept->setAttr( ATTR_GD, dwAcpMoney );
-
-				// 
-				for( int i = 0; i < ROLE_MAXNUM_TRADEDATA; i++ )
-				{
-					if( pTradeData->AcpTradeData.ItemArray[i].sItemID != 0 )
-					{
-						CItemRecord* pItem = GetItemRecordInfo( pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						if( pItem == NULL )
-						{
-							/*pRequest->SystemNotice( "IDID = %d", 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						pAccept->SystemNotice( "IDID = %d", 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						ToLogService("trade", LogLevel::Error, "IDID = {}", pTradeData->AcpTradeData.ItemArray[i].sItemID);*/
-						pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00069), 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00069), 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						ToLogService("trade", LogLevel::Error, "res ID errorit cannot find res informationit cannot give you this resID = {}", 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-							continue;
-						}
-
-						// 					
-						if( pItem->sType == enumItemTypeBoat )
-						{
-							if( !pRequest->BoatClear( AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
-							{
-								
-								/*pAccept->SystemNotice( "%sID[0x%X]", 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								pRequest->SystemNotice( "%sID[0x%X]", 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								ToLogService("trade", LogLevel::Error, "{}DBID[0x{:X}]", pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ));*/
-								pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00068), 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00068), 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								ToLogService("trade", LogLevel::Error, "it failed to delete boat that captain confirm of {} haveDBID[0x{:X}]", 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							}
-
-							if( !pAccept->BoatAdd( AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
-							{
-								/*pAccept->SystemNotice( "%sID[0x%X]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							pRequest->SystemNotice( "%sID[0x%X]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							ToLogService("trade", LogLevel::Error, "{}DBID[0x{:X}]", pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ));*/
-							pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00072), 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00072), 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							ToLogService("trade", LogLevel::Error, "add to {}captain confirm it hold boat failedDBID[0x{:X}]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							}
-						}
-					}
-
-					// 
-					if( pTradeData->ReqTradeData.ItemArray[i].sItemID != 0 )
-					{
-						CItemRecord* pItem = GetItemRecordInfo( pTradeData->ReqTradeData.ItemArray[i].sItemID );
-						if( pItem == NULL )
-						{
-							/*pRequest->SystemNotice( "IDID = %d", 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						pAccept->SystemNotice( "IDID = %d", 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						ToLogService("trade", LogLevel::Error, "IDID = {}", pTradeData->AcpTradeData.ItemArray[i].sItemID);*/
-						pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00069), 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00069), 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-						ToLogService("trade", LogLevel::Error, "res ID errorit cannot find res informationit cannot give you this resID = {}", 
-							pTradeData->AcpTradeData.ItemArray[i].sItemID );
-							continue;
-						}
-
-						// 
-						if( pItem->sType == enumItemTypeBoat )
-						{
-							if( !pAccept->BoatClear( ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
-							{
-								
-								/*pAccept->SystemNotice( "%sID[0x%X]", 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								pRequest->SystemNotice( "%sID[0x%X]", 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								ToLogService("trade", LogLevel::Error, "{}DBID[0x{:X}]", pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ));*/
-								pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00068), 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00068), 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-								ToLogService("trade", LogLevel::Error, "it failed to delete boat that captain confirm of {} haveDBID[0x{:X}]", 
-									pRequest->GetName(), ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							}
-
-							if( !pRequest->BoatAdd( ReqGrid[i].GetDBParam( enumITEMDBP_INST_ID ) ) )
-							{
-								/*pAccept->SystemNotice( "%sID[0x%X]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							pRequest->SystemNotice( "%sID[0x%X]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							ToLogService("trade", LogLevel::Error, "{}DBID[0x{:X}]", pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ));*/
-							pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00072), 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00072), 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							ToLogService("trade", LogLevel::Error, "add to {}captain confirm it hold boat failedDBID[0x{:X}]", 
-								pRequest->GetName(), AcpGrid[i].GetDBParam( enumITEMDBP_INST_ID ) );
-							}
-						}
-					}
-				}
-
-				// 
-				/*pRequest->SystemNotice( "" );
-				pAccept->SystemNotice( "" );
-				ToLogService("trade", LogLevel::Error, "{}ID[0x{:X}]{}ID[0x{:X}]", pRequest->GetName(), pRequest->GetPlayer()->GetDBChaId(), pAccept->GetName(), pAccept->GetPlayer()->GetDBChaId());*/
 				pRequest->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00074) );
 				pAccept->SystemNotice( RES_STRING(GM_CHARTRADE_CPP_00074) );
-				ToLogService("trade", LogLevel::Error, "the trade data failed to memory in DBtrade data resume completetraderequest one{}ID[0x{:X}]accept one{}ID[0x{:X}]",
-					pRequest->GetName(), pRequest->GetPlayer()->GetDBChaId(), pAccept->GetName(), pAccept->GetPlayer()->GetDBChaId() );
-
-				// 
-				pAccept->TradeAction( FALSE );
-				pRequest->TradeAction( FALSE );
-
-				//  :   (   )
-				auto packet = net::msg::serialize(net::msg::McCharTradeResultMessage{
-					CMD_MC_CHARTRADE_RESULT, TRADE_FAILER
-				});
-				pAccept->ReflectINFof( pMain, packet );
-				pRequest->ReflectINFof( pMain, packet );
-
-				return FALSE;
+				ToLogService("trade", LogLevel::Error, "trade persistence failed; rolling back memory and boat ownership. request={} accept={}",
+					pRequest->GetName(), pAccept->GetName());
+				return failFinalizedTrade();
 			}
 			else
 			{
 				// 
-				game_db.CommitTran();
+				if( !game_db.CommitTran() )
+				{
+					game_db.RollBack();
+					return failFinalizedTrade();
+				}
 				if( pRequest->IsBoat() )
 				{
 					char szBoat1[64] = "";
@@ -2094,7 +2531,7 @@ namespace mission
 
 				RES_FORMAT_STRING(GM_CHARTRADE_CPP_00076, param, szNotice);
 
-				pAccept->SystemNotice( szNotice );
+				pAccept->SystemNotice( "%s", szNotice );
 			}
 
 			if (pTradeData->AcpTradeData.dwMoney)
@@ -2105,7 +2542,7 @@ namespace mission
 
 				RES_FORMAT_STRING(GM_CHARTRADE_CPP_00076, param, szNotice);
 
-				pRequest->SystemNotice(szNotice);
+				pRequest->SystemNotice("%s", szNotice);
 			}
 
 			if (pTradeData->AcpTradeData.dwIMP)
@@ -2114,7 +2551,7 @@ namespace mission
 				{
 					ToLogService("errors", "trade IMP receive format overflow");
 				}
-				pRequest->SystemNotice(szNotice);
+				pRequest->SystemNotice("%s", szNotice);
 
 			}
 
@@ -2124,7 +2561,7 @@ namespace mission
 				{
 					ToLogService("errors", "trade IMP give format overflow");
 				}
-				pAccept->SystemNotice(szNotice);
+				pAccept->SystemNotice("%s", szNotice);
 			}
 
 			
@@ -2157,6 +2594,7 @@ namespace mission
 			});
 			pAccept->ReflectINFof( pMain, packet );
 			pRequest->ReflectINFof( pMain, packet );
+			pTradeData->Free();
 		}
 		else
 		{
@@ -2175,6 +2613,42 @@ namespace mission
 		}
 
 		return TRUE;
+	}
+
+	BOOL CTradeSystem::FailTradeSession( CTradeData* pTradeData, CCharacter* pMain )
+	{
+		if( !pTradeData )
+		{
+			return FALSE;
+		}
+
+		CCharacter* pAccept = pTradeData->pAccept;
+		CCharacter* pRequest = pTradeData->pRequest;
+
+		auto packet = net::msg::serialize(net::msg::McCharTradeResultMessage{
+			CMD_MC_CHARTRADE_RESULT, TRADE_FAILER
+		});
+
+		if( pAccept )
+		{
+			pAccept->m_CKitbag.UnLock();
+			ResetItemState( *pAccept, *pTradeData );
+			pAccept->SetTradeData( NULL );
+			pAccept->TradeAction( FALSE );
+			pAccept->ReflectINFof( pMain ? pMain : pAccept, packet );
+		}
+
+		if( pRequest )
+		{
+			pRequest->m_CKitbag.UnLock();
+			ResetItemState( *pRequest, *pTradeData );
+			pRequest->SetTradeData( NULL );
+			pRequest->TradeAction( FALSE );
+			pRequest->ReflectINFof( pMain ? pMain : pRequest, packet );
+		}
+
+		pTradeData->Free();
+		return FALSE;
 	}
 
 	void CTradeSystem::ResetItemState( CCharacter& character, CTradeData& TradeData )

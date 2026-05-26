@@ -10,6 +10,8 @@
 #include "GameCommon.h"
 //---------------------------------------------------------
 
+class CCharacter;
+
 namespace mission
 {
 
@@ -316,7 +318,7 @@ namespace mission
 		WORD	wParam5;
 		WORD	wParam6;
 
-		void*	pData;					// 
+		CCharacter*	pData;					// 
 	} MISSION_DATA, *PMISSION_DATA;
 
 	typedef struct _MISSION_INFO
@@ -349,9 +351,8 @@ namespace mission
 	// NPC
 	typedef struct _STATE_DATA
 	{
-		BYTE byID : 5;		// npc
-		BYTE byState : 3;	// 
-	
+		WORD byID;		// quest ID (must hold mission IDs such as 701/711/721)
+		BYTE byState;	// mission state flags
 	} STATE_DATA, *PSTATE_DATA;
 
 	typedef struct _MISSION_STATE

@@ -25,6 +25,7 @@ namespace net {
 		constexpr int ESPE_KBGRID_NUM = 4; // defESPE_KBGRID_NUM
 		constexpr int ITEM_INSTANCE_ATTR_NUM = 5; // defITEM_INSTANCE_ATTR_NUM
 		constexpr int SKILL_RANGE_PARAM_NUM = 4; // defSKILL_RANGE_PARAM_NUM
+		constexpr int STALL_GOODS_NUM = 24; // ROLE_MAXNUM_STALL_GOODS
 
 		///   CompCommand.h (   ).
 		constexpr int64_t SYN_LOOK_CHANGE = 1; // enumSYN_LOOK_CHANGE
@@ -975,6 +976,8 @@ namespace net {
 		//   F: GroupServer -> GameServer (PM)  async
 		// =================================================================
 
+		constexpr int64_t PM_TEAM_MAX_MEMBER = 5;
+
 		struct PmTeamMessage {
 			int64_t msg;
 			int64_t count;
@@ -1077,6 +1080,7 @@ namespace net {
 
 		/// CMD_TM_MAPENTRY (1007) / CMD_MT_MAPENTRY (1506): MapEntry sub-types.
 		/// : CREATE=0, DESTROY=1, SUBPLAYER=2, SUBCOPY=3, RETURN=4, COPYPARAM=5, COPYRUN=6.
+		constexpr int64_t MAPENTRY_MAX_SCRIPT_LINES = 32;
 		constexpr int64_t MAPENTRY_CREATE = 0;
 		constexpr int64_t MAPENTRY_DESTROY = 1;
 		constexpr int64_t MAPENTRY_SUBPLAYER = 2;
@@ -1124,14 +1128,14 @@ namespace net {
 		};
 
 		/// CMD_TM_OFFLINE_MODE (1011): GateServer  GameServer. SESS-echo.
-		///      (ReverseRead).
+		/// gateAddr + dbCharId, reverse-read compatible with the legacy trailer order.
 		struct TmOfflineModeMessage {
-			int64_t playerPtr = 0;
 			int64_t gateAddr = 0;
+			int64_t dbCharId = 0;
 		};
 
 		struct TmOfflineModeResponse {
-			int64_t result = 0; // 0=Unknown, 1=Success, 2=Disabled, 3=Dead, 4=Refuse
+			int64_t result = 0; // ReturnCode::OfflineMode: 0=Success, 1=Disabled, 2=Refuse, 3=Dead, 4=Unknown
 		};
 
 		/// CMD_MT_SWITCHMAP (1504): GameServer  GateServer.  .
@@ -1154,9 +1158,11 @@ namespace net {
 
 		/// CMD_MT_KICKUSER (1505): GameServer  GateServer.  .
 		struct MtKickUserMessage {
+			int64_t kickDurationSeconds = 0;
+			// ReflectINFof trailer:
 			int64_t playerDBID = 0;
 			int64_t gateAddr = 0;
-			int64_t kickFlag = 1;
+			int64_t aimNum = 1;
 		};
 
 		/// CMD_MT_PALYEREXIT (1508): GameServer  GateServer. / .
@@ -1364,6 +1370,12 @@ namespace net {
 			std::string mac;
 			int64_t cheatMarker;
 			int64_t clientVersion;
+		};
+
+		struct CmRegisterMessage {
+			std::string username;
+			std::string passwordHash;
+			std::string email;
 		};
 
 		///    CMD_MC_LOGIN (GateServer  Client).
@@ -3301,9 +3313,8 @@ namespace net {
 		inline WPacket serialize(const TmOfflineModeMessage& msg) {
 			WPacket w(32);
 			w.WriteCmd(CMD_TM_OFFLINE_MODE);
-			// GameServer  ReverseRead,    :
 			w.WriteInt64(msg.gateAddr);
-			w.WriteInt64(msg.playerPtr);
+			w.WriteInt64(msg.dbCharId);
 			return w;
 		}
 
@@ -3333,11 +3344,13 @@ namespace net {
 		}
 
 		inline WPacket serialize(const MtKickUserMessage& msg) {
-			WPacket w(32);
+			WPacket w(48);
 			w.WriteCmd(CMD_MT_KICKUSER);
+			w.WriteInt64(msg.kickDurationSeconds);
+			// ReflectINFof trailer must remain the last three fields for GateServer reverse-read.
 			w.WriteInt64(msg.playerDBID);
 			w.WriteInt64(msg.gateAddr);
-			w.WriteInt64(msg.kickFlag);
+			w.WriteInt64(msg.aimNum);
 			return w;
 		}
 
@@ -3586,6 +3599,15 @@ namespace net {
 			w.WriteString(msg.mac);
 			w.WriteInt64(msg.cheatMarker);
 			w.WriteInt64(msg.clientVersion);
+			return w;
+		}
+
+		inline WPacket serialize(const CmRegisterMessage& msg) {
+			WPacket w(256);
+			w.WriteCmd(CMD_CM_REGISTER);
+			w.WriteString(msg.username);
+			w.WriteString(msg.passwordHash);
+			w.WriteString(msg.email);
 			return w;
 		}
 
@@ -4953,6 +4975,8 @@ namespace net {
 		inline void deserialize(RPacket& pk, PmTeamMessage& r) {
 			r.msg = pk.ReadInt64();
 			r.count = pk.ReadInt64();
+			if (r.count < 0 || r.count > PM_TEAM_MAX_MEMBER)
+				throw std::runtime_error("PmTeamMessage: invalid member count: " + std::to_string(r.count));
 			r.members.resize(static_cast<size_t>(r.count));
 			for (int64_t i = 0; i < r.count; ++i) {
 				r.members[static_cast<size_t>(i)].gateName = pk.ReadString();
@@ -5057,7 +5081,10 @@ namespace net {
 				r.mapCopyNum = pk.ReadInt64();
 				r.copyPlayerNum = pk.ReadInt64();
 				// Lua-: count  ReverseRead (  ),    
-				int16_t lineNum = static_cast<int16_t>(pk.ReverseReadInt64());
+				int64_t rawLineNum = pk.ReverseReadInt64();
+				if (rawLineNum < 0 || rawLineNum > MAPENTRY_MAX_SCRIPT_LINES)
+					throw std::runtime_error("MapEntryMessage: invalid Lua script line count: " + std::to_string(rawLineNum));
+				int16_t lineNum = static_cast<int16_t>(rawLineNum);
 				r.luaScriptLines.reserve(static_cast<size_t>(lineNum));
 				for (int16_t i = 0; i < lineNum; ++i)
 					r.luaScriptLines.push_back(pk.ReadString());
@@ -5099,8 +5126,7 @@ namespace net {
 		}
 
 		inline void deserialize(RPacket& pk, TmOfflineModeMessage& r) {
-			// Reverse-read (  ):
-			r.playerPtr = pk.ReverseReadInt64();
+			r.dbCharId = pk.ReverseReadInt64();
 			r.gateAddr = pk.ReverseReadInt64();
 		}
 
@@ -5125,9 +5151,16 @@ namespace net {
 		}
 
 		inline void deserialize(RPacket& pk, MtKickUserMessage& r) {
-			r.playerDBID = pk.ReadInt64();
-			r.gateAddr = pk.ReadInt64();
-			r.kickFlag = pk.ReadInt64();
+			r.aimNum = pk.ReverseReadInt64();
+			r.gateAddr = pk.ReverseReadInt64();
+			r.playerDBID = pk.ReverseReadInt64();
+
+			if (pk.DiscardLast(3) && pk.HasData()) {
+				r.kickDurationSeconds = pk.ReadInt64();
+			}
+			else {
+				r.kickDurationSeconds = 0;
+			}
 		}
 
 		inline void deserialize(RPacket& pk, MtPlayerExitMessage& r) {
@@ -5335,6 +5368,12 @@ namespace net {
 			r.mac = pk.ReadString();
 			r.cheatMarker = pk.ReadInt64();
 			r.clientVersion = pk.ReadInt64();
+		}
+
+		inline void deserialize(RPacket& pk, CmRegisterMessage& r) {
+			r.username = pk.ReadString();
+			r.passwordHash = pk.ReadString();
+			r.email = pk.ReadString();
 		}
 
 		inline void deserialize(RPacket& pk, McLoginResponse& r) {
@@ -6085,6 +6124,7 @@ namespace net {
 		struct TradePageItem { int64_t itemId = 0; int64_t count = 0; int64_t price = 0; int64_t level = 0; };
 		///   NPC    +  .
 		struct TradePage { int64_t itemType = 0; std::vector<TradePageItem> items; };
+		constexpr int64_t TRADE_GOODS_TYPE = 2;
 		/// CMD_MC_TRADE_ALLDATA     NPC.
 		struct McTradeAllDataMessage { int64_t npcId = 0; int64_t tradeType = 0; int64_t param = 0; std::vector<TradePage> pages; };
 
@@ -6576,6 +6616,7 @@ namespace net {
 
 		///       (0..3).
 		constexpr short kLifeSkillNeedItemNum[4] = { 6, 4, 6, 6 };
+		constexpr int64_t kMaxForgeGroupCells = 48;
 
 		/// CMD_CM_LIFESKILL_ASK / CMD_CM_LIFESKILL_ASR:   (  ).
 		struct CmLifeSkillCraftMessage { bool isAnswer = false; int64_t skillType = 0; int64_t npcId = 0; std::vector<int64_t> positions; int64_t extraParam = 0; bool hasExtra = false; };
@@ -7078,6 +7119,9 @@ namespace net {
 		inline void deserialize(RPacket& pk, CmCpPrenticeRefreshInfoMessage& m) { m.chaId = pk.ReadInt64(); }
 		inline void deserialize(RPacket& pk, CmStallInfoMessage& m) {
 			m.name = pk.ReadString(); m.num = pk.ReadInt64();
+			if (m.num < 0 || m.num > STALL_GOODS_NUM) {
+				throw std::runtime_error("CmStallInfoMessage: invalid goods count: " + std::to_string(m.num));
+			}
 			m.items.resize(m.num);
 			for (int64_t i = 0; i < m.num; ++i) {
 				m.items[i].grid = pk.ReadInt64(); m.items[i].money = pk.ReadInt64();
@@ -7181,9 +7225,7 @@ namespace net {
 		//  Deserialize:  CM ( ) 
 
 		inline void deserialize(RPacket& pk, CmSayMessage& m) {
-			unsigned short len;
-			const char* data = pk.ReadSequence(len);
-			if (data && len > 0) m.content.assign(data, len - 1); //  null-
+			m.content = pk.ReadString();
 		}
 		inline void deserialize(RPacket& pk, CmSynAttrMessage& m) {
 			int64_t count = pk.ReadInt64();
@@ -7202,6 +7244,10 @@ namespace net {
 				m.type = pk.ReadInt64();
 				for (int i = 0; i < 6; ++i) {
 					int64_t cnt = pk.ReadInt64();
+					if (cnt < 0 || cnt > kMaxForgeGroupCells) {
+						m.sure = 0;
+						return;
+					}
 					m.groups[i].cells.reserve(static_cast<size_t>(cnt));
 					for (int64_t j = 0; j < cnt; ++j) {
 						ForgeGroupCell c;
@@ -7217,6 +7263,10 @@ namespace net {
 			if (m.sure) {
 				for (int i = 0; i < 3; ++i) {
 					int64_t cnt = pk.ReadInt64();
+					if (cnt < 0 || cnt > kMaxForgeGroupCells) {
+						m.sure = 0;
+						return;
+					}
 					m.groups[i].cells.reserve(static_cast<size_t>(cnt));
 					for (int64_t j = 0; j < cnt; ++j) {
 						ForgeGroupCell c;
@@ -7621,10 +7671,12 @@ namespace net {
 			for (auto& page : m.pages) {
 				w.WriteInt64(page.itemType);
 				w.WriteInt64(static_cast<int64_t>(page.items.size()));
-				for (auto& item : page.items) { w.WriteInt64(item.itemId); }
-				//  TRADE_GOODS (type==1)  .  count/price/level
-				if (m.tradeType == 1) {
-					for (auto& item : page.items) { w.WriteInt64(item.count); w.WriteInt64(item.price); w.WriteInt64(item.level); }
+				for (auto& item : page.items) {
+					w.WriteInt64(item.itemId);
+					// TRADE_GOODS matches the legacy Lua NpcSdk packet layout.
+					if (m.tradeType == TRADE_GOODS_TYPE) {
+						w.WriteInt64(item.count); w.WriteInt64(item.price); w.WriteInt64(item.level);
+					}
 				}
 			}
 			return w;
@@ -8044,11 +8096,12 @@ namespace net {
 				page.itemType = pk.ReadInt64();
 				auto itemCount = static_cast<size_t>(pk.ReadInt64());
 				page.items.resize(itemCount);
-				//   itemId   
-				for (auto& item : page.items) { item.itemId = pk.ReadInt64(); }
-				//  TRADE_GOODS (type==1)  .  count/price/level
-				if (m.tradeType == 1) {
-					for (auto& item : page.items) { item.count = pk.ReadInt64(); item.price = pk.ReadInt64(); item.level = pk.ReadInt64(); }
+				for (auto& item : page.items) {
+					item.itemId = pk.ReadInt64();
+					// TRADE_GOODS matches the legacy Lua NpcSdk packet layout.
+					if (m.tradeType == TRADE_GOODS_TYPE) {
+						item.count = pk.ReadInt64(); item.price = pk.ReadInt64(); item.level = pk.ReadInt64();
+					}
 				}
 			}
 		}
@@ -8406,7 +8459,7 @@ namespace net {
 
 		inline WPacket serialize(const CmSayMessage& m) {
 			WPacket w(static_cast<int>(m.content.size()) + 16); w.WriteCmd(CMD_CM_SAY);
-			w.WriteSequence(m.content.c_str(), static_cast<unsigned short>(m.content.size()) + 1); return w;
+			w.WriteString(m.content); return w;
 		}
 		inline WPacket serialize(const CmSynAttrMessage& m) {
 			WPacket w(static_cast<int>(m.attrs.size()) * 16 + 16); w.WriteCmd(CMD_CM_SYNATTR);

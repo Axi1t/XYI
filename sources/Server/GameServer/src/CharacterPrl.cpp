@@ -24,10 +24,21 @@ _DBC_USING
 
 extern std::string g_strLogName;
 
+namespace {
+constexpr DWORD kRankCooldownMs = 3000;
+constexpr short kVolunteerPageSizeMax = 100;
+constexpr int64_t kPacketShortMin = -32768;
+constexpr int64_t kPacketShortMax = 32767;
+constexpr dbc::uLong kSeatPoseSkillId = 202;
+constexpr int kHairFailRollMax = 100;
+constexpr int kHairFailPercent = 10;
+}
+
 //----------------------------------------------------------
 //                    
 //----------------------------------------------------------
 void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
+	try {
 	switch (usCmd) {
 	case CMD_CM_RANK: {
 		DWORD COOLDOWN = GetTickCount();
@@ -35,6 +46,7 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 			BickerNotice("Please Calm Down Don't Spam! ");
 			return;
 		}
+		ShowRankColD = COOLDOWN + kRankCooldownMs;
 		game_db.ShowExpRank(GetPlyMainCha(), 50);
 		break;
 	}
@@ -107,13 +119,27 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		break;
 	}
 	case CMD_CM_REQUESTTALK:
-	case CMD_CM_REQUESTTRADE: {
+	case CMD_CM_REQUESTTRADE:
+	case CMD_CM_TALKPAGE:
+	case CMD_CM_FUNCITEM:
+	case CMD_CM_TRADEITEM:
+	case CMD_CM_BLACKMARKET_EXCHANGE_REQ:
+	case CMD_CM_MISSION:
+	case CMD_CM_MISSIONLIST:
+	case CMD_CM_MISSIONTALK: {
 		if (GetTradeData() || GetBoat() || GetStallData() || !GetActControl(enumACTCONTROL_TALKTO_NPC) || m_CKitbag.
 			IsLock() || !GetActControl(enumACTCONTROL_ITEM_OPT)) {
+			ToLogService("common", LogLevel::Debug, "CMD_CM_* rejected: trade={}, boat={}, stall={}, talkCtrl={}, kitbagLock={}, itemOpt={}",
+				GetTradeData() ? 1 : 0, GetBoat() ? 1 : 0, GetStallData() ? 1 : 0,
+				GetActControl(enumACTCONTROL_TALKTO_NPC) ? 1 : 0, m_CKitbag.IsLock() ? 1 : 0, GetActControl(enumACTCONTROL_ITEM_OPT) ? 1 : 0);
 			return;
 		}
 
+		ToLogService("common", LogLevel::Debug, "CMD_CM_* raw packet before npcId read: remaining={}, payload={}, packet={}",
+			pk.RemainingBytes(), pk.PayloadLength(), pk.PrintCommand());
 		uLong ulID = pk.ReadInt64();
+		ToLogService("common", LogLevel::Debug, "CMD_CM_* received: cmd={}, npcId={}, remainingAfterNpcId={}, payload={}",
+			pk.GetCmd(), ulID, pk.RemainingBytes(), pk.PayloadLength());
 		Handle_RequestTalk(ulID, pk);
 	}
 	break;
@@ -180,15 +206,15 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		DWORD dwCharID = static_cast<DWORD>(msg.charId);
 		BYTE byOpType = static_cast<BYTE>(msg.opType);
 		BYTE currency = static_cast<BYTE>(msg.isImp);
-		DWORD dwMondy = static_cast<DWORD>(msg.money);
+		DWORD dwMoney = static_cast<DWORD>(msg.money);
 
 		if (currency == 0) {
 			//gold
-			g_TradeSystem.AddMoney(byType, *this, dwCharID, byOpType, dwMondy);
+			g_TradeSystem.AddMoney(byType, *this, dwCharID, byOpType, dwMoney);
 		}
 		else if (currency == 1) {
 			//IMPS
-			g_TradeSystem.AddIMP(byType, *this, dwCharID, byOpType, dwMondy);
+			g_TradeSystem.AddIMP(byType, *this, dwCharID, byOpType, dwMoney);
 		}
 	}
 	break;
@@ -384,8 +410,15 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		int targetID = static_cast<int>(msg.id);
 		unsigned long permission = static_cast<unsigned long>(msg.perms);
 		int guild_id = GetPlyMainCha()->GetGuildID();
-		if (guild_id == 0 || !emGldPermMgr & GetPlyMainCha()->guildPermission || game_db.GetGuildLeaderID(guild_id) ==
-			targetID) {
+		const unsigned long allowedPermissions =
+			emGldPermSpeak | emGldPermMgr | emGldPermViewBank | emGldPermDepoBank |
+			emGldPermTakeBank | emGldPermRecruit | emGldPermKick | emGldPermMotto |
+			emGldPermAttr | emGldPermEnter | emGldPermPlace | emGldPermRem |
+			emGldPermDisband;
+		if (guild_id == 0 ||
+			(GetPlyMainCha()->guildPermission & emGldPermMgr) != emGldPermMgr ||
+			(permission & ~allowedPermissions) != 0 ||
+			game_db.GetGuildLeaderID(guild_id) == targetID) {
 			GetPlyMainCha()->SystemNotice("You do not have permission to do this.");
 			return;
 		}
@@ -408,12 +441,13 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		});
 		ReflectINFof(this, wpk);
 	}
+	break;
 	case CMD_CM_GUILD_PUTNAME: {
 		net::msg::CmGuildPutNameMessage msg;
 		net::msg::deserialize(pk, msg);
 		bool l_confirm = msg.confirm ? true : false;
 		if (!msg.guildName.empty() && Guild::IsValidGuildName(msg.guildName.c_str(), uShort(msg.guildName.length())) &&
-			!msg.passwd.empty() && !strchr(msg.passwd.c_str(), '\'')) {
+			!msg.passwd.empty()) {
 			Guild::cmd_CreateGuild(GetPlyMainCha(), l_confirm, msg.guildName.c_str(), msg.passwd.c_str());
 		}
 		else {
@@ -471,7 +505,7 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		net::msg::deserialize(pk, msg);
 		int canDisband = (GetPlyMainCha()->guildPermission & emGldPermDisband);
 		if (canDisband == emGldPermDisband) {
-			if (!msg.passwd.empty() && !strchr(msg.passwd.c_str(), '\'')) {
+			if (!msg.passwd.empty()) {
 				Guild::cmd_GuildDisband(GetPlyMainCha(), msg.passwd.c_str());
 			}
 		}
@@ -625,7 +659,13 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		}
 
 		CPlayer* pCply = pMainCha->GetPlayer();
-		cChar* szPwd2 = pCply->GetPassword();
+		if (!pCply) {
+			break;
+		}
+		const char* szPwd2 = pCply->GetPassword();
+		if (!szPwd2) {
+			break;
+		}
 
 		if ((szPwd2[0] == 0) || (!strcmp(szPwd.c_str(), szPwd2)) || g_Config.m_bInstantIGS) {
 			pMainCha->SetStoreEnable(true);
@@ -635,6 +675,7 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 			break;
 		}
 	}
+	[[fallthrough]];
 	case CMD_CM_STORE_LIST_ASK:
 	case CMD_CM_STORE_BUY_ASK:
 	case CMD_CM_STORE_CHANGE_ASK:
@@ -745,6 +786,9 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 		net::msg::deserialize(pk, cmMsg);
 		std::string szName = cmMsg.name;
 		DWORD dwCharID = static_cast<DWORD>(cmMsg.chaId);
+		if (!pMainCha || !pMainCha->GetSubMap()) {
+			break;
+		}
 
 		if (IsBoat()) {
 			//SystemNotice("!");
@@ -776,7 +820,8 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 			pMainCha->SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00022));
 			break;
 		}
-		if (!pTarCha->GetPlayer()->CanReceiveRequests()) {
+		CPlayer* pTarPlayer = pTarCha->GetPlayer();
+		if (!pTarPlayer || !pTarPlayer->CanReceiveRequests()) {
 			pMainCha->SystemNotice("%s is currently offline. Unable to send request!", pMainCha->GetName());
 			break;
 		}
@@ -956,20 +1001,39 @@ void CCharacter::ProcessPacket(unsigned short usCmd, net::RPacket& pk) {
 	default:
 		break;
 	}
+	} catch (const std::exception& e) {
+		ToLogService("security", LogLevel::Warning,
+					 "ProcessPacket rejected malformed packet. cha={}, cmd={}, error={}",
+					 GetName(), usCmd, e.what());
+	} catch (...) {
+		ToLogService("security", LogLevel::Warning,
+					 "ProcessPacket rejected malformed packet. cha={}, cmd={}, error=<unknown>",
+					 GetName(), usCmd);
+	}
 }
 
 //    (  ProcessPacket) 
 
 void CCharacter::Handle_GuildBankCmd(const net::msg::PmGuildBankMessage& msg) {
 	Char bankType = static_cast<Char>(msg.bankType);
+	CCharacter* pMainCha = GetPlyMainCha();
+	CCharacter* pCtrlCha = GetPlyCtrlCha();
+	if (!pMainCha || !pCtrlCha) {
+		ToLogService("security", LogLevel::Warning, "Guild bank command rejected: invalid character context. cha={}", GetName());
+		return;
+	}
+	const int guildID = static_cast<int>(pMainCha->GetGuildID());
 
-	if (const DWORD COOLDOWN = GetTickCount(); GetPlyMainCha()->GuildBankCD > COOLDOWN) {
-		BickerNotice("Please calm down Don't spam! %ds left!", (GetPlyMainCha()->GuildBankCD - COOLDOWN) / 1000);
+	if (const DWORD COOLDOWN = GetTickCount(); pMainCha->GuildBankCD > COOLDOWN) {
+		BickerNotice("Please calm down Don't spam! %ds left!", (pMainCha->GuildBankCD - COOLDOWN) / 1000);
+	}
+	else if (guildID == 0) {
+		SystemNotice("You are not in a guild.");
 	}
 	else if (!IsLiveing()) {
 		SystemNotice("Dead pirates are unable to trade.");
 	}
-	else if (GetPlyCtrlCha()->IsBoat()) {
+	else if (pCtrlCha->IsBoat()) {
 		SystemNotice("Must be on land to use the guild bank.");
 	}
 	else if (!IsInArea(2)) {
@@ -977,114 +1041,123 @@ void CCharacter::Handle_GuildBankCmd(const net::msg::PmGuildBankMessage& msg) {
 	}
 	else {
 		const int cdtime = 3000;
-		GetPlyMainCha()->GuildBankCD = COOLDOWN + cdtime;
+		pMainCha->GuildBankCD = COOLDOWN + cdtime;
 
-		if (bankType == 0 && std::holds_alternative<net::msg::PmGuildBankOperData>(msg.data)) {
-			auto& operData = std::get<net::msg::PmGuildBankOperData>(msg.data);
-			Char chSrcType = static_cast<Char>(operData.srcType);
-			Short sSrcGrid = static_cast<Short>(operData.srcGrid);
-			Short sSrcNum = static_cast<Short>(operData.srcNum);
-			Char chTarType = static_cast<Char>(operData.tarType);
-			Short sTarGrid = static_cast<Short>(operData.tarGrid);
-			int guildID = GetGuildID();
-			std::vector<CTableGuild::BankLog> logs = game_db.GetGuildLog(guildID);
-
-			if (chTarType != chSrcType) {
-				CTableGuild::BankLog l;
-				CKitbag bag;
-
-				l.time = time(0);
-				l.quantity = sSrcNum;
-				l.userID = GetPlyMainCha()->m_ID;
-
-				if (chTarType == 0) {
-					game_db.GetGuildBank(guildID, &bag);
-					l.type = 2;
-				}
-				else if (chTarType == 1) {
-					bag = GetPlyMainCha()->m_CKitbag;
-					l.type = 3;
-				}
-				l.parameter = bag.GetID(sSrcGrid);
-				logs.push_back(l);
-			}
-			Short sRet = Cmd_GuildBankOper(chSrcType, sSrcGrid, sSrcNum, chTarType, sTarGrid);
-			if (sRet != enumITEMOPT_SUCCESS || !game_db.SetGuildLog(logs, guildID)) {
-				ItemOprateFailed(sRet);
-			}
-		}
-		else if (bankType == 1 && std::holds_alternative<net::msg::PmGuildBankGoldData>(msg.data)) {
+		if (bankType == 0) {
 			[&]() {
-				auto& goldData = std::get<net::msg::PmGuildBankGoldData>(msg.data);
-				Char action = static_cast<Char>(goldData.direction);
+				const auto* operData = std::get_if<net::msg::PmGuildBankOperData>(&msg.data);
+				if (!operData) {
+					ToLogService("security", LogLevel::Warning,
+								 "Guild bank item operation rejected: invalid payload type. cha={}, guild_id={}",
+								 GetName(), guildID);
+					return;
+				}
+				Char chSrcType = static_cast<Char>(operData->srcType);
+				Short sSrcGrid = static_cast<Short>(operData->srcGrid);
+				Short sSrcNum = static_cast<Short>(operData->srcNum);
+				Char chTarType = static_cast<Char>(operData->tarType);
+				Short sTarGrid = static_cast<Short>(operData->tarGrid);
+				if ((chSrcType != 0 && chSrcType != 1) || (chTarType != 0 && chTarType != 1) || sSrcNum <= 0) {
+					ItemOprateFailed(enumITEMOPT_ERROR_NONE);
+					return;
+				}
+				Short sRet = Cmd_GuildBankOper(chSrcType, sSrcGrid, sSrcNum, chTarType, sTarGrid);
+				if (sRet != enumITEMOPT_SUCCESS) {
+					ItemOprateFailed(sRet);
+				}
+			}();
+		}
+		else if (bankType == 1) {
+			[&]() {
+				const auto* goldData = std::get_if<net::msg::PmGuildBankGoldData>(&msg.data);
+				if (!goldData) {
+					ToLogService("security", LogLevel::Warning,
+								 "Guild bank gold operation rejected: invalid payload type. cha={}, guild_id={}",
+								 GetName(), guildID);
+					return;
+				}
+				Char action = static_cast<Char>(goldData->direction);
 
-				int guildID = GetGuildID();
-				int gold = static_cast<int>(goldData.gold);
+				if (goldData->gold <= 0 || goldData->gold > 2000000000LL) {
+					return;
+				}
+
+				int gold = static_cast<int>(goldData->gold);
 				int currentgold = getAttr(ATTR_GD);
 				unsigned long long guildGold = game_db.GetGuildBankGold(guildID);
 
-				unsigned long long maxGuildGold = 9223372036854775807LL;
-				int maxCharGold = 2000000000;
-				std::vector<CTableGuild::BankLog> logs = game_db.GetGuildLog(guildID);
-
+				const unsigned long long maxGuildGold = 9223372036854775807ULL;
+				const int maxCharGold = 2000000000;
 				int canTake = (emGldPermTakeBank & guildPermission);
 				int canGive = (emGldPermDepoBank & guildPermission);
 
-				CTableGuild::BankLog l;
+				CTableGuild::BankLog l{};
+				int charGoldDelta = 0;
+				int guildGoldDelta = 0;
 
 				if (action == 0 && canTake == emGldPermTakeBank) {
 					l.type = 0;
-					if (gold + currentgold > maxCharGold) {
+					if (currentgold >= maxCharGold) {
+						return;
+					}
+					if (gold > maxCharGold - currentgold) {
 						gold = maxCharGold - currentgold;
 					}
-					if (gold > guildGold) {
-						gold = guildGold;
+					if (static_cast<unsigned long long>(gold) > guildGold) {
+						gold = static_cast<int>(guildGold);
 					}
 					if (gold < 1) {
 						return;
 					}
+					charGoldDelta = gold;
+					guildGoldDelta = -gold;
 				}
 				else if (action == 1 && canGive == emGldPermDepoBank) {
 					l.type = 1;
 					if (gold > currentgold) {
 						gold = currentgold;
 					}
-					if (gold + guildGold > maxGuildGold) {
-						gold = maxGuildGold - guildGold;
+					if (guildGold >= maxGuildGold) {
+						return;
+					}
+					if (static_cast<unsigned long long>(gold) > maxGuildGold - guildGold) {
+						gold = static_cast<int>(maxGuildGold - guildGold);
 					}
 					if (gold < 1) {
 						return;
 					}
-					gold = 0 - gold;
+					charGoldDelta = -gold;
+					guildGoldDelta = gold;
 				}
 				else {
 					return;
 				}
 
-				if (game_db.UpdateGuildBankGold(guildID, -gold)) {
-					l.time = time(0);
-					l.parameter = gold > 0 ? gold : -gold;
-					l.quantity = 0;
-					l.userID = GetPlyMainCha()->m_ID;
+				l.time = time(0);
+				l.parameter = charGoldDelta > 0 ? charGoldDelta : -charGoldDelta;
+				l.quantity = 0;
+				l.userID = static_cast<short>(pMainCha->m_ID);
 
-					logs.push_back(l);
-					if (game_db.SetGuildLog(logs, guildID)) {
-						setAttr(ATTR_GD, currentgold + gold);
-						SynAttr(enumATTRSYN_TRADE);
-						SyncBoatAttr(enumATTRSYN_TRADE);
+				if (game_db.UpdateGuildBankGoldAndAppendLog(guildID, guildGoldDelta, l)) {
+					setAttr(ATTR_GD, currentgold + charGoldDelta);
+					SynAttr(enumATTRSYN_TRADE);
+					SyncBoatAttr(enumATTRSYN_TRADE);
 
-						auto WtPk = net::msg::serialize(net::msg::MmUpdateGuildBankGoldMessage{
-							static_cast<int64_t>(GetPlyMainCha()->GetGuildID())
-						});
-						ReflectINFof(this, WtPk);
-					}
+					auto WtPk = net::msg::serialize(net::msg::MmUpdateGuildBankGoldMessage{
+						static_cast<int64_t>(guildID)
+					});
+					ReflectINFof(this, WtPk);
+				}
+				else {
+					ToLogService("trade", LogLevel::Error, "Guild bank gold operation rejected by DB transaction. cha={}, guild_id={}, char_delta={}, guild_delta={}",
+						GetName(), guildID, charGoldDelta, guildGoldDelta);
 				}
 			}();
 		}
 	}
 
 	auto WtPk = net::msg::serialize(net::msg::MpGuildBankAckMessage{
-		static_cast<int64_t>(GetGuildID())
+		static_cast<int64_t>(guildID)
 	});
 	ReflectINFof(this, WtPk);
 }
@@ -1094,22 +1167,11 @@ void CCharacter::Handle_PushToGuildBank(const std::string& strItem) {
 	if (guildID == 0) {
 		return;
 	}
-	CKitbag pCSrcBag;
-	game_db.GetGuildBank(guildID, &pCSrcBag);
-	pCSrcBag.SetChangeFlag(false);
 
-	SItemGrid SPopItem;
-	String2Item(strItem.c_str(), &SPopItem);
+	ToLogService("security", LogLevel::Warning,
+				 "Rejected serialized guild bank item push. cha={}, guild_id={}, payload_size={}",
+				 GetName(), guildID, strItem.size());
 
-	short sSrcGridID = defKITBAG_DEFPUSH_POS;
-	if (pCSrcBag.Push(&SPopItem, sSrcGridID) == enumKBACT_ERROR_FULL) {
-		//drop item next to player?
-	}
-	else {
-		GetPlayer()->SynGuildBank(&pCSrcBag, enumSYN_KITBAG_BANK);
-		GetPlayer()->SetBankSaveFlag(0);
-		game_db.UpdateGuildBank(guildID, &pCSrcBag);
-	}
 	//let group know we have finished, so the next guild bank packet can be processed.
 	auto WtPk = net::msg::serialize(net::msg::MpGuildBankAckMessage{
 		static_cast<int64_t>(guildID)
@@ -1159,7 +1221,7 @@ void CCharacter::Handle_Say(const net::msg::CmSayMessage& sayMsg) {
 			DoCommand(sayMsg.content.c_str() + 1, static_cast<uLong>(sayMsg.content.size()));
 	}
 	else if (sayMsg.content.size() > 2 && sayMsg.content[0] == '$' && sayMsg.content[1] == '$') {
-		DoCommand_CheckStatus(sayMsg.content.c_str() + 3, static_cast<uLong>(sayMsg.content.size() - 2));
+		DoCommand_CheckStatus(sayMsg.content.c_str() + 2, static_cast<uLong>(sayMsg.content.size() - 2));
 	}
 	else {
 		auto chatRet = g_luaAPI.CallR<int>("HandleChat", static_cast<CCharacter*>(this), sayMsg.content.c_str());
@@ -1178,36 +1240,43 @@ void CCharacter::Handle_Say(const net::msg::CmSayMessage& sayMsg) {
 }
 
 void CCharacter::Handle_RequestTalk(uLong npcId, net::RPacket& pk) {
+	ToLogService("common", LogLevel::Debug, "Handle_RequestTalk called: npcId={}, remaining={}, payload={}",
+		npcId, pk.RemainingBytes(), pk.PayloadLength());
 	if (npcId == mission::g_WorldEudemon.GetID()) {
+		pk.ResetPosition();
+		ToLogService("common", LogLevel::Debug, "Handle_RequestTalk: reset packet for WorldEudemon. remaining={}, packet={}",
+			pk.RemainingBytes(), pk.PrintCommand());
 		mission::g_WorldEudemon.MsgProc(*this, pk);
 		return;
 	}
 	CCharacter* pCha = m_submap->FindCharacter(npcId, GetShape().centre);
-	if (pCha == NULL) return;
+	if (pCha == NULL) {
+		ToLogService("common", LogLevel::Warning, "Handle_RequestTalk: NPC not found, npcId={}", npcId);
+		return;
+	}
 	mission::CNpc* pNpc = pCha->IsNpc();
 	if (pNpc) {
+		ToLogService("common", LogLevel::Debug, "Handle_RequestTalk: calling Npc::MsgProc for npcId={} before reset. remaining={}, payload={}",
+			npcId, pk.RemainingBytes(), pk.PayloadLength());
+		pk.ResetPosition();
+		ToLogService("common", LogLevel::Debug, "Handle_RequestTalk: packet reset before Npc::MsgProc for npcId={}. remaining={}, packet={}",
+			npcId, pk.RemainingBytes(), pk.PrintCommand());
 		pNpc->MsgProc(*this, pk);
 		return;
 	}
 	else {
-		lua_getglobal(g_pLuaState, "extNpcNpcProc");
-		if (!lua_isfunction(g_pLuaState, -1)) {
-			lua_pop(g_pLuaState, 1);
-			return;
-		}
-
-		luabridge::push(g_pLuaState, static_cast<CCharacter*>(this));
-		luabridge::push(g_pLuaState, static_cast<CCharacter*>(pCha));
-		luabridge::push(g_pLuaState, &pk);
-
-		int nStatus = lua_pcall(g_pLuaState, 3, 0, 0);
-		lua_settop(g_pLuaState, 0);
+		pk.ResetPosition();
+		g_luaAPI.Call("extNpcNpcProc", static_cast<CCharacter*>(this), static_cast<CCharacter*>(pCha), &pk);
 	}
 }
 
 void CCharacter::Handle_DailyBuffRequest() {
 	CCharacter* pCMainCha = GetPlyMainCha();
 	CPlayer* pCPly = GetPlayer();
+	if (!pCMainCha || !pCPly || !pCPly->GetMainCha() || !pCPly->GetCtrlCha()) {
+		ToLogService("security", LogLevel::Warning, "Daily buff request rejected: invalid character context. cha={}", GetName());
+		return;
+	}
 	if (pCMainCha->m_CKitbag.IsLock() || pCMainCha->m_CKitbag.IsPwdLocked() || pCPly->GetStallData() || pCPly->
 		GetMainCha()->GetTradeData()) {
 		SystemNotice("Bag is currently locked.");
@@ -1222,7 +1291,9 @@ void CCharacter::Handle_DailyBuffRequest() {
 		return;
 	}
 
-	g_luaAPI.Call("DailyBuffRequest", static_cast<CCharacter*>(this));
+	if (!g_luaAPI.Call("DailyBuffRequest", static_cast<CCharacter*>(this))) {
+		SystemNotice("Daily buff request is temporarily unavailable.");
+	}
 }
 
 void CCharacter::Handle_RefreshData(const net::msg::CmRefreshDataMessage& msg) {
@@ -1262,16 +1333,26 @@ void CCharacter::Handle_ItemForgeAsk(const net::msg::CmItemForgeGroupAskMessage&
 		ForgeAction(false);
 		return;
 	}
-	SForgeItem SFgeItem;
+	SForgeItem SFgeItem = {};
 	for (int i = 0; i < defMAX_ITEM_FORGE_GROUP; i++) {
+		if (msg.groups[i].cells.size() > defMAX_KBITEM_NUM_PER_TYPE) {
+			ForgeAction(false);
+			return;
+		}
 		SFgeItem.SGroup[i].sGridNum = static_cast<short>(msg.groups[i].cells.size());
 		if (SFgeItem.SGroup[i].sGridNum < 0 || SFgeItem.SGroup[i].sGridNum > defMAX_KBITEM_NUM_PER_TYPE) {
 			ForgeAction(false);
 			return;
 		}
 		for (short j = 0; j < SFgeItem.SGroup[i].sGridNum; j++) {
-			SFgeItem.SGroup[i].SGrid[j].sGridID = static_cast<short>(msg.groups[i].cells[j].posId);
-			SFgeItem.SGroup[i].SGrid[j].sItemNum = static_cast<short>(msg.groups[i].cells[j].num);
+			const int64_t posId = msg.groups[i].cells[j].posId;
+			const int64_t num = msg.groups[i].cells[j].num;
+			if (posId < 0 || posId > kPacketShortMax || num <= 0 || num > kPacketShortMax) {
+				ForgeAction(false);
+				return;
+			}
+			SFgeItem.SGroup[i].SGrid[j].sGridID = static_cast<short>(posId);
+			SFgeItem.SGroup[i].SGrid[j].sItemNum = static_cast<short>(num);
 		}
 	}
 	Cmd_ItemForgeAsk(static_cast<Char>(msg.type), &SFgeItem);
@@ -1283,15 +1364,23 @@ void CCharacter::Handle_ItemLotteryAsk(const net::msg::CmItemLotteryGroupAskMess
 		return;
 	}
 
-	SLotteryItem SLtrItem;
-	for (int i = 0; i < defMAX_ITEM_LOTTERY_GROUP; i++) {
+	SLotteryItem SLtrItem = {};
+	for (int i = 0; i < 3; i++) {
+		if (msg.groups[i].cells.size() > defMAX_KBITEM_NUM_PER_TYPE) {
+			return;
+		}
 		SLtrItem.SGroup[i].sGridNum = static_cast<short>(msg.groups[i].cells.size());
 		if (SLtrItem.SGroup[i].sGridNum < 0 || SLtrItem.SGroup[i].sGridNum > defMAX_KBITEM_NUM_PER_TYPE) {
 			return;
 		}
 		for (short j = 0; j < SLtrItem.SGroup[i].sGridNum; j++) {
-			SLtrItem.SGroup[i].SGrid[j].sGridID = static_cast<short>(msg.groups[i].cells[j].posId);
-			SLtrItem.SGroup[i].SGrid[j].sItemNum = static_cast<short>(msg.groups[i].cells[j].num);
+			const int64_t posId = msg.groups[i].cells[j].posId;
+			const int64_t num = msg.groups[i].cells[j].num;
+			if (posId < 0 || posId > kPacketShortMax || num <= 0 || num > kPacketShortMax) {
+				return;
+			}
+			SLtrItem.SGroup[i].SGrid[j].sGridID = static_cast<short>(posId);
+			SLtrItem.SGroup[i].SGrid[j].sItemNum = static_cast<short>(num);
 		}
 	}
 	Cmd_ItemLotteryAsk(&SLtrItem);
@@ -1299,11 +1388,20 @@ void CCharacter::Handle_ItemLotteryAsk(const net::msg::CmItemLotteryGroupAskMess
 
 void CCharacter::Handle_LifeSkillAsk(const net::msg::CmLifeSkillCraftMessage& craftMsg) {
 	long type = static_cast<long>(craftMsg.skillType);
+	if (type < 0 || type >= 4) {
+		return;
+	}
 	int posCount = net::msg::kLifeSkillNeedItemNum[type];
+	if (craftMsg.positions.size() < static_cast<size_t>(posCount)) {
+		return;
+	}
 
-	SLifeSkillItem LifeSkillItem;
+	SLifeSkillItem LifeSkillItem = {};
 	LifeSkillItem.sbagCount = static_cast<short>(posCount);
 	for (int i = 0; i < posCount; i++) {
+		if (craftMsg.positions[i] < 0 || craftMsg.positions[i] > kPacketShortMax) {
+			return;
+		}
 		LifeSkillItem.sGridID[i] = static_cast<short>(craftMsg.positions[i]);
 	}
 	switch (type) {
@@ -1325,6 +1423,9 @@ void CCharacter::Handle_LifeSkillAsk(const net::msg::CmLifeSkillCraftMessage& cr
 		break;
 	}
 	case 2: {
+		if (craftMsg.extraParam < kPacketShortMin || craftMsg.extraParam > kPacketShortMax) {
+			return;
+		}
 		short sret = static_cast<short>(craftMsg.extraParam);
 		string strVer[3];
 		Util_ResolveTextLine(GetPlayer()->GetLifeSkillinfo().c_str(), strVer, 3, ',');
@@ -1346,6 +1447,9 @@ void CCharacter::Handle_LifeSkillAsk(const net::msg::CmLifeSkillCraftMessage& cr
 		break;
 	}
 	case 3: {
+		if (craftMsg.extraParam < kPacketShortMin || craftMsg.extraParam > kPacketShortMax) {
+			return;
+		}
 		LifeSkillItem.sReturn = static_cast<short>(craftMsg.extraParam);
 		break;
 	}
@@ -1355,26 +1459,43 @@ void CCharacter::Handle_LifeSkillAsk(const net::msg::CmLifeSkillCraftMessage& cr
 
 void CCharacter::Handle_LifeSkillAsr(const net::msg::CmLifeSkillCraftMessage& craftAsrMsg) {
 	long type = static_cast<long>(craftAsrMsg.skillType);
+	if (type < 0 || type >= 4) {
+		return;
+	}
 	int posCount = net::msg::kLifeSkillNeedItemNum[type];
+	if (craftAsrMsg.positions.size() < static_cast<size_t>(posCount)) {
+		return;
+	}
 
-	SLifeSkillItem LifeSkillItem;
+	SLifeSkillItem LifeSkillItem = {};
 	LifeSkillItem.sbagCount = static_cast<short>(posCount);
 	for (int i = 0; i < posCount; i++) {
+		if (craftAsrMsg.positions[i] < 0 || craftAsrMsg.positions[i] > kPacketShortMax) {
+			return;
+		}
 		LifeSkillItem.sGridID[i] = static_cast<short>(craftAsrMsg.positions[i]);
 	}
 
 	switch (type) {
 	case 0: {
 		LifeSkillItem.sReturn = 1;
+		break;
 	}
 	case 1: {
 		LifeSkillItem.sReturn = 0;
+		break;
 	}
 	case 2: {
+		if (craftAsrMsg.extraParam < kPacketShortMin || craftAsrMsg.extraParam > kPacketShortMax) {
+			return;
+		}
 		LifeSkillItem.sReturn = static_cast<short>(craftAsrMsg.extraParam);
 		break;
 	}
 	case 3: {
+		if (craftAsrMsg.extraParam < kPacketShortMin || craftAsrMsg.extraParam > kPacketShortMax) {
+			return;
+		}
 		LifeSkillItem.sReturn = static_cast<short>(craftAsrMsg.extraParam);
 		break;
 	}
@@ -1388,16 +1509,7 @@ void CCharacter::Handle_StoreCommand(uShort usCmd, net::RPacket& pk) {
 	if (!pMainCha->IsStoreEnable()) {
 		return;
 	}
-	lua_getglobal(g_pLuaState, "operateIGS");
-	if (!lua_isfunction(g_pLuaState, -1)) {
-		lua_pop(g_pLuaState, 1);
-		return;
-	}
-
-	luabridge::push(g_pLuaState, static_cast<CCharacter*>(this));
-	luabridge::push(g_pLuaState, &pk);
-	int nStatus = lua_pcall(g_pLuaState, 2, 0, 0);
-	lua_settop(g_pLuaState, 0);
+	g_luaAPI.Call("operateIGS", static_cast<CCharacter*>(this), &pk);
 
 	if (usCmd == CMD_CM_STORE_CLOSE) {
 		CCharacter* pMainCha = GetPlyMainCha();
@@ -1461,6 +1573,9 @@ void CCharacter::Handle_TigerStop(const net::msg::CmTigerStopMessage& msg) {
 void CCharacter::Handle_VolunteerOpen(const net::msg::CmVolunteerOpenMessage& cmMsg) {
 	CCharacter* pMainCha = GetPlyMainCha();
 	short sNum = static_cast<short>(cmMsg.num);
+	if (sNum <= 0 || sNum > kVolunteerPageSizeMax) {
+		return;
+	}
 
 	int nVolNum = g_pGameApp->GetVolNum();
 	int nStart = 0;
@@ -1488,6 +1603,9 @@ void CCharacter::Handle_VolunteerList(const net::msg::CmVolunteerListMessage& cm
 	CCharacter* pMainCha = GetPlyMainCha();
 	short sPage = static_cast<short>(cmMsg.page);
 	short sNum = static_cast<short>(cmMsg.num);
+	if (sPage <= 0 || sNum <= 0 || sNum > kVolunteerPageSizeMax) {
+		return;
+	}
 
 	int nVolNum = g_pGameApp->GetVolNum();
 	int nStart = (sPage - 1) * sNum;
@@ -1512,6 +1630,10 @@ void CCharacter::Handle_VolunteerList(const net::msg::CmVolunteerListMessage& cm
 
 void CCharacter::Handle_VolunteerSel(const net::msg::CmVolunteerSelMessage& cmMsg) {
 	CCharacter* pMainCha = GetPlyMainCha();
+	if (!pMainCha || !GetPlyCtrlCha() || !GetPlyCtrlCha()->GetSubMap()) {
+		ToLogService("security", LogLevel::Warning, "Volunteer select rejected: invalid requester context. cha={}", GetName());
+		return;
+	}
 	if (pMainCha->GetLevel() < 8) {
 		pMainCha->PopupNotice("Only players lv8 and above can request party!");
 		return;
@@ -1528,6 +1650,11 @@ void CCharacter::Handle_VolunteerSel(const net::msg::CmVolunteerSelMessage& cmMs
 	if (pTarCha == pMainCha) {
 		//pMainCha->SystemNotice("!");
 		pMainCha->SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00013));
+		return;
+	}
+
+	if (!pTarCha->GetPlyCtrlCha() || !pTarCha->GetPlyCtrlCha()->GetSubMap()) {
+		pMainCha->SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00012), szName.c_str());
 		return;
 	}
 
@@ -1624,11 +1751,11 @@ void CCharacter::Handle_GameRequestPin(const net::msg::CmGameRequestPinMessage& 
 	if (!pMainCha)
 		return;
 
-	if (requestType == NULL)
+	if (requestType == 0)
 		return;
 
 	if (!IsReqPosEqualRealPos()) {
-		requestType = NULL;
+		requestType = 0;
 		return;
 	}
 
@@ -1637,7 +1764,11 @@ void CCharacter::Handle_GameRequestPin(const net::msg::CmGameRequestPinMessage& 
 		return;
 
 	CPlayer* pCply = pMainCha->GetPlayer();
-	cChar* szPwd2 = pCply->GetPassword();
+	if (!pCply)
+		return;
+	const char* szPwd2 = pCply->GetPassword();
+	if (!szPwd2)
+		return;
 	if ((szPwd2[0] == 0) || (!strcmp(szPwd.c_str(), szPwd2))) {
 		auto pinRet = g_luaAPI.CallR<int>("HandlePinRequest", static_cast<CCharacter*>(this), (int)requestType);
 		if (!pinRet.value_or(0))
@@ -1652,6 +1783,9 @@ void CCharacter::Handle_MasterInvite(const net::msg::CmMasterInviteMessage& cmMs
 	CCharacter* pMainCha = GetPlyMainCha();
 	std::string szName = cmMsg.name;
 	DWORD dwCharID = static_cast<DWORD>(cmMsg.chaId);
+	if (!pMainCha || !pMainCha->GetSubMap()) {
+		return;
+	}
 
 	if (IsBoat()) {
 		//SystemNotice("!");
@@ -1689,7 +1823,8 @@ void CCharacter::Handle_MasterInvite(const net::msg::CmMasterInviteMessage& cmMs
 		pMainCha->SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00022));
 		return;
 	}
-	if (!pTarCha->GetPlayer()->CanReceiveRequests()) {
+	CPlayer* pTarPlayer = pTarCha->GetPlayer();
+	if (!pTarPlayer || !pTarPlayer->CanReceiveRequests()) {
 		pMainCha->SystemNotice("%s is currently offline. Unable to send request!", pMainCha->GetName());
 		return;
 	}
@@ -1847,12 +1982,16 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		}
 		ResetPosState();
 
-		const auto& moveData = std::get<net::msg::CmActionMoveInputData>(msg.data);
-		cChar* pData = moveData.pathData.data();
-		uShort ulTurnNum = static_cast<uShort>(moveData.pathData.size());
+		const auto* moveData = std::get_if<net::msg::CmActionMoveInputData>(&msg.data);
+		if (!moveData) {
+			ToLogService("security", LogLevel::Warning, "BeginAction MOVE rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		cChar* pData = moveData->pathData.data();
+		uShort ulTurnNum = static_cast<uShort>(moveData->pathData.size());
 		Point Path[defMOVE_INFLEXION_NUM];
 		Char chPointNum;
-		if (!pData) {
+		if (!pData || ulTurnNum == 0 || (ulTurnNum % sizeof(Point)) != 0) {
 			FailedActionNoti(enumACTION_MOVE, enumFACTION_MOVEPATH);
 			//SystemNotice("\n");
 			SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00036));
@@ -1864,7 +2003,13 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 			SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00037), ulTurnNum / sizeof(Point), defMOVE_INFLEXION_NUM);
 			break;
 		}
-		memcpy(Path, pData, chPointNum * sizeof(Point));
+		const size_t movePathBytes = static_cast<size_t>(chPointNum) * sizeof(Point);
+		if (movePathBytes > sizeof(Path)) {
+			FailedActionNoti(enumACTION_MOVE, enumFACTION_MOVEPATH);
+			SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00036));
+			break;
+		}
+		memcpy(Path, pData, movePathBytes);
 
 		Cmd_BeginMove((Short)m_dwPing, Path, chPointNum);
 	}
@@ -1904,16 +2049,20 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		}
 		ResetPosState();
 
-		const auto& skillData = std::get<net::msg::CmActionSkillInputData>(msg.data);
-		char chMove = static_cast<char>(skillData.chMove);
+		const auto* skillData = std::get_if<net::msg::CmActionSkillInputData>(&msg.data);
+		if (!skillData) {
+			ToLogService("security", LogLevel::Warning, "BeginAction SKILL rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		char chMove = static_cast<char>(skillData->chMove);
 		if (chMove == 2) // 
 		{
 			// 
 			Point Path[defMOVE_INFLEXION_NUM];
 			Char chPointNum;
-			cChar* pData = skillData.pathData.data();
-			uShort ulTurnNum = static_cast<uShort>(skillData.pathData.size());
-			if (!pData) {
+			cChar* pData = skillData->pathData.data();
+			uShort ulTurnNum = static_cast<uShort>(skillData->pathData.size());
+			if (!pData || ulTurnNum == 0 || (ulTurnNum % sizeof(Point)) != 0) {
 				FailedActionNoti(enumACTION_SKILL, enumFACTION_MOVEPATH);
 				//SystemNotice("\n");
 				SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00036));
@@ -1926,11 +2075,17 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 				SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00037), ulTurnNum / sizeof(Point), defMOVE_INFLEXION_NUM);
 				break;
 			}
-			memcpy(Path, pData, chPointNum * sizeof(Point));
+			const size_t skillPathBytes = static_cast<size_t>(chPointNum) * sizeof(Point);
+			if (skillPathBytes > sizeof(Path)) {
+				FailedActionNoti(enumACTION_SKILL, enumFACTION_MOVEPATH);
+				SystemNotice(RES_STRING(GM_CHARACTERPRL_CPP_00036));
+				break;
+			}
+			memcpy(Path, pData, skillPathBytes);
 			// 
-			dbc::uLong ulSkillID = static_cast<dbc::uLong>(skillData.skillId);
-			Long lTarInfo1 = static_cast<Long>(skillData.tarInfo1);
-			Long lTarInfo2 = static_cast<Long>(skillData.tarInfo2);
+			dbc::uLong ulSkillID = static_cast<dbc::uLong>(skillData->skillId);
+			Long lTarInfo1 = static_cast<Long>(skillData->tarInfo1);
+			Long lTarInfo2 = static_cast<Long>(skillData->tarInfo2);
 
 			CSkillRecord* pRec = GetSkillRecordInfo(ulSkillID);
 			if (!pRec) {
@@ -1959,8 +2114,12 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 			return;
 		}
 
-		const auto& d = std::get<net::msg::CmActionStopStateData>(msg.data);
-		Short sStateID = static_cast<Short>(d.stateId);
+		const auto* d = std::get_if<net::msg::CmActionStopStateData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction STOP_STATE rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sStateID = static_cast<Short>(d->stateId);
 
 		CSkillStateRecord* pSSkillState = GetCSkillStateRecordInfo((uChar)sStateID);
 		if (!pSSkillState)
@@ -1980,12 +2139,16 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		m_SSeat.chIsSeat = 0;
 
 		m_SLean.ulPacketID = ulPacketId;
-		const auto& d = std::get<net::msg::CmActionLeanData>(msg.data);
-		m_SLean.lPose = static_cast<Long>(d.pose);
-		m_SLean.lAngle = static_cast<Long>(d.angle);
-		m_SLean.lPosX = static_cast<Long>(d.posX);
-		m_SLean.lPosY = static_cast<Long>(d.posY);
-		m_SLean.lHeight = static_cast<Long>(d.height);
+		const auto* d = std::get_if<net::msg::CmActionLeanData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction LEAN rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		m_SLean.lPose = static_cast<Long>(d->pose);
+		m_SLean.lAngle = static_cast<Long>(d->angle);
+		m_SLean.lPosX = static_cast<Long>(d->posX);
+		m_SLean.lPosY = static_cast<Long>(d->posY);
+		m_SLean.lHeight = static_cast<Long>(d->height);
 		m_SLean.chState = 0;
 
 		//  : /  std::variant
@@ -2010,9 +2173,13 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	///item picks
 	case enumACTION_ITEM_PICK: // 
 	{
-		const auto& d = std::get<net::msg::CmActionItemPickData>(msg.data);
-		Long lWorldID = static_cast<Long>(d.worldId);
-		Long lHandle = static_cast<Long>(d.handle);
+		const auto* d = std::get_if<net::msg::CmActionItemPickData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_PICK rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Long lWorldID = static_cast<Long>(d->worldId);
+		Long lHandle = static_cast<Long>(d->handle);
 
 		Short sRet = Cmd_PickupItem(lWorldID, lHandle);
 		if (sRet != enumITEMOPT_SUCCESS)
@@ -2021,11 +2188,15 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	break;
 	case enumACTION_ITEM_THROW: // 
 	{
-		const auto& d = std::get<net::msg::CmActionItemThrowData>(msg.data);
-		Short sGridID = static_cast<Short>(d.gridId);
-		Short sNum = static_cast<Short>(d.num);
-		Long lPosX = static_cast<Long>(d.posX);
-		Long lPosY = static_cast<Long>(d.posY);
+		const auto* d = std::get_if<net::msg::CmActionItemThrowData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_THROW rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sGridID = static_cast<Short>(d->gridId);
+		Short sNum = static_cast<Short>(d->num);
+		Long lPosX = static_cast<Long>(d->posX);
+		Long lPosY = static_cast<Long>(d->posY);
 
 		Short sRet = Cmd_ThrowItem(0, sGridID, &sNum, lPosX, lPosY);
 		if (sRet != enumITEMOPT_SUCCESS)
@@ -2034,9 +2205,13 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	break;
 	case enumACTION_ITEM_USE: // 
 	{
-		const auto& d = std::get<net::msg::CmActionItemUseData>(msg.data);
-		Short sFromGridID = static_cast<Short>(d.fromGridId);
-		Short sToGridID = static_cast<Short>(d.toGridId);
+		const auto* d = std::get_if<net::msg::CmActionItemUseData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_USE rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sFromGridID = static_cast<Short>(d->fromGridId);
+		Short sToGridID = static_cast<Short>(d->toGridId);
 
 		Short sRet = Cmd_UseItem(0, sFromGridID, 0, sToGridID);
 		if (sRet != enumITEMOPT_SUCCESS)
@@ -2050,14 +2225,18 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		Char chDir;
 		Long lParam1, lParam2;
 
-		const auto& d = std::get<net::msg::CmActionItemUnfixData>(msg.data);
-		Char chLinkID = static_cast<Char>(d.linkId);
-		Short sGridID = static_cast<Short>(d.gridId);
+		const auto* d = std::get_if<net::msg::CmActionItemUnfixData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_UNFIX rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Char chLinkID = static_cast<Char>(d->linkId);
+		Short sGridID = static_cast<Short>(d->gridId);
 		if (sGridID == -2) // 
 		{
 			chDir = 0;
-			lParam1 = static_cast<Long>(d.param1);
-			lParam2 = static_cast<Long>(d.param2);
+			lParam1 = static_cast<Long>(d->param1);
+			lParam2 = static_cast<Long>(d->param2);
 		}
 		else if (sGridID == -1) // 
 		{
@@ -2071,6 +2250,10 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 			lParam1 = 0;
 			lParam2 = sGridID;
 		}
+		else {
+			ItemOprateFailed(enumITEMOPT_ERROR_NONE);
+			break;
+		}
 
 
 		Short sUnfixNum = 0;
@@ -2081,10 +2264,14 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	break;
 	case enumACTION_ITEM_POS: // 
 	{
-		const auto& d = std::get<net::msg::CmActionItemPosData>(msg.data);
-		Short sSrcGrid = static_cast<Short>(d.srcGrid);
-		Short sSrcNum = static_cast<Short>(d.srcNum);
-		Short sTarGrid = static_cast<Short>(d.tarGrid);
+		const auto* d = std::get_if<net::msg::CmActionItemPosData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_POS rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sSrcGrid = static_cast<Short>(d->srcGrid);
+		Short sSrcNum = static_cast<Short>(d->srcNum);
+		Short sTarGrid = static_cast<Short>(d->tarGrid);
 
 		Short sRet = Cmd_ItemSwitchPos(0, sSrcGrid, sSrcNum, sTarGrid);
 		if (sRet != enumITEMOPT_SUCCESS)
@@ -2093,10 +2280,14 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	break;
 	case enumACTION_KITBAGTMP_DRAG: //
 	{
-		const auto& d = std::get<net::msg::CmActionItemPosData>(msg.data);
-		Short sSrcGrid = static_cast<Short>(d.srcGrid);
-		Short sSrcNum = static_cast<Short>(d.srcNum);
-		Short sTarGrid = static_cast<Short>(d.tarGrid);
+		const auto* d = std::get_if<net::msg::CmActionItemPosData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction KITBAGTMP_DRAG rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sSrcGrid = static_cast<Short>(d->srcGrid);
+		Short sSrcNum = static_cast<Short>(d->srcNum);
+		Short sTarGrid = static_cast<Short>(d->tarGrid);
 
 		Short sRet = Cmd_DragItem(sSrcGrid, sSrcNum, sTarGrid);
 		if (sRet != enumITEMOPT_SUCCESS)
@@ -2105,8 +2296,12 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	break;
 	case enumACTION_ITEM_DELETE: // 
 	{
-		const auto& d = std::get<net::msg::CmActionItemDeleteData>(msg.data);
-		Short sFromGridID = static_cast<Short>(d.fromGridId);
+		const auto* d = std::get_if<net::msg::CmActionItemDeleteData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_DELETE rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sFromGridID = static_cast<Short>(d->fromGridId);
 
 		Short sOptNum = 0;
 		Short sRet = Cmd_DelItem(0, sFromGridID, &sOptNum);
@@ -2116,17 +2311,25 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	break;
 	case enumACTION_ITEM_INFO: // 
 	{
-		const auto& d = std::get<net::msg::CmActionViewItemData>(msg.data);
-		ViewItemInfo(d);
+		const auto* d = std::get_if<net::msg::CmActionViewItemData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction ITEM_INFO rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		ViewItemInfo(*d);
 	}
 	break;
 	case enumACTION_BANK: {
-		const auto& d = std::get<net::msg::CmActionBankData>(msg.data);
-		Char chSrcType = static_cast<Char>(d.srcType);
-		Short sSrcGrid = static_cast<Short>(d.srcGrid);
-		Short sSrcNum = static_cast<Short>(d.srcNum);
-		Char chTarType = static_cast<Char>(d.tarType);
-		Short sTarGrid = static_cast<Short>(d.tarGrid);
+		const auto* d = std::get_if<net::msg::CmActionBankData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction BANK rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Char chSrcType = static_cast<Char>(d->srcType);
+		Short sSrcGrid = static_cast<Short>(d->srcGrid);
+		Short sSrcNum = static_cast<Short>(d->srcNum);
+		Char chTarType = static_cast<Char>(d->tarType);
+		Short sTarGrid = static_cast<Short>(d->tarGrid);
 		Short sRet;
 
 		sRet = Cmd_BankOper(chSrcType, sSrcGrid, sSrcNum, chTarType, sTarGrid);
@@ -2158,17 +2361,19 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		logsMsg.worldId = m_ID;
 		logsMsg.packetId = ulPacketId;
 		logsMsg.totalSize = logs.size();
-		for (int i = 1; i <= 13; i++) {
-			if (i > (int)logs.size()) {
+		for (size_t offset = 0; offset < 13; offset++) {
+			if (offset >= logs.size()) {
 				logsMsg.terminated = true;
 				break;
 			}
+			const size_t logIndex = logs.size() - 1 - offset;
+			const auto& log = logs.at(logIndex);
 			net::msg::GuildBankLogEntry e;
-			e.type = logs.at(logs.size() - i).type;
-			e.time = logs.at(logs.size() - i).time;
-			e.parameter = logs.at(logs.size() - i).parameter;
-			e.quantity = logs.at(logs.size() - i).quantity;
-			e.userId = logs.at(logs.size() - i).userID;
+			e.type = log.type;
+			e.time = log.time;
+			e.parameter = log.parameter;
+			e.quantity = log.quantity;
+			e.userId = log.userID;
 			logsMsg.logs.push_back(e);
 		}
 		auto WtPk = net::msg::serialize(logsMsg);
@@ -2183,24 +2388,35 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		}
 		std::vector<CTableGuild::BankLog> logs = game_db.GetGuildLog(guildID);
 
-		const auto& reqData = std::get<net::msg::CmActionRequestGuildLogsData>(msg.data);
-		uShort curSize = static_cast<uShort>(reqData.curSize);
+		const auto* reqData = std::get_if<net::msg::CmActionRequestGuildLogsData>(&msg.data);
+		if (!reqData) {
+			ToLogService("security", LogLevel::Warning, "BeginAction REQUESTGUILDLOGS rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
 
 		net::msg::McRequestGuildLogsMessage respMsg;
 		respMsg.worldId = m_ID;
 		respMsg.packetId = ulPacketId;
-		for (int i = 1; i <= 13; i++) {
-			if ((int)(curSize + i) > (int)logs.size()) {
-				respMsg.terminated = true;
-				break;
+		if (reqData->curSize < 0 || static_cast<uint64_t>(reqData->curSize) >= static_cast<uint64_t>(logs.size())) {
+			respMsg.terminated = true;
+		} else {
+			const size_t curSize = static_cast<size_t>(reqData->curSize);
+			for (size_t offset = 0; offset < 13; offset++) {
+				const size_t absoluteOffset = curSize + offset;
+				if (absoluteOffset >= logs.size()) {
+					respMsg.terminated = true;
+					break;
+				}
+				const size_t logIndex = logs.size() - 1 - absoluteOffset;
+				const auto& log = logs.at(logIndex);
+				net::msg::GuildBankLogEntry e;
+				e.type = log.type;
+				e.time = log.time;
+				e.parameter = log.parameter;
+				e.quantity = log.quantity;
+				e.userId = log.userID;
+				respMsg.logs.push_back(e);
 			}
-			net::msg::GuildBankLogEntry e;
-			e.type = logs.at(logs.size() - curSize - i).type;
-			e.time = logs.at(logs.size() - curSize - i).time;
-			e.parameter = logs.at(logs.size() - curSize - i).parameter;
-			e.quantity = logs.at(logs.size() - curSize - i).quantity;
-			e.userId = logs.at(logs.size() - curSize - i).userID;
-			respMsg.logs.push_back(e);
 		}
 		auto WtPk = net::msg::serialize(respMsg);
 
@@ -2208,10 +2424,14 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		break;
 	}
 	case enumACTION_SHORTCUT: {
-		const auto& d = std::get<net::msg::CmActionShortcutData>(msg.data);
-		char chIndex = static_cast<char>(d.index);
-		char chType = static_cast<char>(d.type);
-		short sGrid = static_cast<short>(d.grid);
+		const auto* d = std::get_if<net::msg::CmActionShortcutData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction SHORTCUT rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		char chIndex = static_cast<char>(d->index);
+		char chType = static_cast<char>(d->type);
+		short sGrid = static_cast<short>(d->grid);
 
 		if (chIndex < 0 || chIndex >= SHORT_CUT_NUM)
 			break;
@@ -2237,9 +2457,13 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	}
 	break;
 	case enumACTION_TEMP: {
-		const auto& d = std::get<net::msg::CmActionTempData>(msg.data);
-		m_STempChaPart.sItemID = static_cast<short>(d.itemId);
-		m_STempChaPart.sPartID = static_cast<short>(d.partId);
+		const auto* d = std::get_if<net::msg::CmActionTempData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction TEMP rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		m_STempChaPart.sItemID = static_cast<short>(d->itemId);
+		m_STempChaPart.sPartID = static_cast<short>(d->partId);
 
 		//  :     std::variant
 		{
@@ -2257,21 +2481,29 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	}
 	break;
 	case enumACTION_EVENT: {
-		const auto& d = std::get<net::msg::CmActionEventData>(msg.data);
-		Long lID = static_cast<Long>(d.worldId);
-		Long lHandle = static_cast<Long>(d.handle);
+		const auto* d = std::get_if<net::msg::CmActionEventData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction EVENT rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Long lID = static_cast<Long>(d->worldId);
+		Long lHandle = static_cast<Long>(d->handle);
 		Entity* pCObj = g_pGameApp->IsLiveingEntity(lID, lHandle);
 		if (!pCObj) {
 			break;
 		}
-		uShort usEventID = static_cast<uShort>(d.eventId);
+		uShort usEventID = static_cast<uShort>(d->eventId);
 		ExecuteEvent(pCObj, usEventID);
 	}
 	break;
 	case enumACTION_FACE: {
-		const auto& d = std::get<net::msg::CmActionFaceData>(msg.data);
-		Short sAngle = static_cast<Short>(d.angle);
-		Short sPose = static_cast<Short>(d.pose);
+		const auto* d = std::get_if<net::msg::CmActionFaceData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction FACE rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sAngle = static_cast<Short>(d->angle);
+		Short sPose = static_cast<Short>(d->pose);
 
 		//  :    std::variant
 		{
@@ -2295,9 +2527,13 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 		if (GetMoveState() == enumMSTATE_ON || GetFightState() == enumFSTATE_ON || !GetActControl(enumACTCONTROL_MOVE))
 			break;
 
-		const auto& d = std::get<net::msg::CmActionFaceData>(msg.data);
-		Short sAngle = static_cast<Short>(d.angle);
-		Short sPose = static_cast<Short>(d.pose);
+		const auto* d = std::get_if<net::msg::CmActionFaceData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction SKILL_POSE rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		Short sAngle = static_cast<Short>(d->angle);
+		Short sPose = static_cast<Short>(d->pose);
 
 		//  :    std::variant
 		net::msg::McCharacterActionMessage actionMsg;
@@ -2313,7 +2549,7 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 			break;
 
 		// 
-		dbc::uLong ulSkillID = 202;
+		dbc::uLong ulSkillID = kSeatPoseSkillId;
 		CSkillRecord* pCSkill = GetSkillRecordInfo(ulSkillID);
 		if (!pCSkill) {
 			break;
@@ -2338,8 +2574,12 @@ void CCharacter::BeginAction(const net::msg::CmBeginActionMessage& msg) {
 	}
 	break;
 	case enumACTION_PK_CTRL: {
-		const auto& d = std::get<net::msg::CmActionPkCtrlData>(msg.data);
-		if (d.ctrl)
+		const auto* d = std::get_if<net::msg::CmActionPkCtrlData>(&msg.data);
+		if (!d) {
+			ToLogService("security", LogLevel::Warning, "BeginAction PK_CTRL rejected: invalid payload type. cha={}", GetName());
+			break;
+		}
+		if (d->ctrl)
 			Cmd_SetInPK();
 		else
 			Cmd_SetInPK(false);
@@ -2405,6 +2645,11 @@ void CCharacter::Cmd_ChangeHair(net::RPacket& pk) {
 				Prl_ChangeHairResult(0, szRes);
 				return;
 			}
+			if (sValidCnt >= defHAIR_MAX_ITEM) {
+				if (_snprintf_s(szRes, sizeof(szRes), _TRUNCATE, RES_STRING(GM_CHARACTERPRL_CPP_00044)) < 0) szRes[0] = '\0';
+				Prl_ChangeHairResult(0, szRes);
+				return;
+			}
 			sValidGrid[sValidCnt][0] = sGridLoc;
 			sValidGrid[sValidCnt][1] = sNeedItemID;
 			sValidGrid[sValidCnt][2] = (short)(pHair->dwNeedItem[i][1]); // 
@@ -2446,7 +2691,7 @@ void CCharacter::Cmd_ChangeHair(net::RPacket& pk) {
 
 	SetLookChangeFlag(true);
 	// 10%
-	if (rand() % 100 < 10 && pHair->GetFailItemNum() > 0) {
+	if (rand() % kHairFailRollMax < kHairFailPercent && pHair->GetFailItemNum() > 0) {
 		int nRandFail = rand() % pHair->GetFailItemNum();
 		short sFailHair = (short)(pHair->dwFailItemID[nRandFail]);
 		m_SChaPart.sHairID = sFailHair;

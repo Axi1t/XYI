@@ -87,8 +87,9 @@ namespace mission
 		BOOL AddItem( BYTE byType, CCharacter& character, DWORD dwCharID, BYTE byOpType, BYTE byIndex, BYTE byItemIndex, BYTE byCount );
 		BOOL AddMoney( BYTE byType, CCharacter& charactar, DWORD dwCharID, BYTE byOpType, DWORD dwMoney );
 		BOOL AddIMP(BYTE byType, CCharacter& charactar, DWORD dwCharID, BYTE byOpType, DWORD dwMoney);
-		BOOL IsTradeDist( CCharacter& Char1, CCharacter& Char2, DWORD dwDist );
+		BOOL IsTradeDist(CCharacter& Char1, CCharacter& Char2, DWORD dwDistSquaredTradeUnits);
 	private:
+		BOOL FailTradeSession( CTradeData* pTradeData, CCharacter* pMain );
 		void ResetItemState( CCharacter& character, CTradeData& TradeData );
 
 	};

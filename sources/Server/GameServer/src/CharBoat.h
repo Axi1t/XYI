@@ -47,7 +47,8 @@ namespace mission
 		BOOL	GetData( CCharacter& owner, BYTE byIsUpdate, const BOAT_DATA& Info, xShipAttrInfo& Data );
 		BOOL	SetPartData( CCharacter& boat, USHORT sTypeID, const BOAT_DATA& AttrInfo );
 		BOOL	SetBoatAttr( CCharacter& owner, CCharacter& boat, const xShipInfo& ShipInfo,
-					const BOAT_DATA& Data, bool bFromFile = true, bool bLoadState = false );
+					const BOAT_DATA& Data, bool bFromFile = true, bool bLoadState = false,
+					const std::string* pSavedState = nullptr );
 	};
 
 }

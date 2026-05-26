@@ -7,11 +7,124 @@
 #include "GameDB.h"
 #include "LuaAPI.h"
 
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <vector>
+
 using namespace std;
 
 extern std::string g_strLogName;
 
 namespace {
+
+constexpr int64_t kMaxNetworkStringLength = 4096;
+constexpr int64_t kMaxNoticeStringLength = 2048;
+constexpr int64_t kMaxMapEntryScriptLines = 0;
+constexpr int kMaxMapEntryPacketBytes = 64 * 1024;
+
+enum class InterServerSourceRole : int64_t {
+	GameServer = INTERSERVER_SOURCE_GAMESERVER,
+	GroupServer = INTERSERVER_SOURCE_GROUPSERVER,
+	GateServer = INTERSERVER_SOURCE_GATESERVER,
+};
+
+struct InterServerSourceContext {
+	InterServerSourceRole role;
+	int64_t sourceId = 0;
+};
+
+const char* InterServerRoleName(InterServerSourceRole role) {
+	switch (role) {
+	case InterServerSourceRole::GameServer:
+		return "GameServer";
+	case InterServerSourceRole::GroupServer:
+		return "GroupServer";
+	case InterServerSourceRole::GateServer:
+		return "GateServer";
+	default:
+		return "Unknown";
+	}
+}
+
+std::optional<InterServerSourceRole> ParseInterServerRole(int64_t rawRole) {
+	switch (rawRole) {
+	case INTERSERVER_SOURCE_GAMESERVER:
+		return InterServerSourceRole::GameServer;
+	case INTERSERVER_SOURCE_GROUPSERVER:
+		return InterServerSourceRole::GroupServer;
+	case INTERSERVER_SOURCE_GATESERVER:
+		return InterServerSourceRole::GateServer;
+	default:
+		return std::nullopt;
+	}
+}
+
+std::optional<InterServerSourceContext> ReadInterServerSourceContext(
+	net::RPacket& pkt,
+	unsigned short cmd,
+	const char* context) {
+	try {
+		const int64_t rawMagic = pkt.ReverseReadInt64();
+		const int64_t rawRole = pkt.ReverseReadInt64();
+		const int64_t rawSourceId = pkt.ReverseReadInt64();
+
+		if (rawMagic != INTERSERVER_AUTH_MAGIC) {
+			ToLogService("network", LogLevel::Warning,
+				"{}: rejected cmd={} without valid inter-server auth trailer, magic={}",
+				context, static_cast<int>(cmd), rawMagic);
+			return std::nullopt;
+		}
+
+		auto role = ParseInterServerRole(rawRole);
+		if (!role) {
+			ToLogService("network", LogLevel::Warning,
+				"{}: rejected cmd={} with unknown inter-server source role {}",
+				context, static_cast<int>(cmd), rawRole);
+			return std::nullopt;
+		}
+
+		if (rawSourceId < 0) {
+			ToLogService("network", LogLevel::Warning,
+				"{}: rejected cmd={} with invalid inter-server source id {}",
+				context, static_cast<int>(cmd), rawSourceId);
+			return std::nullopt;
+		}
+
+		return InterServerSourceContext{*role, rawSourceId};
+	} catch (const std::exception& ex) {
+		ToLogService("errors", LogLevel::Error,
+			"{}: failed to read inter-server auth trailer, cmd={}, reason={}",
+			context, static_cast<int>(cmd), ex.what());
+		return std::nullopt;
+	}
+}
+
+bool IsInterServerRoleAllowed(
+	const InterServerSourceContext& source,
+	std::initializer_list<InterServerSourceRole> allowedRoles) {
+	for (InterServerSourceRole allowedRole : allowedRoles) {
+		if (source.role == allowedRole)
+			return true;
+	}
+	return false;
+}
+
+bool RequireInterServerRole(
+	const InterServerSourceContext& source,
+	unsigned short cmd,
+	const char* context,
+	std::initializer_list<InterServerSourceRole> allowedRoles) {
+	if (IsInterServerRoleAllowed(source, allowedRoles))
+		return true;
+
+	ToLogService("network", LogLevel::Warning,
+		"{}: rejected cmd={} from inter-server source role={}, sourceId={}",
+		context, static_cast<int>(cmd), InterServerRoleName(source.role), source.sourceId);
+	return false;
+}
 
 /// AUD-011: Safer alternative to ToPointer + IsPlayerBoundToGate.
 /// Returns the player ONLY if playerPtr matches a node in the gate's player list.
@@ -19,29 +132,161 @@ namespace {
 CPlayer* TryFindPlayerInGate(const GateServer* gate, std::uintptr_t playerPtr) {
 	if (!gate || playerPtr == 0)
 		return nullptr;
-	// Quick sanity check before iterating
-	if (playerPtr > 0x7FFFFFFFu || playerPtr % 4 != 0)
+	// Quick sanity check before iterating. The final trust decision is list membership.
+	if (playerPtr % alignof(void*) != 0)
 		return nullptr;
 
-	GatePlayer* node = gate->m_playerlist;
-	while (node) {
-		if (reinterpret_cast<std::uintptr_t>(node) == playerPtr)
-			return static_cast<CPlayer*>(node);
-		node = node->Next;
-	}
-	return nullptr;
+	return dynamic_cast<CPlayer*>(gate->FindPlayerByAddress(playerPtr));
 }
 
 bool IsPlayerBoundToGate(const GateServer* gate, const CPlayer* candidate) {
-	if (!gate || !candidate)
+	return gate && candidate && gate->ContainsPlayer(candidate);
+}
+
+bool RequireValidGate(const GateServer* gate, const char* context) {
+	if (!gate || !const_cast<GateServer*>(gate)->IsValid()) {
+		ToLogService("network", LogLevel::Warning, "{}: invalid gate", context);
 		return false;
-	GatePlayer* node = gate->m_playerlist;
-	while (node) {
-		if (static_cast<const CPlayer*>(node) == candidate)
-			return true;
-		node = node->Next;
 	}
-	return false;
+	return true;
+}
+
+bool RequirePositiveDwordAmount(int64_t value, const char* context) {
+	if (value <= 0 || value > static_cast<int64_t>((std::numeric_limits<DWORD>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: invalid money amount {}", context, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequirePositiveLongAmount(int64_t value, const char* context) {
+	if (value <= 0 || value > static_cast<int64_t>((std::numeric_limits<long>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: invalid amount {}", context, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequireValidDbId(int64_t value, const char* context) {
+	if (value <= 0 || value > static_cast<int64_t>((std::numeric_limits<DWORD>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: invalid character db id {}", context, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequireDwordRange(int64_t value, const char* context, const char* fieldName) {
+	if (value < 0 || value > static_cast<int64_t>((std::numeric_limits<DWORD>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' out of DWORD range: {}",
+			context, fieldName, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequireIntRange(int64_t value, const char* context, const char* fieldName) {
+	if (value < static_cast<int64_t>((std::numeric_limits<int>::min)()) ||
+		value > static_cast<int64_t>((std::numeric_limits<int>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' out of int range: {}",
+			context, fieldName, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequireNetworkPointerRange(int64_t value, const char* context, const char* fieldName) {
+	if (value <= 0 || static_cast<uint64_t>(value) > static_cast<uint64_t>((std::numeric_limits<std::uintptr_t>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' is not a valid pointer-sized value",
+			context, fieldName);
+		return false;
+	}
+	return true;
+}
+
+bool IsStringWithinLimit(const std::string& value, size_t maxLen, const char* context, const char* fieldName) {
+	if (value.size() > maxLen) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' too long: {} > {}",
+			context, fieldName, value.size(), maxLen);
+		return false;
+	}
+	return true;
+}
+
+bool RequireLongRange(int64_t value, const char* context, const char* fieldName) {
+	if (value < static_cast<int64_t>((std::numeric_limits<Long>::min)()) ||
+		value > static_cast<int64_t>((std::numeric_limits<Long>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' out of range: {}", context, fieldName, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequireShortRange(int64_t value, const char* context, const char* fieldName) {
+	if (value < static_cast<int64_t>((std::numeric_limits<Short>::min)()) ||
+		value > static_cast<int64_t>((std::numeric_limits<Short>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' out of range: {}", context, fieldName, value);
+		return false;
+	}
+	return true;
+}
+
+bool RequireNonNegativeShortRange(int64_t value, const char* context, const char* fieldName) {
+	if (value < 0 || value > static_cast<int64_t>((std::numeric_limits<Short>::max)())) {
+		ToLogService("errors", LogLevel::Error, "{}: field '{}' out of range: {}", context, fieldName, value);
+		return false;
+	}
+	return true;
+}
+
+std::unique_lock<std::recursive_mutex> LockPlayerCommand(CPlayer* player, const char* context)
+{
+	(void)context;
+	if (!player)
+		return {};
+
+	return std::unique_lock<std::recursive_mutex>(player->GetCommandMutex());
+}
+
+std::unique_lock<std::recursive_mutex> LockCharacterCommand(CCharacter* character, const char* context)
+{
+	return LockPlayerCommand(character ? character->GetPlayer() : nullptr, context);
+}
+
+std::vector<std::unique_lock<std::recursive_mutex>> LockPlayerCommands(CPlayer** players, int count, const char* context)
+{
+	(void)context;
+	std::vector<CPlayer*> orderedPlayers;
+	if (players && count > 0)
+	{
+		orderedPlayers.reserve(static_cast<size_t>(count));
+		for (int i = 0; i < count; ++i)
+		{
+			CPlayer* player = players[i];
+			if (!player)
+				continue;
+			if (std::find(orderedPlayers.begin(), orderedPlayers.end(), player) == orderedPlayers.end())
+				orderedPlayers.push_back(player);
+		}
+	}
+
+	std::sort(orderedPlayers.begin(), orderedPlayers.end(),
+		[](CPlayer* lhs, CPlayer* rhs)
+		{
+			const DWORD lhsDbId = lhs ? lhs->GetDBChaId() : 0;
+			const DWORD rhsDbId = rhs ? rhs->GetDBChaId() : 0;
+			if (lhsDbId != rhsDbId)
+				return lhsDbId < rhsDbId;
+			return lhs < rhs;
+		});
+
+	std::vector<std::unique_lock<std::recursive_mutex>> locks;
+	locks.reserve(orderedPlayers.size());
+	for (CPlayer* player : orderedPlayers)
+	{
+		locks.emplace_back(player->GetCommandMutex());
+	}
+
+	return locks;
 }
 } // namespace
 
@@ -71,6 +316,9 @@ void CGameApp::ProcessNetMsg(int nMsgType, GateServer* pGate, net::RPacket& pkt)
 
 // ??Gate??????????????
 void CGameApp::OnGateConnected(GateServer* pGate, net::RPacket& pkt) {
+	if (!RequireValidGate(pGate, "OnGateConnected"))
+		return;
+
 	// ??GateServer???GameServer
 	//  :  GameServer  GateServer
 	auto wpk = net::msg::serialize(net::msg::MtLoginMessage{GETGMSVRNAME(), g_pGameApp->m_strMapNameList.c_str()});
@@ -82,41 +330,45 @@ void CGameApp::OnGateConnected(GateServer* pGate, net::RPacket& pkt) {
 
 // ??Gate???????????????
 void CGameApp::OnGateDisconnect(GateServer* pGate, net::RPacket& pkt) {
+	if (!pGate) {
+		ToLogService("network", LogLevel::Warning, "OnGateDisconnect: null gate");
+		return;
+	}
+
 	bool ret = static_cast<bool>(pkt);
 	if (!ret) return; // ?????packet
 
-	long packetPlayerListAddr = 0;
+	std::uintptr_t packetPlayerListAddr = 0;
 	try {
-		packetPlayerListAddr = static_cast<long>(pkt.ReadInt64());
+		const int64_t rawPlayerListAddr = pkt.ReadInt64();
+		if (rawPlayerListAddr > 0 &&
+			RequireNetworkPointerRange(rawPlayerListAddr, "OnGateDisconnect", "playerListAddr")) {
+			packetPlayerListAddr = static_cast<std::uintptr_t>(rawPlayerListAddr);
+		}
 	} catch (const std::exception& ex) {
 		ToLogService("errors", LogLevel::Error, "OnGateDisconnect: failed to read player-list addr: {}", ex.what());
 	}
 
-	GatePlayer* gateListHead = pGate ? pGate->m_playerlist : nullptr;
+	auto players = pGate->SnapshotPlayers();
+	GatePlayer* gateListHead = players.empty() ? nullptr : players.front();
 	if (packetPlayerListAddr != 0 && gateListHead != nullptr && packetPlayerListAddr != ToAddress(gateListHead)) {
 		ToLogService("network", LogLevel::Warning,
-			"OnGateDisconnect: packet player-list addr mismatch (packet={}, gate={}), using gate state",
-			packetPlayerListAddr, ToAddress(gateListHead));
+			"OnGateDisconnect: packet player-list address mismatch, using gate state");
 	}
 
-	GatePlayer* current = gateListHead;
-	while (current != nullptr) {
-		GatePlayer* next = current->Next;
-		CPlayer* player = static_cast<CPlayer*>(current);
+	for (GatePlayer* current : players) {
+		CPlayer* player = dynamic_cast<CPlayer*>(current);
+		if (!player)
+			continue;
 
 		if (player->IsValid()) {
 			GoOutGame(player, true);
 		} else {
 			DELPLAYER(player);
 		}
-		current = next;
 	}
 
-	if (pGate) {
-		pGate->m_playerlist = nullptr;
-		pGate->m_playercount = 0;
-	}
-
+	pGate->ClearPlayers();
 	pGate->Invalid();
 }
 
@@ -130,31 +382,53 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 		ToLogService("errors", LogLevel::Error, "ProcessPacket: failed to read cmd, reason={}", ex.what());
 		return;
 	}
+	if (!pGate) {
+		ToLogService("network", LogLevel::Warning, "ProcessPacket: null gate, cmd={}", static_cast<int>(cmd));
+		return;
+	}
+	if (!pGate->IsValid()) {
+		ToLogService("network", LogLevel::Warning, "ProcessPacket: invalid gate, cmd={}", static_cast<int>(cmd));
+		return;
+	}
+
+	std::optional<InterServerSourceContext> interServerSource;
+	bool interServerSourceRead = false;
+	auto requireInterServerRoleForPacket =
+		[&](std::initializer_list<InterServerSourceRole> allowedRoles, const char* context) -> bool {
+		if (!interServerSourceRead) {
+			interServerSource = ReadInterServerSourceContext(pkt, cmd, context);
+			interServerSourceRead = true;
+		}
+		return interServerSource &&
+			RequireInterServerRole(*interServerSource, cmd, context, allowedRoles);
+	};
 
 	try {
 		switch (cmd) {
 	case CMD_TM_LOGIN_ACK: {
 		net::msg::TmLoginAckMessage loginAck;
 		net::msg::deserialize(pkt, loginAck);
+		const auto endpoint = pGate->GetEndpoint();
 		if (loginAck.errCode) {
 			/*ToLogService("network", "?? GateServer: {}:{}???[{}], ?????[{}]",
 				pGate->GetIP().c_str(), pGate->GetPort(), g_GameGateConnError(loginAck.errCode),
 				g_pGameApp->m_strMapNameList.c_str());*/
 			ToLogService("network", "enter GateServer: {}:{} failed [{}], register map[{}]",
-						 pGate->GetIP().c_str(), pGate->GetPort(), g_GameGateConnError(loginAck.errCode),
+						 endpoint.ip.c_str(), endpoint.port, g_GameGateConnError(loginAck.errCode),
 						 g_pGameApp->m_strMapNameList.c_str());
 			DISCONNECT(pGate);
 		}
 		else {
-			pGate->GetName() = loginAck.gateName;
-			if (!strcmp(pGate->GetName().c_str(), "")) {
+			pGate->SetName(loginAck.gateName);
+			const auto gateName = pGate->GetNameCopy();
+			if (gateName.empty()) {
 				/*ToLogService("network", "?? GateServer: [{}:{}]??? ????????????????????????????",
 					pGate->GetName().c_str(), pGate->GetIP().c_str(), pGate->GetPort(),
 					g_pGameApp->m_strMapNameList.c_str());*/
 				ToLogService(
 					"network",
 					"entry GateServer: [{}:{}]success but do not get his name??so disconnection and entry again",
-					pGate->GetName().c_str(), pGate->GetIP().c_str(), pGate->GetPort(),
+					gateName.c_str(), endpoint.ip.c_str(), endpoint.port,
 					g_pGameApp->m_strMapNameList.c_str());
 
 				DISCONNECT(pGate);
@@ -164,7 +438,7 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 					pGate->GetName().c_str(), pGate->GetIP().c_str(), pGate->GetPort(),
 					g_pGameApp->m_strMapNameList.c_str());*/
 				ToLogService("network", "entry GateServer: {} [{}:{}]success [MapName:{}]",
-							 pGate->GetName().c_str(), pGate->GetIP().c_str(), pGate->GetPort(),
+							 gateName.c_str(), endpoint.ip.c_str(), endpoint.port,
 							 g_pGameApp->m_strMapNameList.c_str());
 			}
 		}
@@ -192,6 +466,11 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 			break;
 		if (enterMsg.mapName.empty())
 			break;
+		if (!RequireValidDbId(enterMsg.dbCharId, "CMD_TM_ENTERMAP") ||
+			!IsStringWithinLimit(enterMsg.password, static_cast<size_t>(kMaxNetworkStringLength), "CMD_TM_ENTERMAP", "password") ||
+			!IsStringWithinLimit(enterMsg.mapName, static_cast<size_t>(kMaxNetworkStringLength), "CMD_TM_ENTERMAP", "mapName")) {
+			break;
+		}
 
 		ToLogService("map", "start entry map atorID = {} enter--------------------------", enterMsg.dbCharId);
 
@@ -205,6 +484,7 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 						 enterMsg.dbCharId);
 			return;
 		}
+		auto commandLock = LockPlayerCommand(l_player, "CMD_TM_ENTERMAP");
 		l_player->SetActLoginID(enterMsg.actId);
 		l_player->SetGarnerWiner(enterMsg.winer);
 		l_player->GetLifeSkillinfo() = "";
@@ -217,12 +497,25 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 		l_player->OnLogin();
 
 		CCharacter* pCCha = l_player->GetMainCha();
+		if (!pCCha) {
+			ToLogService("map", LogLevel::Error, "CMD_TM_ENTERMAP: player ID {} has no main character", enterMsg.dbCharId);
+			DELPLAYER(l_player);
+			auto pkret = net::msg::serializeMcEnterMapError(ERR_MC_ENTER_ERROR, enterMsg.dbCharId, enterMsg.gateAddr);
+			pGate->SendData(pkret);
+			break;
+		}
 		if (pCCha->Cmd_EnterMap(enterMsg.mapName.c_str(), enterMsg.mapCopyNo, enterMsg.posX, enterMsg.posY,
 								enterMsg.loginFlag)) {
 			l_player->MisEnterMap();
 			if (enterMsg.loginFlag == 0) {
 				NoticePlayerLogin(l_player);
 			}
+		} else {
+			ToLogService("map", LogLevel::Error, "CMD_TM_ENTERMAP: Cmd_EnterMap failed, player ID {}", enterMsg.dbCharId);
+			GoOutGame(l_player, true, false);
+			auto pkret = net::msg::serializeMcEnterMapError(ERR_MC_ENTER_ERROR, enterMsg.dbCharId, enterMsg.gateAddr);
+			pGate->SendData(pkret);
+			break;
 		}
 
 		ToLogService("map", "end up entry map  [{}]================", pCCha->GetLogName());
@@ -231,29 +524,38 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 	case CMD_TM_GOOUTMAP: {
 		net::msg::TmGoOutMapMessage goOutMsg;
 		net::msg::deserialize(pkt, goOutMsg);
+		if (!RequireDwordRange(goOutMsg.gateAddr, "CMD_TM_GOOUTMAP", "gateAddr"))
+			break;
+		if (!RequireNetworkPointerRange(goOutMsg.playerPtr, "CMD_TM_GOOUTMAP", "playerPtr"))
+			break;
 		DWORD l_gateaddr = static_cast<DWORD>(goOutMsg.gateAddr);
 
 		// AUD-011: Use TryFindPlayerInGate instead of blind ToPointer
-		l_player = TryFindPlayerInGate(pGate, goOutMsg.playerPtr);
+		l_player = TryFindPlayerInGate(pGate, static_cast<std::uintptr_t>(goOutMsg.playerPtr));
 		if (!l_player) {
 			ToLogService("errors", LogLevel::Error,
-						 "CMD_TM_GOOUTMAP: player pointer {:x} not found in gate player list", goOutMsg.playerPtr);
+						 "CMD_TM_GOOUTMAP: player pointer not found in gate player list");
 			break;
 		}
 		try {
 			if (l_player->GetGateAddr() != l_gateaddr) {
-				//ToLogService("errors", LogLevel::Error, "?????ID: {}, ????????????:{:x}, gate:{:x},cmd={}, ?????({}).", l_player->GetDBChaId(), l_player->GetGateAddr(), l_gateaddr,cmd, l_player->IsValidFlag());
 				ToLogService("errors", LogLevel::Error,
-							 "DB ID: {}, address not matching??local :{:x}, gate:{:x},cmd={}, validity({}).",
-							 l_player->GetDBChaId(), l_player->GetGateAddr(), l_gateaddr, cmd, l_player->IsValidFlag());
+							 "DB ID: {}, gate address mismatch, cmd={}, validity({}).",
+							 l_player->GetDBChaId(), cmd, l_player->IsValidFlag());
 				break;
 			}
 		}
-		catch (...) {
+		catch (const std::exception& ex) {
 			//ToLogService("errors", LogLevel::Error, "===========================??Gate?????????????{},cmd ={}", l_player, cmd);
 			ToLogService("errors", LogLevel::Error,
-						 "===========================from Gate player's address error {},cmd ={}",
-						 static_cast<void*>(l_player), static_cast<int>(cmd));
+						 "CMD_TM_GOOUTMAP: gate address check failed, cmd={}, reason={}",
+						 static_cast<int>(cmd), ex.what());
+			break;
+		}
+		catch (...) {
+			ToLogService("errors", LogLevel::Error,
+						 "CMD_TM_GOOUTMAP: gate address check failed, cmd={}, reason=<non-std exception>",
+						 static_cast<int>(cmd));
 			break;
 		}
 		if (!l_player->IsValid()) {
@@ -263,16 +565,19 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 		}
 		if (!l_player->GetMainCha()) {
 			ToLogService("errors", LogLevel::Error,
-						 "CMD_TM_GOOUTMAP: missing main character for player {}, cmd={}",
-						 static_cast<void*>(l_player), static_cast<int>(cmd));
+						 "CMD_TM_GOOUTMAP: missing main character for dbId={}, cmd={}",
+						 l_player->GetDBChaId(), static_cast<int>(cmd));
 			break;
 		}
+		auto commandLock = LockPlayerCommand(l_player, "CMD_TM_GOOUTMAP");
+		if (!l_player->IsValid() || !IsPlayerBoundToGate(pGate, l_player) || l_player->GetGate() != pGate)
+			break;
 		if (l_player->GetMainCha()->GetPlayer() != l_player) {
 			//ToLogService("errors", LogLevel::Error, "????player????????????{}??Gate???[????{}, ????{}]????cmd={}", l_player->GetMainCha()->GetLogName(), l_player->GetMainCha()->GetPlayer(), l_player, cmd);
 			ToLogService("errors", LogLevel::Error,
-						 "two player not matching, character name: {}, Gate address [local {}, guest {}], cmd={}",
-						 l_player->GetMainCha()->GetLogName(), static_cast<void*>(l_player->GetMainCha()->GetPlayer()),
-						 static_cast<void*>(l_player), static_cast<int>(cmd));
+						 "two player not matching, character name: {}, dbId={}, cmd={}",
+						 l_player->GetMainCha()->GetLogName(), l_player->GetDBChaId(), static_cast<int>(cmd));
+			break;
 		}
 		ToLogService("map", "start leave map--------");
 
@@ -293,15 +598,25 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 		break;
 	}
 	case CMD_PM_SAY2ALL: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_SAY2ALL"))
+			break;
 		net::msg::PmSay2AllMessage say2AllMsg;
 		net::msg::deserialize(pkt, say2AllMsg);
-		uLong ulChaID = static_cast<uLong>(say2AllMsg.chaId);
 		std::string szContent = say2AllMsg.content;
+		if (!RequireValidDbId(say2AllMsg.chaId, "CMD_PM_SAY2ALL") ||
+			!RequirePositiveLongAmount(say2AllMsg.money, "CMD_PM_SAY2ALL") ||
+			!IsStringWithinLimit(szContent, static_cast<size_t>(kMaxNoticeStringLength), "CMD_PM_SAY2ALL", "content")) {
+			break;
+		}
+		uLong ulChaID = static_cast<uLong>(say2AllMsg.chaId);
 		long lChatMoney = static_cast<long>(say2AllMsg.money);
 
 		CPlayer* pPlayer = g_pGameApp->GetPlayerByDBID(ulChaID);
 		if (pPlayer) {
+			auto commandLock = LockPlayerCommand(pPlayer, "CMD_PM_SAY2ALL");
 			CCharacter* pCha = pPlayer->GetMainCha();
+			if (!pCha)
+				break;
 			if (!pCha->HasMoney(lChatMoney)) {
 				//pCha->SystemNotice("??????????,?????????????????!");
 				pCha->SystemNotice(RES_STRING(GM_GAMEAPPNET_CPP_00007));
@@ -324,15 +639,25 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 	}
 	break;
 	case CMD_PM_SAY2TRADE: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_SAY2TRADE"))
+			break;
 		net::msg::PmSay2TradeMessage say2TradeMsg;
 		net::msg::deserialize(pkt, say2TradeMsg);
-		uLong ulChaID = static_cast<uLong>(say2TradeMsg.chaId);
 		std::string szContent = say2TradeMsg.content;
+		if (!RequireValidDbId(say2TradeMsg.chaId, "CMD_PM_SAY2TRADE") ||
+			!RequirePositiveLongAmount(say2TradeMsg.money, "CMD_PM_SAY2TRADE") ||
+			!IsStringWithinLimit(szContent, static_cast<size_t>(kMaxNoticeStringLength), "CMD_PM_SAY2TRADE", "content")) {
+			break;
+		}
+		uLong ulChaID = static_cast<uLong>(say2TradeMsg.chaId);
 		long lChatMoney = static_cast<long>(say2TradeMsg.money);
 
 		CPlayer* pPlayer = g_pGameApp->GetPlayerByDBID(ulChaID);
 		if (pPlayer) {
+			auto commandLock = LockPlayerCommand(pPlayer, "CMD_PM_SAY2TRADE");
 			CCharacter* pCha = pPlayer->GetMainCha();
+			if (!pCha)
+				break;
 			if (!pCha->HasMoney(lChatMoney)) {
 				//pCha->SystemNotice("??????????,????????????????!");
 				pCha->SystemNotice(RES_STRING(GM_GAMEAPPNET_CPP_00005));
@@ -356,6 +681,8 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 	break;
 	case CMD_PM_TEAM: // GroupServer  
 	{
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_TEAM"))
+			break;
 		net::msg::PmTeamMessage teamMsg;
 		net::msg::deserialize(pkt, teamMsg);
 		ProcessTeamMsg(pGate, teamMsg);
@@ -363,23 +690,32 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 	}
 	case CMD_PM_GUILDINFO: // GroupServer???????????
 	{
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_GUILDINFO"))
+			break;
 		net::msg::PmGuildInfoMessage guildInfoMsg;
 		net::msg::deserialize(pkt, guildInfoMsg);
 		ProcessGuildMsg(pGate, guildInfoMsg);
 		break;
 	}
 	case CMD_PM_GUILD_CHALLMONEY: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_GUILD_CHALLMONEY"))
+			break;
 		net::msg::PmGuildChallMoneyMessage challMoneyMsg;
 		net::msg::deserialize(pkt, challMoneyMsg);
 		ProcessGuildChallMoney(pGate, challMoneyMsg);
 	}
 	break;
 	case CMD_PM_GUILD_CHALL_PRIZEMONEY: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_GUILD_CHALL_PRIZEMONEY"))
+			break;
 		//ProcessGuildChallPrizeMoney( pGate, pkt );
 
 		//  :    
 		net::msg::PmGuildChallPrizeMoneyMessage prizeMsg;
 		net::msg::deserialize(pkt, prizeMsg);
+		if (!RequireValidDbId(prizeMsg.leaderId, "CMD_PM_GUILD_CHALL_PRIZEMONEY") ||
+			!RequirePositiveDwordAmount(prizeMsg.money, "CMD_PM_GUILD_CHALL_PRIZEMONEY"))
+			break;
 		int64_t _guildId = prizeMsg.leaderId;
 		int64_t _money = prizeMsg.money;
 		auto WtPk = net::msg::serialize(net::msg::GmGuildChallPrizeMoneyBroadcast{0, _guildId, _money, 0, 0, 0});
@@ -387,6 +723,14 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 	}
 	break;
 	case CMD_TM_MAPENTRY: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GameServer}, "CMD_TM_MAPENTRY"))
+			break;
+		if (pkt.GetPacketSize() > kMaxMapEntryPacketBytes) {
+			ToLogService("errors", LogLevel::Error,
+				"CMD_TM_MAPENTRY: packet too large: {} > {}",
+				pkt.GetPacketSize(), kMaxMapEntryPacketBytes);
+			break;
+		}
 		net::msg::MapEntryMessage mapEntryMsg;
 		net::msg::deserializeMapEntry(pkt, mapEntryMsg);
 		ProcessDynMapEntry(pGate, mapEntryMsg);
@@ -404,27 +748,41 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 			pCOldPly->MisGooutMap();
 			ReleaseGamePlayer( pCOldPly );
 			break;
-		}*/
+	}*/
 	case CMD_TM_MAPENTRY_NOMAP: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GameServer}, "CMD_TM_MAPENTRY_NOMAP"))
+			break;
 		break;
 	}
 	case CMD_PM_GARNER2_UPDATE: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_GARNER2_UPDATE"))
+			break;
 		net::msg::PmGarner2UpdateLegacyMessage garnerMsg;
 		net::msg::deserialize(pkt, garnerMsg);
 		ProcessGarner2Update(garnerMsg);
 		break;
 	}
 	case CMD_PM_EXPSCALE: {
+		if (!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_EXPSCALE"))
+			break;
 		//  ??????
 		net::msg::PmExpScaleMessage expMsg;
 		net::msg::deserialize(pkt, expMsg);
+		if (!RequireValidDbId(expMsg.chaId, "CMD_PM_EXPSCALE") ||
+			!RequireDwordRange(expMsg.time, "CMD_PM_EXPSCALE", "time"))
+			break;
 		uLong ulChaID = static_cast<uLong>(expMsg.chaId);
 		uLong ulTime = static_cast<uLong>(expMsg.time);
 
 		CPlayer* pPlayer = g_pGameApp->GetPlayerByDBID(ulChaID);
 
 		if (pPlayer) {
+			auto commandLock = LockPlayerCommand(pPlayer, "CMD_PM_EXPSCALE");
 			CCharacter* pCha = pPlayer->GetMainCha();
+			if (!pCha)
+				break;
+			if (!pCha->GetPlayer())
+				break;
 
 			if (pCha->IsScaleFlag()) {
 				break;
@@ -483,15 +841,15 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 				}
 				pCha->m_retry4++;
 				*/
-				if (pCha->m_retry3 == 0)
+				if (pCha->m_retry4 == 0)
 					//pCha->PopupNotice("????????????????60??????????...");
 					pCha->PopupNotice(RES_STRING(GM_GAMEAPPNET_CPP_00003));
-				if (pCha->m_retry3 == 1) {
+				if (pCha->m_retry4 == 1) {
 					KICKPLAYER(pCha->GetPlayer(), 5);
 					g_pGameApp->GoOutGame(pCha->GetPlayer(), true);
 				}
 
-				pCha->m_retry3++;
+				pCha->m_retry4++;
 
 				//	yyy	change	end!
 			}
@@ -507,18 +865,17 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 
 				pCha->m_retry5++;
 				*/
-				if (pCha->m_retry3 == 0)
+				if (pCha->m_retry5 == 0)
 					//pCha->PopupNotice("????????????????60??????????...");
 					pCha->PopupNotice(RES_STRING(GM_GAMEAPPNET_CPP_00008));
-				if (pCha->m_retry3 == 1) {
+				if (pCha->m_retry5 == 1) {
 					KICKPLAYER(pCha->GetPlayer(), 5);
 					g_pGameApp->GoOutGame(pCha->GetPlayer(), true);
 					//pCha->BickerNotice("????????????????????????????????????????????????????????????????????????????????????????????????????? 5 ????????????????");
 					//pCha->BickerNotice(RES_STRING(GM_GAMEAPPNET_CPP_00008));
 					//pCha->SetExpScale(0);
 				}
-				pCha->m_retry3++;
-				// pCha->m_retry5++;
+				pCha->m_retry5++;
 			}
 			break;
 			case 6: {
@@ -531,15 +888,15 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 
 				pCha->m_retry6++;
 				*/
-				if (pCha->m_retry3 == 0)
+				if (pCha->m_retry6 == 0)
 					//pCha->PopupNotice("????????????????60??????????...");
 					pCha->PopupNotice(RES_STRING(GM_GAMEAPPNET_CPP_00008));
-				if (pCha->m_retry3 == 1) {
+				if (pCha->m_retry6 == 1) {
 					KICKPLAYER(pCha->GetPlayer(), 5);
 					g_pGameApp->GoOutGame(pCha->GetPlayer(), true);
 				}
 
-				pCha->m_retry3++;
+				pCha->m_retry6++;
 			}
 			break;
 			}
@@ -551,9 +908,16 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 			ProcessInterGameMsg(cmd, pGate, pkt);
 		}
 		else {
-			long playerAddr = 0;
+			if (cmd / 500 == CMD_PM_BASE / 500 &&
+				!requireInterServerRoleForPacket({InterServerSourceRole::GroupServer}, "CMD_PM_*")) {
+				break;
+			}
+			std::uintptr_t playerAddr = 0;
 			try {
-				playerAddr = static_cast<long>(pkt.ReverseReadInt64());
+				const int64_t rawPlayerAddr = pkt.ReverseReadInt64();
+				if (!RequireNetworkPointerRange(rawPlayerAddr, "ProcessPacket", "playerPtr"))
+					break;
+				playerAddr = static_cast<std::uintptr_t>(rawPlayerAddr);
 			} catch (const std::exception& ex) {
 				ToLogService("errors", LogLevel::Error,
 					"ProcessPacket: reverse-read player address failed, cmd={}, reason={}",
@@ -561,34 +925,34 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 				break;
 			}
 			// AUD-011: Use TryFindPlayerInGate instead of blind ToPointer
-			l_player = TryFindPlayerInGate(pGate, static_cast<std::uintptr_t>(playerAddr));
+			l_player = TryFindPlayerInGate(pGate, playerAddr);
 			if (cmd / 500 == CMD_PM_BASE / 500 && !l_player) {
 				ProcessGroupBroadcast(cmd, pGate, pkt);
 			}
 			else {
 				if (!l_player) {
 					ToLogService("errors", LogLevel::Error,
-								 "ProcessPacket: player pointer {:x} not found in gate player list, cmd={}",
-								 static_cast<unsigned int>(static_cast<std::uintptr_t>(playerAddr)), static_cast<int>(cmd));
+								 "ProcessPacket: player pointer not found in gate player list, cmd={}",
+								 static_cast<int>(cmd));
 					break;
 				}
 				try {
-					DWORD l_gateaddr = pkt.ReverseReadInt64();
+					const int64_t rawGateAddr = pkt.ReverseReadInt64();
+					if (!RequireDwordRange(rawGateAddr, "ProcessPacket", "gateAddr"))
+						break;
+					DWORD l_gateaddr = static_cast<DWORD>(rawGateAddr);
 					if (l_player->GetGateAddr() != l_gateaddr) {
 						/*ToLogService("errors", LogLevel::Error, "?????ID:{}, ????????????:{}, gate:{},cmd={}, ?????({})", l_player->GetDBChaId(), l_player->GetGateAddr(),
 							l_gateaddr,cmd, l_player->IsValidFlag() );*/
 						ToLogService("errors", LogLevel::Error,
-									 "DB ID:{}, address not matching??local :{}, gate:{},cmd={}, validity ({})",
-									 l_player->GetDBChaId(), l_player->GetGateAddr(),
-									 l_gateaddr, cmd, l_player->IsValidFlag());
+									 "DB ID:{}, gate address mismatch, cmd={}, validity ({})",
+									 l_player->GetDBChaId(), cmd, l_player->IsValidFlag());
 						break;
 					}
 					if (l_player->GetGate() != pGate) {
 						ToLogService("errors", LogLevel::Error,
-									 "DB ID:{}, gate pointer not matching, local:{}, incoming:{}, cmd={}",
+									 "DB ID:{}, gate pointer not matching, cmd={}",
 									 l_player->GetDBChaId(),
-									 static_cast<void*>(l_player->GetGate()),
-									 static_cast<void*>(pGate),
 									 static_cast<int>(cmd));
 						break;
 					}
@@ -596,21 +960,31 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 				catch (const std::exception& ex) {
 					//ToLogService("errors", LogLevel::Error, "===========================??Gate?????????????{},cmd ={}", l_player, cmd);
 					ToLogService("errors", LogLevel::Error,
-								 "===========================Player address error that come from Gate {},cmd ={}, reason={}",
-								 static_cast<void*>(l_player), static_cast<int>(cmd), ex.what());
+								 "ProcessPacket: gate address check failed, dbId={}, cmd={}, reason={}",
+								 l_player->GetDBChaId(), static_cast<int>(cmd), ex.what());
 					break;
 				}
+				catch (...) {
+					ToLogService("errors", LogLevel::Error,
+								 "ProcessPacket: gate address check failed, dbId={}, cmd={}, reason=<non-std exception>",
+								 l_player->GetDBChaId(), static_cast<int>(cmd));
+					break;
+				}
+				auto commandLock = LockPlayerCommand(l_player, "ProcessPacket");
 				if (!l_player->IsValid())
+					break;
+				if (!IsPlayerBoundToGate(pGate, l_player) || l_player->GetGate() != pGate)
 					break;
 				if (!l_player->GetMainCha())
 					break;
 				if (l_player->GetMainCha()->GetPlayer() != l_player) {
 					//ToLogService("errors", LogLevel::Error, "????player????????????{}??Gate???[????{}, ????{}]????cmd={}", l_player->GetMainCha()->GetLogName(), l_player->GetMainCha()->GetPlayer(), l_player, cmd);
 					ToLogService("errors", LogLevel::Error,
-								 "two player not matching, character name: {}, Gate address [local {}, guest {}], cmd={}",
+								 "two player not matching, character name: {}, dbId={}, cmd={}",
 								 l_player->GetMainCha()->GetLogName(),
-								 static_cast<void*>(l_player->GetMainCha()->GetPlayer()), static_cast<void*>(l_player),
+								 l_player->GetDBChaId(),
 								 static_cast<int>(cmd));
+					break;
 				}
 
 				CCharacter* pCCha = l_player->GetCtrlCha();
@@ -618,15 +992,10 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 					break;
 				if (g_pGameApp->IsValidEntity(pCCha->GetID(), pCCha->GetHandle())) {
 					g_pNoticeChar = pCCha;
-
-					g_ulCurID = pCCha->GetID();
-					g_lCurHandle = pCCha->GetHandle();
-
-					pCCha->ProcessPacket(cmd, pkt);
-
-					g_ulCurID = defINVALID_CHA_ID;
-					g_lCurHandle = defINVALID_CHA_HANDLE;
-
+					{
+						CCurrentEntityScope currentEntity(pCCha->GetID(), pCCha->GetHandle());
+						pCCha->ProcessPacket(cmd, pkt);
+					}
 					g_pNoticeChar = NULL;
 				}
 				else {
@@ -645,13 +1014,22 @@ void CGameApp::ProcessPacket(GateServer* pGate, net::RPacket& pkt) {
 
 // ??????????????
 void CGameApp::ProcessGuildChallMoney(GateServer* pGate, const net::msg::PmGuildChallMoneyMessage& msg) {
+	if (!RequireValidDbId(msg.leaderId, "ProcessGuildChallMoney") ||
+		!RequirePositiveDwordAmount(msg.money, "ProcessGuildChallMoney") ||
+		!IsStringWithinLimit(msg.guildName1, static_cast<size_t>(kMaxNetworkStringLength), "ProcessGuildChallMoney", "guildName1") ||
+		!IsStringWithinLimit(msg.guildName2, static_cast<size_t>(kMaxNetworkStringLength), "ProcessGuildChallMoney", "guildName2")) {
+		return;
+	}
 	DWORD dwChaDBID = static_cast<DWORD>(msg.leaderId);
 	DWORD dwMoney = static_cast<DWORD>(msg.money);
 
 	//	2007-8-4	yangyinyu	change	begin!	//	?????????????????????????????????
 	CPlayer* pPlayer = GetPlayerByDBID(dwChaDBID);
 	if (pPlayer) {
+		auto commandLock = LockPlayerCommand(pPlayer, "ProcessGuildChallMoney");
 		CCharacter* pCha = pPlayer->GetMainCha();
+		if (!pCha)
+			return;
 		//pCha->AddMoney( "??", dwMoney );
 		pCha->AddMoney(RES_STRING(GM_GAMEAPPNET_CPP_00017), dwMoney);
 		/*pCha->SystemNotice( "??????????%s?????????%s????????????????(%u)????????????\n", pszGuild1, pszGuild2, dwMoney );
@@ -671,11 +1049,18 @@ void CGameApp::ProcessGuildChallMoney(GateServer* pGate, const net::msg::PmGuild
 }
 
 void CGameApp::ProcessGuildChallPrizeMoney(GateServer* pGate, const net::msg::PmGuildChallPrizeMoneyMessage& msg) {
+	if (!RequireValidDbId(msg.leaderId, "ProcessGuildChallPrizeMoney") ||
+		!RequirePositiveDwordAmount(msg.money, "ProcessGuildChallPrizeMoney")) {
+		return;
+	}
 	DWORD dwChaDBID = static_cast<DWORD>(msg.leaderId);
 	DWORD dwMoney = static_cast<DWORD>(msg.money);
 	CPlayer* pPlayer = GetPlayerByDBID(dwChaDBID);
 	if (pPlayer) {
+		auto commandLock = LockPlayerCommand(pPlayer, "ProcessGuildChallPrizeMoney");
 		CCharacter* pCha = pPlayer->GetMainCha();
+		if (!pCha)
+			return;
 		pCha->AddMoney("??", dwMoney);
 		/*pCha->SystemNotice( "????????????%s?????????????????????????%u????", pCha->GetGuildName(), dwMoney );
 		ToLogService("common", "????????????{}?????????????????????????{}????", pCha->GetGuildName(), dwMoney);*/
@@ -694,10 +1079,18 @@ void CGameApp::ProcessGuildChallPrizeMoney(GateServer* pGate, const net::msg::Pm
 
 // ???????????
 void CGameApp::ProcessGuildMsg(GateServer* pGate, const net::msg::PmGuildInfoMessage& msg) {
+	if (!RequireValidDbId(msg.chaId, "ProcessGuildMsg") ||
+		!IsStringWithinLimit(msg.guildName, static_cast<size_t>(kMaxNetworkStringLength), "ProcessGuildMsg", "guildName") ||
+		!IsStringWithinLimit(msg.guildMotto, static_cast<size_t>(kMaxNetworkStringLength), "ProcessGuildMsg", "guildMotto")) {
+		return;
+	}
 	DWORD dwChaDBID = static_cast<DWORD>(msg.chaId);
 	CPlayer* pPlayer = GetPlayerByDBID(dwChaDBID);
 	if (pPlayer) {
+		auto commandLock = LockPlayerCommand(pPlayer, "ProcessGuildMsg");
 		CCharacter* pCha = pPlayer->GetCtrlCha();
+		if (!pCha)
+			return;
 		pCha->SetGuildName(msg.guildName.c_str());
 		pCha->SetGuildMotto(msg.guildMotto.c_str());
 		pCha->SyncGuildInfo();
@@ -706,39 +1099,49 @@ void CGameApp::ProcessGuildMsg(GateServer* pGate, const net::msg::PmGuildInfoMes
 
 // ?????????????
 void CGameApp::ProcessTeamMsg(GateServer* pGate, const net::msg::PmTeamMessage& teamMsg) {
+	if (teamMsg.msg != TEAM_MSG_ADD && teamMsg.msg != TEAM_MSG_LEAVE && teamMsg.msg != TEAM_MSG_UPDATE)
+		return;
+
 	char cTeamMsgType = static_cast<char>(teamMsg.msg);
 
-	switch (cTeamMsgType) {
-	case TEAM_MSG_ADD: break;
-	case TEAM_MSG_LEAVE: break;
-	case TEAM_MSG_UPDATE: break;
-	default:
+	if (teamMsg.count <= 0 || teamMsg.count > MAX_TEAM_MEMBER ||
+		teamMsg.members.size() < static_cast<size_t>(teamMsg.count)) {
+		ToLogService("errors", LogLevel::Error,
+			"ProcessTeamMsg: invalid member count {}, vector size {}",
+			teamMsg.count, teamMsg.members.size());
 		return;
 	}
 
 	char cMemberCnt = static_cast<char>(teamMsg.count);
 
-	uplayer Team[MAX_TEAM_MEMBER];
-	CPlayer* PlayerList[MAX_TEAM_MEMBER];
-	bool CanSeenO[MAX_TEAM_MEMBER][2];
-	bool CanSeenN[MAX_TEAM_MEMBER][2];
+	uplayer Team[MAX_TEAM_MEMBER]{};
+	CPlayer* PlayerList[MAX_TEAM_MEMBER]{};
+	bool CanSeenO[MAX_TEAM_MEMBER][2]{};
+	bool CanSeenN[MAX_TEAM_MEMBER][2]{};
 
 	for (char i = 0; i < cMemberCnt; i++) {
 		const auto& member = teamMsg.members[i];
+		if (!RequireDwordRange(member.gtAddr, "ProcessTeamMsg", "member.gateAddr") ||
+			!RequireValidDbId(member.chaId, "ProcessTeamMsg")) {
+			return;
+		}
 		Team[i].Init(member.gateName.c_str(), static_cast<DWORD>(member.gtAddr), static_cast<DWORD>(member.chaId));
 		if (!Team[i].pGate) {
-			ToLogService("common", "GameServer can't find matched Gate: {}, addr = 0x{:X}, chaid = {}.",
+			ToLogService("common", "GameServer can't find matched Gate: {}, gateAddr = {}, chaid = {}.",
 						 member.gateName.c_str(), member.gtAddr, member.chaId);
 			ToLogService("common", "\tGameServer all Gate:");
 			BEGINGETGATE();
 			GateServer* pGateServer;
 			while (pGateServer = GETNEXTGATE()) {
-				ToLogService("common", "\t{}", pGateServer->GetName().c_str());
+				const auto gateName = pGateServer->GetNameCopy();
+				ToLogService("common", "\t{}", gateName.c_str());
 			}
 		}
 
 		PlayerList[i] = GetPlayerByDBID(static_cast<DWORD>(member.chaId));
 	}
+
+	auto commandLocks = LockPlayerCommands(PlayerList, cMemberCnt, "ProcessTeamMsg");
 
 	//RefreshTeamEyeshot(PlayerList, cMemberCnt, cTeamMsgType);
 	CheckSeeWithTeamChange(CanSeenO, PlayerList, cMemberCnt);
@@ -762,8 +1165,10 @@ void CGameApp::ProcessTeamMsg(GateServer* pGate, const net::msg::PmTeamMessage& 
 					}
 				}
 			}
-			pLeave->GetMainCha()->DelSkillState(217, true);
-			pLeave->GetMainCha()->DelSkillState(218, true);
+			if (pLeave->GetMainCha()) {
+				pLeave->GetMainCha()->DelSkillState(217, true);
+				pLeave->GetMainCha()->DelSkillState(218, true);
+			}
 
 			pLeave->LeaveTeam();
 		}
@@ -792,13 +1197,14 @@ void CGameApp::ProcessTeamMsg(GateServer* pGate, const net::msg::PmTeamMessage& 
 				}
 
 				CSkillState& leader_states = leaderCha->m_CSkillState;
+				constexpr auto kPassiveStateFightId = static_cast<dbc::uChar>(0);
 
 				//if (ulCurTick - pSStateUnit->ulStartTick >= (unsigned long)pSStateUnit->lOnTick * 1000) // 
 				if (leader_states.HasState(217)) {
 					const auto& state = leader_states.GetSStateByID(217);
 					const auto use_duration = state->lOnTick * 1000;
 					const auto remaining = (use_duration - (GetTickCount() - state->ulStartTick)) / 1000;
-					newCha->AddSkillState(g_uchFightID, newCha->GetID(), newCha->GetHandle(), enumSKILL_TYPE_SELF,
+					newCha->AddSkillState(kPassiveStateFightId, newCha->GetID(), newCha->GetHandle(), enumSKILL_TYPE_SELF,
 										  enumSKILL_TAR_LORS, enumSKILL_EFF_HELPFUL, 217, state->GetStateLv(),
 										  remaining, enumSSTATE_ADD, true);
 					return;
@@ -808,15 +1214,22 @@ void CGameApp::ProcessTeamMsg(GateServer* pGate, const net::msg::PmTeamMessage& 
 					const auto& state = leader_states.GetSStateByID(218);
 					const auto use_duration = state->lOnTick * 1000;
 					const auto remaining = (use_duration - (GetTickCount() - state->ulStartTick)) / 1000;
-					newCha->AddSkillState(g_uchFightID, newCha->GetID(), newCha->GetHandle(), enumSKILL_TYPE_SELF,
+					newCha->AddSkillState(kPassiveStateFightId, newCha->GetID(), newCha->GetHandle(), enumSKILL_TYPE_SELF,
 										  enumSKILL_TAR_LORS, enumSKILL_EFF_HELPFUL, 218, state->GetStateLv(),
 										  remaining, enumSSTATE_ADD, true);
 					return;
 				}
 			}();
 		}
+		catch (const std::exception& ex) {
+			ToLogService("errors", LogLevel::Error,
+				"ProcessTeamMsg: exception while applying leader state, cMemberCnt={}, reason={}",
+				cMemberCnt, ex.what());
+		}
 		catch (...) {
-			ToLogService("errors", LogLevel::Error, "Exception handling: newPly invalid, cMemberCnt={}", cMemberCnt);
+			ToLogService("errors", LogLevel::Error,
+				"ProcessTeamMsg: exception while applying leader state, cMemberCnt={}, reason=<non-std exception>",
+				cMemberCnt);
 		}
 	}
 
@@ -835,8 +1248,10 @@ void CGameApp::ProcessTeamMsg(GateServer* pGate, const net::msg::PmTeamMessage& 
 		}
 		else {
 			// Remove party fruit to last person in party
-			PlayerList[0]->GetMainCha()->DelSkillState(217, true);
-			PlayerList[0]->GetMainCha()->DelSkillState(218, true);
+			if (PlayerList[0]->GetMainCha()) {
+				PlayerList[0]->GetMainCha()->DelSkillState(217, true);
+				PlayerList[0]->GetMainCha()->DelSkillState(218, true);
+			}
 		}
 	}
 
@@ -879,11 +1294,15 @@ void CGameApp::CheckSeeWithTeamChange(bool CanSeen[][2], CPlayer** pCPlayerList,
 
 	CPlayer* pCCurPly;
 	CCharacter *pCProcCha = pCProcPly->GetCtrlCha(), *pCCurCha;
+	if (!pCProcCha)
+		return;
 	for (char i = 0; i < chMemberCnt - 1; i++) {
 		pCCurPly = pCPlayerList[i];
 		if (!pCCurPly)
 			continue;
 		pCCurCha = pCCurPly->GetCtrlCha();
+		if (!pCCurCha)
+			continue;
 		if (pCProcCha->IsInEyeshot(pCCurCha)) {
 			pCProcCha->CanSeen(pCCurCha) ? CanSeen[i][0] = true : CanSeen[i][0] = false;
 			pCCurCha->CanSeen(pCProcCha) ? CanSeen[i][1] = true : CanSeen[i][1] = false;
@@ -903,11 +1322,15 @@ void CGameApp::RefreshTeamEyeshot(bool CanSeenOld[][2], bool CanSeenNew[][2], CP
 
 	CPlayer* pCCurPly;
 	CCharacter *pCProcCha = pCProcPly->GetCtrlCha(), *pCCurCha;
+	if (!pCProcCha)
+		return;
 	for (char i = 0; i < chMemberCnt - 1; i++) {
 		pCCurPly = pCPlayerList[i];
 		if (!pCCurPly)
 			continue;
 		pCCurCha = pCCurPly->GetCtrlCha();
+		if (!pCCurCha)
+			continue;
 		if (pCProcCha->IsInEyeshot(pCCurCha)) {
 			if (chRefType == TEAM_MSG_ADD) {
 				if (!CanSeenOld[i][0] && CanSeenNew[i][0])
@@ -936,6 +1359,8 @@ void CGameApp::RefreshTeamEyeshot(CPlayer** pCPlayerList, char chMemberCnt, char
 
 	CPlayer* pCCurPly;
 	CCharacter *pCProcCha = pCProcPly->GetCtrlCha(), *pCCurCha;
+	if (!pCProcCha)
+		return;
 	bool bCurChaHide;
 	bool bProcChaHide = pCProcCha->IsHide();
 	for (char i = 0; i < chMemberCnt - 1; i++) {
@@ -943,6 +1368,8 @@ void CGameApp::RefreshTeamEyeshot(CPlayer** pCPlayerList, char chMemberCnt, char
 		if (!pCCurPly)
 			continue;
 		pCCurCha = pCCurPly->GetCtrlCha();
+		if (!pCCurCha)
+			continue;
 		bCurChaHide = pCCurCha->IsHide();
 		if (bProcChaHide || bCurChaHide) // ????????
 		{
@@ -1019,15 +1446,38 @@ SVolunteer* CGameApp::FindVolunteer(const char* szName) {
 }
 
 void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net::RPacket& pkt) {
+	if (!RequireValidGate(pGate, "ProcessInterGameMsg"))
+		return;
+	if (pGate->GetNameCopy().empty()) {
+		ToLogService("network", LogLevel::Warning,
+			"ProcessInterGameMsg: rejected cmd={} from unnamed gate", static_cast<int>(usCmd));
+		return;
+	}
+	auto sourceContext = ReadInterServerSourceContext(pkt, usCmd, "ProcessInterGameMsg");
+	if (!sourceContext ||
+		!RequireInterServerRole(*sourceContext, usCmd, "ProcessInterGameMsg", {InterServerSourceRole::GameServer})) {
+		return;
+	}
+
 	long lSrcID = 0;
 	short sNum = 0;
 	long lGatePlayerAddr = 0;
 	long lGatePlayerID = 0;
 	try {
-		lSrcID = static_cast<long>(pkt.ReadInt64());
-		sNum = static_cast<short>(pkt.ReverseReadInt64());
-		lGatePlayerAddr = static_cast<long>(pkt.ReverseReadInt64());
-		lGatePlayerID = static_cast<long>(pkt.ReverseReadInt64());
+		const int64_t rawSrcID = pkt.ReadInt64();
+		const int64_t rawNum = pkt.ReverseReadInt64();
+		const int64_t rawGatePlayerAddr = pkt.ReverseReadInt64();
+		const int64_t rawGatePlayerID = pkt.ReverseReadInt64();
+		if (!RequireLongRange(rawSrcID, "ProcessInterGameMsg", "srcId") ||
+			!RequireShortRange(rawNum, "ProcessInterGameMsg", "routeCount") ||
+			!RequireLongRange(rawGatePlayerAddr, "ProcessInterGameMsg", "gatePlayerAddr") ||
+			!RequireLongRange(rawGatePlayerID, "ProcessInterGameMsg", "gatePlayerID")) {
+			return;
+		}
+		lSrcID = static_cast<long>(rawSrcID);
+		sNum = static_cast<short>(rawNum);
+		lGatePlayerAddr = static_cast<long>(rawGatePlayerAddr);
+		lGatePlayerID = static_cast<long>(rawGatePlayerID);
 	} catch (const std::exception& ex) {
 		ToLogService("errors", LogLevel::Error,
 			"ProcessInterGameMsg: malformed trailer, cmd={}, reason={}",
@@ -1050,9 +1500,21 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		}
 		return true;
 	};
+	auto requirePositiveSource = [&](const char* cmdName) -> bool {
+		if (lSrcID <= 0) {
+			ToLogService("network", LogLevel::Warning, "{}: invalid source id {}", cmdName, lSrcID);
+			return false;
+		}
+		return true;
+	};
 	auto readStringChecked = [&](const char* cmdName, const char* fieldName, bool& ok) -> std::string {
 		try {
-			return pkt.ReadString();
+			std::string value = pkt.ReadString();
+			if (!IsStringWithinLimit(value, static_cast<size_t>(kMaxNetworkStringLength), cmdName, fieldName)) {
+				ok = false;
+				return {};
+			}
+			return value;
 		} catch (const std::exception& ex) {
 			ok = false;
 			ToLogService("errors", LogLevel::Error, "{}: failed to read string field '{}': {}", cmdName, fieldName, ex.what());
@@ -1065,6 +1527,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 	case CMD_MM_UPDATEGUILDBANK: {
 		net::msg::MmUpdateGuildBankMessage m;
 		net::msg::deserialize(pkt, m);
+		if (!RequireIntRange(m.guildId, "CMD_MM_UPDATEGUILDBANK", "guildId"))
+			break;
 		int guildID = static_cast<int>(m.guildId);
 		BEGINGETGATE();
 		CPlayer* pCPlayer;
@@ -1095,6 +1559,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 	case CMD_MM_UPDATEGUILDBANKGOLD: {
 		net::msg::MmUpdateGuildBankGoldMessage m;
 		net::msg::deserialize(pkt, m);
+		if (!RequireIntRange(m.guildId, "CMD_MM_UPDATEGUILDBANKGOLD", "guildId"))
+			break;
 		int guildID = static_cast<int>(m.guildId);
 		BEGINGETGATE();
 		CPlayer* pCPlayer;
@@ -1129,6 +1595,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		mottoMsg.guildId = lSrcID;
 		mottoMsg.motto = readStringChecked("CMD_MM_GUILD_MOTTO", "motto", validPayload);
 		if (!validPayload)
+			break;
+		if (!RequireDwordRange(mottoMsg.guildId, "CMD_MM_GUILD_MOTTO", "guildId"))
 			break;
 		uLong l_gldid = static_cast<uLong>(mottoMsg.guildId);
 		const std::string& pszMotto = mottoMsg.motto;
@@ -1165,7 +1633,9 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 	}
 	break;
 	case CMD_MM_GUILD_DISBAND: {
-		uLong l_gldid = lSrcID;
+		if (!RequireDwordRange(lSrcID, "CMD_MM_GUILD_DISBAND", "guildId"))
+			break;
+		uLong l_gldid = static_cast<uLong>(lSrcID);
 		{
 			//??????FindPlayerChaByID
 			BEGINGETGATE();
@@ -1188,6 +1658,7 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 						continue;
 					if (pCha->GetGuildID() == l_gldid) // ??????
 					{
+						auto commandLock = LockPlayerCommand(pCPlayer, "CMD_MM_GUILD_DISBAND");
 						pCha->m_CChaAttr.ResetChangeFlag();
 						pCha->guildPermission = 0;
 						pCha->SetGuildID(0);
@@ -1212,9 +1683,12 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		kickMsg.guildName = readStringChecked("CMD_MM_GUILD_KICK", "guildName", validPayload);
 		if (!validPayload)
 			break;
+		if (!RequireValidDbId(kickMsg.srcId, "CMD_MM_GUILD_KICK"))
+			break;
 		uLong l_chaid = static_cast<uLong>(kickMsg.srcId);
 		CCharacter* pCha = FindMainPlayerChaByID(l_chaid);
 		if (pCha) {
+			auto commandLock = LockCharacterCommand(pCha, "CMD_MM_GUILD_KICK");
 			pCha->SetGuildName("");
 			const std::string& l_gldname = kickMsg.guildName;
 			pCha->guildPermission = 0;
@@ -1242,9 +1716,12 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		rejectMsg.guildName = readStringChecked("CMD_MM_GUILD_REJECT", "guildName", validPayload);
 		if (!validPayload)
 			break;
+		if (!RequireValidDbId(rejectMsg.srcId, "CMD_MM_GUILD_REJECT"))
+			break;
 		uLong l_chaid = static_cast<uLong>(rejectMsg.srcId);
 		CCharacter* pCha = FindMainPlayerChaByID(l_chaid);
 		if (pCha) {
+			auto commandLock = LockCharacterCommand(pCha, "CMD_MM_GUILD_REJECT");
 			pCha->SetGuildID(0);
 			pCha->SetGuildState(0);
 			pCha->SetGuildName("");
@@ -1255,6 +1732,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 	}
 	break;
 	case CMD_MM_QUERY_CHAPING: {
+		if (!requirePositiveSource("CMD_MM_QUERY_CHAPING"))
+			break;
 		if (!requireSingleTargetRoute("CMD_MM_QUERY_CHAPING"))
 			break;
 		bool validPayload = true;
@@ -1267,6 +1746,7 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		CCharacter* pCCha = FindPlayerChaByName(cszChaName.c_str());
 		if (!pCCha)
 			break;
+		auto commandLock = LockCharacterCommand(pCCha, "CMD_MM_QUERY_CHAPING");
 		int gateIndex = g_gmsvr ? g_gmsvr->GetGateIndex(pGate) : -1;
 		if (gateIndex < 0) {
 			ToLogService("network", LogLevel::Error, "CMD_MM_QUERY_CHAPING: invalid gate route for srcId={}", lSrcID);
@@ -1283,6 +1763,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_QUERY_CHA: {
+		if (!requirePositiveSource("CMD_MM_QUERY_CHA"))
+			break;
 		if (!requireSingleTargetRoute("CMD_MM_QUERY_CHA"))
 			break;
 		bool validPayload = true;
@@ -1295,6 +1777,7 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		CCharacter* pCCha = FindPlayerChaByName(cszChaName.c_str());
 		if (!pCCha || !pCCha->GetSubMap())
 			break;
+		auto commandLock = LockCharacterCommand(pCCha, "CMD_MM_QUERY_CHA");
 
 		//  :      +  trailer
 		auto WtPk = net::msg::serialize(net::msg::McQueryChaMessage{
@@ -1313,6 +1796,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_QUERY_CHAITEM: {
+		if (!requirePositiveSource("CMD_MM_QUERY_CHAITEM"))
+			break;
 		if (!requireSingleTargetRoute("CMD_MM_QUERY_CHAITEM"))
 			break;
 		bool validPayload = true;
@@ -1325,6 +1810,7 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		CCharacter* pCCha = FindPlayerChaByName(cszChaName.c_str());
 		if (!pCCha)
 			break;
+		auto commandLock = LockCharacterCommand(pCCha, "CMD_MM_QUERY_CHAITEM");
 		pCCha->m_CKitbag.SetChangeFlag();
 
 		//  :      (-)
@@ -1343,6 +1829,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_CALL_CHA: {
+		if (!requirePositiveSource("CMD_MM_CALL_CHA"))
+			break;
 		net::msg::MmCallChaMessage msg;
 		msg.srcId = lSrcID;
 		net::msg::deserializeBody(pkt, msg);
@@ -1350,6 +1838,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_GOTO_CHA: {
+		if (!requirePositiveSource("CMD_MM_GOTO_CHA"))
+			break;
 		net::msg::MmGotoChaMessage msg;
 		msg.srcId = lSrcID;
 		net::msg::deserializeBody(pkt, msg);
@@ -1359,6 +1849,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_KICK_CHA: {
+		if (!requirePositiveSource("CMD_MM_KICK_CHA"))
+			break;
 		net::msg::MmKickChaMessage msg;
 		msg.srcId = lSrcID;
 		net::msg::deserializeBody(pkt, msg);
@@ -1371,6 +1863,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		noticeMsg.content = readStringChecked("CMD_MM_NOTICE", "content", validPayload);
 		if (!validPayload)
 			break;
+		if (!IsStringWithinLimit(noticeMsg.content, static_cast<size_t>(kMaxNoticeStringLength), "CMD_MM_NOTICE", "content"))
+			break;
 		LocalNotice(noticeMsg.content.c_str());
 
 		break;
@@ -1382,6 +1876,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		chaNoticeMsg.chaName = readStringChecked("CMD_MM_CHA_NOTICE", "chaName", validPayload);
 		if (!validPayload)
 			break;
+		if (!IsStringWithinLimit(chaNoticeMsg.content, static_cast<size_t>(kMaxNoticeStringLength), "CMD_MM_CHA_NOTICE", "content"))
+			break;
 		const std::string& cszNotiCont = chaNoticeMsg.content;
 		const std::string& cszChaName = chaNoticeMsg.chaName;
 
@@ -1391,6 +1887,7 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 			CCharacter* pCCha = FindPlayerChaByName(cszChaName.c_str());
 			if (!pCCha)
 				break;
+			auto commandLock = LockCharacterCommand(pCCha, "CMD_MM_CHA_NOTICE");
 
 			//  :  
 			auto wpk = net::msg::serialize(net::msg::McSysInfoMessage{cszNotiCont});
@@ -1405,12 +1902,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		doStrMsg.luaCode = readStringChecked("CMD_MM_DO_STRING", "luaCode", validPayload);
 		if (!validPayload)
 			break;
-		int luaRet = luaL_dostring(g_pLuaState, doStrMsg.luaCode.c_str());
-		if (luaRet != 0) {
-			const char* luaErr = lua_tostring(g_pLuaState, -1);
-			ToLogService("lua", LogLevel::Error, "CMD_MM_DO_STRING failed: {}", luaErr ? luaErr : "<unknown>");
-			lua_pop(g_pLuaState, 1);
-		}
+		ToLogService("lua", LogLevel::Warning,
+			"CMD_MM_DO_STRING rejected: remote Lua execution is disabled, srcId={}", lSrcID);
 		break;
 	}
 	case CMD_MM_LOGIN: {
@@ -1424,12 +1917,16 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_GUILD_CHALL_PRIZEMONEY: {
+		if (!requirePositiveSource("CMD_MM_GUILD_CHALL_PRIZEMONEY"))
+			break;
 		net::msg::MmGuildChallPrizeMoneyMessage msg;
 		net::msg::deserialize(pkt, msg);
 		Handle_GuildChallPrizeMoney(msg);
 		break;
 	}
 	case CMD_MM_ADDCREDIT: {
+		if (!requirePositiveSource("CMD_MM_ADDCREDIT"))
+			break;
 		net::msg::MmAddCreditMessage msg;
 		net::msg::deserialize(pkt, msg);
 		Handle_AddCredit(msg);
@@ -1442,6 +1939,8 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 		break;
 	}
 	case CMD_MM_ADDMONEY: {
+		if (!requirePositiveSource("CMD_MM_ADDMONEY"))
+			break;
 		net::msg::MmAddMoneyMessage msg;
 		net::msg::deserialize(pkt, msg);
 		Handle_AddMoney(msg);
@@ -1450,14 +1949,17 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 	case CMD_MM_AUCTION: {
 		net::msg::MmAuctionMessage msg;
 		net::msg::deserialize(pkt, msg);
+		if (!RequireValidDbId(msg.charDbId, "CMD_MM_AUCTION"))
+			break;
 
 		CCharacter* pCha = NULL;
-		CPlayer* pPlayer = g_pGameApp->GetPlayerByDBID(msg.charDbId);
+		CPlayer* pPlayer = g_pGameApp->GetPlayerByDBID(static_cast<DWORD>(msg.charDbId));
 		if (pPlayer) {
+			auto commandLock = LockPlayerCommand(pPlayer, "CMD_MM_AUCTION");
 			pCha = pPlayer->GetMainCha();
-		}
-		if (pCha) {
-			g_luaAPI.Call("AuctionEnd", pCha);
+			if (pCha) {
+				g_luaAPI.Call("AuctionEnd", pCha);
+			}
 		}
 
 		break;
@@ -1471,6 +1973,10 @@ void CGameApp::ProcessInterGameMsg(unsigned short usCmd, GateServer* pGate, net:
 }
 
 void CGameApp::ProcessGroupBroadcast(unsigned short usCmd, GateServer* pGate, net::RPacket& pkt) {
+	const auto gateName = pGate ? pGate->GetNameCopy() : std::string("<null>");
+	ToLogService("network", LogLevel::Warning,
+		"ProcessGroupBroadcast: unsupported broadcast cmd={} from gate={}",
+		static_cast<int>(usCmd), gateName.c_str());
 }
 
 void CGameApp::Handle_StoreBuy(const net::msg::MmStoreBuyMessage& msg) {
@@ -1478,28 +1984,57 @@ void CGameApp::Handle_StoreBuy(const net::msg::MmStoreBuyMessage& msg) {
 }
 
 void CGameApp::Handle_AddMoney(const net::msg::MmAddMoneyMessage& msg) {
+	if (!RequireValidDbId(msg.charDbId, "Handle_AddMoney") ||
+		!RequirePositiveDwordAmount(msg.money, "Handle_AddMoney")) {
+		return;
+	}
 	CPlayer* pPlayer = g_pGameApp->GetPlayerByDBID(static_cast<DWORD>(msg.charDbId));
 	if (pPlayer) {
+		auto commandLock = LockPlayerCommand(pPlayer, "Handle_AddMoney");
 		CCharacter* pCha = pPlayer->GetMainCha();
+		if (!pCha)
+			return;
 		pCha->AddMoney("??", static_cast<DWORD>(msg.money));
 	}
 }
 
 void CGameApp::Handle_AddCredit(const net::msg::MmAddCreditMessage& msg) {
+	if (!RequireValidDbId(msg.charDbId, "Handle_AddCredit") ||
+		!RequirePositiveLongAmount(msg.amount, "Handle_AddCredit")) {
+		return;
+	}
 	CPlayer* pPlayer = GetPlayerByDBID(static_cast<DWORD>(msg.charDbId));
 	if (pPlayer) {
+		auto commandLock = LockPlayerCommand(pPlayer, "Handle_AddCredit");
 		CCharacter* pCha = pPlayer->GetMainCha();
-		pCha->SetCredit((long)pCha->GetCredit() + static_cast<long>(msg.amount));
+		if (!pCha)
+			return;
+		long currentCredit = static_cast<long>(pCha->GetCredit());
+		long amount = static_cast<long>(msg.amount);
+		if (currentCredit > (std::numeric_limits<long>::max)() - amount) {
+			ToLogService("errors", LogLevel::Error,
+				"Handle_AddCredit: credit overflow, charDbId={}, current={}, amount={}",
+				msg.charDbId, currentCredit, amount);
+			return;
+		}
+		pCha->SetCredit(currentCredit + amount);
 		pCha->SynAttr(enumATTRSYN_TASK);
 	}
 }
 
 void CGameApp::Handle_GuildChallPrizeMoney(const net::msg::MmGuildChallPrizeMoneyMessage& msg) {
+	if (!RequireValidDbId(msg.charDbId, "Handle_GuildChallPrizeMoney") ||
+		!RequirePositiveDwordAmount(msg.money, "Handle_GuildChallPrizeMoney")) {
+		return;
+	}
 	DWORD dwChaDBID = static_cast<DWORD>(msg.charDbId);
 	DWORD dwMoney = static_cast<DWORD>(msg.money);
 	CPlayer* pPlayer = GetPlayerByDBID(dwChaDBID);
 	if (pPlayer) {
+		auto commandLock = LockPlayerCommand(pPlayer, "Handle_GuildChallPrizeMoney");
 		CCharacter* pCha = pPlayer->GetMainCha();
+		if (!pCha)
+			return;
 		pCha->AddMoney(RES_STRING(GM_GAMEAPPNET_CPP_00017), dwMoney);
 		pCha->SystemNotice(RES_STRING(GM_GAMEAPPNET_CPP_00010), pCha->GetGuildName(), dwMoney);
 		ToLogService(
@@ -1511,17 +2046,31 @@ void CGameApp::Handle_GuildChallPrizeMoney(const net::msg::MmGuildChallPrizeMone
 }
 
 void CGameApp::Handle_KickCha(const net::msg::MmKickChaMessage& msg) {
-	CCharacter* pCCha = FindPlayerChaByName(msg.targetName.c_str());
-	if (!pCCha || !pCCha->GetSubMap())
+	if (!IsStringWithinLimit(msg.targetName, static_cast<size_t>(kMaxNetworkStringLength), "Handle_KickCha", "targetName") ||
+		msg.kickDuration < 0 || msg.kickDuration > static_cast<int64_t>((std::numeric_limits<long>::max)())) {
+		ToLogService("errors", LogLevel::Error, "Handle_KickCha: invalid kick request for '{}'", msg.targetName.c_str());
 		return;
+	}
+	CCharacter* pCCha = FindPlayerChaByName(msg.targetName.c_str());
+	if (!pCCha || !pCCha->GetSubMap() || !pCCha->GetPlayer())
+		return;
+	auto commandLock = LockCharacterCommand(pCCha, "Handle_KickCha");
 	KICKPLAYER(pCCha->GetPlayer(), static_cast<long>(msg.kickDuration));
 	g_pGameApp->GoOutGame(pCCha->GetPlayer(), true);
 }
 
 void CGameApp::Handle_GotoCha(GateServer* pGate, long lGatePlayerID, long lGatePlayerAddr, const net::msg::MmGotoChaMessage& msg) {
+	if (!IsStringWithinLimit(msg.targetName, static_cast<size_t>(kMaxNetworkStringLength), "Handle_GotoCha", "targetName") ||
+		!IsStringWithinLimit(msg.mapName, static_cast<size_t>(kMaxNetworkStringLength), "Handle_GotoCha", "mapName") ||
+		!RequireLongRange(msg.posX, "Handle_GotoCha", "posX") ||
+		!RequireLongRange(msg.posY, "Handle_GotoCha", "posY") ||
+		!RequireLongRange(msg.copyNo, "Handle_GotoCha", "copyNo")) {
+		return;
+	}
 	CCharacter* pCCha = FindPlayerChaByName(msg.targetName.c_str());
 	if (!pCCha || !pCCha->GetSubMap())
 		return;
+	auto commandLock = LockCharacterCommand(pCCha, "Handle_GotoCha");
 	switch (msg.mode) {
 	case 1: {
 		auto WtPk = net::msg::serialize(net::msg::MmGotoChaMessage{
@@ -1539,6 +2088,8 @@ void CGameApp::Handle_GotoCha(GateServer* pGate, long lGatePlayerID, long lGateP
 		break;
 	}
 	case 2: {
+		if (msg.mapName.empty())
+			break;
 		if ((msg.isBoat != 0) != pCCha->IsBoat())
 			break;
 		pCCha->SwitchMap(pCCha->GetSubMap(), msg.mapName.c_str(),
@@ -1549,9 +2100,18 @@ void CGameApp::Handle_GotoCha(GateServer* pGate, long lGatePlayerID, long lGateP
 }
 
 void CGameApp::Handle_CallCha(const net::msg::MmCallChaMessage& msg) {
+	if (!IsStringWithinLimit(msg.targetName, static_cast<size_t>(kMaxNetworkStringLength), "Handle_CallCha", "targetName") ||
+		!IsStringWithinLimit(msg.mapName, static_cast<size_t>(kMaxNetworkStringLength), "Handle_CallCha", "mapName") ||
+		msg.mapName.empty() ||
+		!RequireLongRange(msg.posX, "Handle_CallCha", "posX") ||
+		!RequireLongRange(msg.posY, "Handle_CallCha", "posY") ||
+		!RequireLongRange(msg.copyNo, "Handle_CallCha", "copyNo")) {
+		return;
+	}
 	CCharacter* pCCha = FindPlayerChaByName(msg.targetName.c_str());
 	if (!pCCha || !pCCha->GetSubMap())
 		return;
+	auto commandLock = LockCharacterCommand(pCCha, "Handle_CallCha");
 	if ((msg.isBoat != 0) != pCCha->IsBoat())
 		return;
 	pCCha->SwitchMap(pCCha->GetSubMap(), msg.mapName.c_str(),
@@ -1559,8 +2119,15 @@ void CGameApp::Handle_CallCha(const net::msg::MmCallChaMessage& msg) {
 }
 
 void CGameApp::Handle_GuildApprove(const net::msg::MmGuildApproveMessage& msg) {
+	if (!RequireValidDbId(msg.srcId, "Handle_GuildApprove") ||
+		msg.guildId <= 0 || msg.guildId > static_cast<int64_t>((std::numeric_limits<int>::max)()) ||
+		!IsStringWithinLimit(msg.guildName, static_cast<size_t>(kMaxNetworkStringLength), "Handle_GuildApprove", "guildName") ||
+		!IsStringWithinLimit(msg.guildMotto, static_cast<size_t>(kMaxNetworkStringLength), "Handle_GuildApprove", "guildMotto")) {
+		return;
+	}
 	CCharacter* pCha = FindMainPlayerChaByID(static_cast<uLong>(msg.srcId));
 	if (pCha) {
+		auto commandLock = LockCharacterCommand(pCha, "Handle_GuildApprove");
 		pCha->SetGuildID(static_cast<int>(msg.guildId));
 		pCha->SetGuildState(0);
 		pCha->SetGuildName(msg.guildName.c_str());
@@ -1578,6 +2145,7 @@ void CGameApp::ProcessGarner2Update(const net::msg::PmGarner2UpdateLegacyMessage
 	if (0 != chaid[0]) {
 		pplay = FindPlayerByDBChaID(chaid[0]);
 		if (pplay) {
+			auto commandLock = LockPlayerCommand(pplay, "ProcessGarner2Update");
 			pplay->SetGarnerWiner(0);
 		}
 	}
@@ -1585,6 +2153,7 @@ void CGameApp::ProcessGarner2Update(const net::msg::PmGarner2UpdateLegacyMessage
 	for (int i = 1; i < 6 && chaid[i]; i++) {
 		pplay = FindPlayerByDBChaID(chaid[i]);
 		if (pplay) {
+			auto commandLock = LockPlayerCommand(pplay, "ProcessGarner2Update");
 			pplay->SetGarnerWiner(i);
 		}
 	}
@@ -1595,9 +2164,19 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 	// 2-  = targetMapName (    szSrcMapN).    .
 	const auto& szTarMapN = mapMsg.srcMapName;
 	const auto& szSrcMapN = mapMsg.targetMapName;
+	if (!IsStringWithinLimit(szTarMapN, static_cast<size_t>(kMaxNetworkStringLength), "ProcessDynMapEntry", "srcMapName") ||
+		!IsStringWithinLimit(szSrcMapN, static_cast<size_t>(kMaxNetworkStringLength), "ProcessDynMapEntry", "targetMapName")) {
+		return;
+	}
 
 	switch (mapMsg.subType) {
 	case enumMAPENTRY_CREATE: {
+		if (!RequireLongRange(mapMsg.posX, "ProcessDynMapEntry(create)", "posX") ||
+			!RequireLongRange(mapMsg.posY, "ProcessDynMapEntry(create)", "posY") ||
+			!RequireNonNegativeShortRange(mapMsg.mapCopyNum, "ProcessDynMapEntry(create)", "mapCopyNum") ||
+			!RequireNonNegativeShortRange(mapMsg.copyPlayerNum, "ProcessDynMapEntry(create)", "copyPlayerNum")) {
+			break;
+		}
 		CMapRes* pCMapRes;
 		SubMap* pCMap;
 		pCMapRes = FindMapByName(szTarMapN.c_str());
@@ -1605,6 +2184,11 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 			break;
 		}
 		pCMap = pCMapRes->GetCopy();
+		if (!pCMap) {
+			ToLogService("common", LogLevel::Error,
+				"ProcessDynMapEntry create failed: no map copy for {}", szTarMapN.c_str());
+			break;
+		}
 		Long lPosX = static_cast<Long>(mapMsg.posX);
 		Long lPosY = static_cast<Long>(mapMsg.posY);
 		Short sMapCopyNum = static_cast<Short>(mapMsg.mapCopyNum);
@@ -1617,20 +2201,27 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 		if (pCEntry) {
 			pCEntry->SetCopyNum(sMapCopyNum);
 			pCEntry->SetCopyPlyNum(sCopyPlyNum);
-			string strScript;
 			Short sLineNum = static_cast<Short>(mapMsg.luaScriptLines.size());
+			if (mapMsg.luaScriptLines.size() > static_cast<size_t>(kMaxMapEntryScriptLines)) {
+				ToLogService("lua", LogLevel::Warning,
+					"ProcessDynMapEntry create rejected: inline Lua scripts are disabled, lines={}",
+					mapMsg.luaScriptLines.size());
+				g_CDMapEntry.Del(pCEntry);
+				break;
+			}
 			if (g_cchLogMapEntry)
 				//LG("??????????", "????????????????? %s --> %s[%u, %u]????????? %d\n", szSrcMapN, szTarMapN, lPosX, lPosY, sLineNum);
 				ToLogService("common", "receive request to create entry??position {} --> {}[{}, {}]??script line {}",
 							 szSrcMapN.c_str(), szTarMapN.c_str(), lPosX, lPosY, sLineNum);
-			for (const auto& line : mapMsg.luaScriptLines) {
-				strScript += line;
-				strScript += " ";
-			}
-			luaL_dostring(g_pLuaState, strScript.c_str());
 			g_luaAPI.Call("config_entry", pCEntry);
 
 			if (pCEntry->GetEntiID() > 0) {
+				if (!g_pCSystemCha) {
+					ToLogService("common", LogLevel::Error,
+						"ProcessDynMapEntry create failed: system character is null");
+					g_CDMapEntry.Del(pCEntry);
+					break;
+				}
 				SItemGrid SItemCont;
 				SItemCont.sID = (Short)pCEntry->GetEntiID();
 				SItemCont.sNum = 1;
@@ -1674,6 +2265,10 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 	}
 	break;
 	case enumMAPENTRY_SUBPLAYER: {
+		if (!RequireNonNegativeShortRange(mapMsg.copyNo, "ProcessDynMapEntry(subplayer)", "copyNo") ||
+			!RequireNonNegativeShortRange(mapMsg.numPlayers, "ProcessDynMapEntry(subplayer)", "numPlayers")) {
+			break;
+		}
 		Short sCopyNO = static_cast<Short>(mapMsg.copyNo);
 		Short sSubNum = static_cast<Short>(mapMsg.numPlayers);
 
@@ -1686,6 +2281,8 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 	}
 	break;
 	case enumMAPENTRY_SUBCOPY: {
+		if (!RequireNonNegativeShortRange(mapMsg.copyNo, "ProcessDynMapEntry(subcopy)", "copyNo"))
+			break;
 		Short sCopyNO = static_cast<Short>(mapMsg.copyNo);
 
 		CDynMapEntryCell* pCEntry = g_CDMapEntry.GetEntry(szSrcMapN.c_str());
@@ -1740,6 +2337,8 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 	}
 	break;
 	case enumMAPENTRY_COPYPARAM: {
+		if (!RequireNonNegativeShortRange(mapMsg.copyId, "ProcessDynMapEntry(copyparam)", "copyId"))
+			break;
 		CMapRes* pCMapRes;
 		SubMap* pCMap;
 		pCMapRes = FindMapByName(szTarMapN.c_str());
@@ -1753,6 +2352,9 @@ void CGameApp::ProcessDynMapEntry(GateServer* pGate, const net::msg::MapEntryMes
 	}
 	break;
 	case enumMAPENTRY_COPYRUN: {
+		if (!RequireNonNegativeShortRange(mapMsg.copyId, "ProcessDynMapEntry(copyrun)", "copyId") ||
+			!RequireLongRange(mapMsg.condValue, "ProcessDynMapEntry(copyrun)", "condValue"))
+			break;
 		CMapRes* pCMapRes;
 		SubMap* pCMap;
 		pCMapRes = FindMapByName(szTarMapN.c_str());

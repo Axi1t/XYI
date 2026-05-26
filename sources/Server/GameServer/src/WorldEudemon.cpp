@@ -26,77 +26,32 @@ namespace mission
 	{
 		if( szFunc[0] == '0' ) return TRUE;
 
-		// NPC
-		lua_getglobal( g_pLuaState, "ResetNpcInfo" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "ResetNpcInfo" );
-			return FALSE;
-		}
-
-		luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-		lua_pushstring( g_pLuaState, szName );
-
-		int nStatus = lua_pcall( g_pLuaState, 2, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call("ResetNpcInfo", static_cast<mission::CNpc*>(this), szName) )
 		{
 			//LG( "NpcInit", "npc[%s][ResetNpcInfo]!", szName );
 			ToLogService("common", "npc[{}]'s script init dispose function[ResetNpcInfo]transfer error!", szName );
 			//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_WORLDEUDEMON_CPP_00001), szName); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
-			return FALSE;
-		}
-		lua_settop(g_pLuaState, 0);
-
-		// NPC
-		lua_getglobal( g_pLuaState, szFunc );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			g_logManager.InternalLog(LogLevel::Debug, "common", szFunc );
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_WORLDEUDEMON_CPP_00001), szName) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 			return FALSE;
 		}
 
-		nStatus = lua_pcall( g_pLuaState, 0, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call(szFunc) )
 		{
 			//LG( "NpcInit", "npc[%s][%s]!", szName, szFunc );
 			ToLogService("common", "npc[{}]'s script data dispose function[{}]transfer failed!", szName, szFunc );
 			//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_WORLDEUDEMON_CPP_00002), szName, szFunc); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
-			return FALSE;
-		}
-		lua_settop(g_pLuaState, 0);
-
-		// NPC
-		lua_getglobal( g_pLuaState, "GetNpcInfo" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "GetNpcInfo" );
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_WORLDEUDEMON_CPP_00002), szName, szFunc) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 			return FALSE;
 		}
 
-		luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-		lua_pushstring( g_pLuaState, szName );
-
-		nStatus = lua_pcall( g_pLuaState, 2, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call("GetNpcInfo", static_cast<mission::CNpc*>(this), szName) )
 		{
 			//LG( "NpcInit", "npc[%s][GetNpcInfo]!", szName );
 			ToLogService("common", "npc[{}]'s script init dispose fuction[GetNpcInfo]transfer failed!", szName );
 			//  printf    snprintf + InternalLog
-		{ char _buf[512]; snprintf(_buf, sizeof(_buf), RES_STRING(GM_WORLDEUDEMON_CPP_00003), szName); g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
+		{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_WORLDEUDEMON_CPP_00003), szName) < 0) _buf[0] = '\0'; g_logManager.InternalLog(LogLevel::Debug, "common", _buf); }
 			return FALSE;
 		}
-		lua_settop(g_pLuaState, 0);
 
 		return TRUE;
 	}
@@ -112,8 +67,8 @@ namespace mission
 		m_sNpcID = 0;
 
 		// 
-		strncpy( m_name, szName, 32 - 1 );
-		strncpy( m_szMsgProc, szMsgProc, ROLE_MAXSIZE_MSGPROC - 1 );
+		strncpy_s( m_name, sizeof(m_name), szName, _TRUNCATE );
+		strncpy_s( m_szMsgProc, sizeof(m_szMsgProc), szMsgProc, _TRUNCATE );
 
 		m_ID = ulID;
 		Char szLogName[defLOG_NAME_LEN] = "";
@@ -132,34 +87,15 @@ namespace mission
     
 	HRESULT CWorldEudemon::MsgProc( CCharacter& character, net::RPacket& packet )
 	{
-		// NPC
-		lua_getglobal( g_pLuaState, "NpcProc" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "NpcProc" );
-			return FALSE;
-		}
-
-		luabridge::push( g_pLuaState, &character );
-		luabridge::push( g_pLuaState, static_cast<mission::CNpc*>(this) );
-		luabridge::push( g_pLuaState, &packet );
-		lua_pushnumber( g_pLuaState, m_sScriptID );
-
-		int nStatus = lua_pcall( g_pLuaState, 4, 0, 0 );
-		if( nStatus )
+		if( !g_luaAPI.Call("NpcProc", &character, static_cast<mission::CNpc*>(this), &packet, static_cast<int>(m_sScriptID)) )
 		{
 			//character.SystemNotice( "npc[%s][NpcProc]!", m_name );
 			character.SystemNotice( RES_STRING(GM_WORLDEUDEMON_CPP_00004), m_name );
-			lua_callalert( g_pLuaState, nStatus );
-			lua_settop(g_pLuaState, 0);
 			return EN_FAILER;
 		}
-		lua_settop(g_pLuaState, 0);
 
 		return EN_OK;
 	}
 
 
 }
-

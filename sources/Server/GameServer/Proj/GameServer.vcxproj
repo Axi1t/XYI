@@ -170,6 +170,7 @@
     <ClInclude Include="..\src\NPC.h" />
     <ClInclude Include="..\src\NpcScript.h" />
     <ClInclude Include="..\src\LuaAPI.h" />
+    <ClInclude Include="..\src\LuaUserdataRegistry.h" />
     <ClInclude Include="..\src\PicSet.h" />
     <ClInclude Include="..\src\Picture.h" />
     <ClInclude Include="..\src\Player.h" />
@@ -246,6 +247,7 @@
     <ClCompile Include="..\src\NPC.cpp" />
     <ClCompile Include="..\src\NpcScript.cpp" />
     <ClCompile Include="..\src\LuaAPI.cpp" />
+    <ClCompile Include="..\src\LuaUserdataRegistry.cpp" />
     <ClCompile Include="..\src\PicSet.cpp" />
     <ClCompile Include="..\src\Picture.cpp" />
     <ClCompile Include="..\src\Player.cpp" />

@@ -2906,6 +2906,16 @@ public:
 namespace luabridge {
 namespace detail {
 
+struct UserdataLifetimeToken
+{
+    std::uint64_t generation = 0;
+    std::uintptr_t pointer = 0;
+    std::uint32_t kind = 0;
+    std::uint32_t reserved = 0;
+    std::uint64_t id = 0;
+    std::int64_t handle = 0;
+};
+
 class Userdata
 {
 
@@ -3035,12 +3045,33 @@ class Userdata
             got = lua_typename(L, lua_type(L, index));
         }
 
+        if (expected && got && std::strcmp(expected, got) == 0 && lua_isuserdata(L, index))
+        {
+            lua_pop(L, 1);
+            return static_cast<Userdata*>(lua_touserdata(L, index));
+        }
+
         luaL_argerror(L, index, lua_pushfstring(L, "%s expected, got %s", expected, got));
         return nullptr;
     }
 
 public:
     virtual ~Userdata() {}
+
+    const UserdataLifetimeToken& getLifetimeToken() const noexcept
+    {
+        return m_lifetimeToken;
+    }
+
+    void setLifetimeToken(const UserdataLifetimeToken& token) noexcept
+    {
+        m_lifetimeToken = token;
+    }
+
+    void* rawPointer() const noexcept
+    {
+        return m_p;
+    }
 
     template <class T>
     static Userdata* getExact(lua_State* L, int index)
@@ -3049,13 +3080,19 @@ public:
     }
 
     template <class T>
-    static T* get(lua_State* L, int index, bool canBeConst)
+    static Userdata* getUserdata(lua_State* L, int index, bool canBeConst)
     {
         if (lua_isnil(L, index))
             return nullptr;
 
-        auto* clazz = getClass(L, index, detail::getConstRegistryKey<T>(), detail::getClassRegistryKey<T>(), canBeConst);
-        if (! clazz)
+        return getClass(L, index, detail::getConstRegistryKey<T>(), detail::getClassRegistryKey<T>(), canBeConst);
+    }
+
+    template <class T>
+    static T* get(lua_State* L, int index, bool canBeConst)
+    {
+        auto* clazz = getUserdata<T>(L, index, canBeConst);
+        if (!clazz)
             return nullptr;
 
         return static_cast<T*>(clazz->getPointer());
@@ -3077,6 +3114,16 @@ protected:
     }
 
     void* m_p = nullptr; 
+    UserdataLifetimeToken m_lifetimeToken{};
+};
+
+template <class T>
+struct UserdataPointerPolicy
+{
+    static UserdataLifetimeToken createToken(T*) noexcept { return {}; }
+    static UserdataLifetimeToken createToken(const T*) noexcept { return {}; }
+    static TypeResult<T*> validate(lua_State*, int, T* ptr, const UserdataLifetimeToken&) { return ptr; }
+    static TypeResult<const T*> validate(lua_State*, int, const T* ptr, const UserdataLifetimeToken&) { return ptr; }
 };
 
 template <class T>
@@ -3199,7 +3246,16 @@ public:
     static Result push(lua_State* L, T* ptr)
     {
         if (ptr)
-            return push(L, ptr, getClassRegistryKey<T>());
+        {
+            Result result = push(L, ptr, getClassRegistryKey<T>());
+            if (result)
+            {
+                auto* userdata = static_cast<Userdata*>(lua_touserdata(L, -1));
+                if (userdata)
+                    userdata->setLifetimeToken(UserdataPointerPolicy<T>::createToken(ptr));
+            }
+            return result;
+        }
 
         lua_pushnil(L);
         return {};
@@ -3209,7 +3265,16 @@ public:
     static Result push(lua_State* L, const T* ptr)
     {
         if (ptr)
-            return push(L, ptr, getConstRegistryKey<T>());
+        {
+            Result result = push(L, ptr, getConstRegistryKey<T>());
+            if (result)
+            {
+                auto* userdata = static_cast<Userdata*>(lua_touserdata(L, -1));
+                if (userdata)
+                    userdata->setLifetimeToken(UserdataPointerPolicy<T>::createToken(ptr));
+            }
+            return result;
+        }
 
         lua_pushnil(L);
         return {};
@@ -3506,11 +3571,19 @@ struct StackHelper<T, false>
 
     static TypeResult<std::reference_wrapper<const T>> get(lua_State* L, int index)
     {
-        auto* result = Userdata::get<T>(L, index, true);
-        if (! result)
+        if (lua_isnil(L, index))
             return makeErrorCode(ErrorCode::InvalidTypeCast); 
 
-        return std::cref(*result);
+        auto* userdata = Userdata::getUserdata<T>(L, index, true);
+        if (!userdata)
+            return makeErrorCode(ErrorCode::InvalidTypeCast);
+
+        auto* ptr = static_cast<const T*>(userdata->rawPointer());
+        auto result = UserdataPointerPolicy<T>::validate(L, index, ptr, userdata->getLifetimeToken());
+        if (!result)
+            return result.error();
+
+        return std::cref(*result.value());
     }
 };
 
@@ -3552,11 +3625,19 @@ struct RefStackHelper<T, false>
 
     static ReturnType get(lua_State* L, int index)
     {
-        auto* result = Userdata::get<T>(L, index, true);
-        if (! result)
+        if (lua_isnil(L, index))
             return makeErrorCode(ErrorCode::InvalidTypeCast); 
 
-        return std::ref(*result);
+        auto* userdata = Userdata::getUserdata<T>(L, index, true);
+        if (!userdata)
+            return makeErrorCode(ErrorCode::InvalidTypeCast);
+
+        auto* ptr = static_cast<T*>(userdata->rawPointer());
+        auto result = UserdataPointerPolicy<T>::validate(L, index, ptr, userdata->getLifetimeToken());
+        if (!result)
+            return result.error();
+
+        return std::ref(*result.value());
     }
 };
 
@@ -3567,11 +3648,15 @@ struct UserdataGetter
 
     static ReturnType get(lua_State* L, int index)
     {
-        auto* result = Userdata::get<T>(L, index, true);
-        if (! result)
+        if (lua_isnil(L, index))
             return makeErrorCode(ErrorCode::InvalidTypeCast);
 
-        return result;
+        auto* userdata = Userdata::getUserdata<T>(L, index, true);
+        if (!userdata)
+            return makeErrorCode(ErrorCode::InvalidTypeCast);
+
+        auto* ptr = static_cast<T*>(userdata->rawPointer());
+        return UserdataPointerPolicy<T>::validate(L, index, ptr, userdata->getLifetimeToken());
     }
 };
 
@@ -3643,7 +3728,18 @@ struct StackOpSelector<T*, true>
 
     static Result push(lua_State* L, T* value) { return UserdataPtr::push(L, value); }
 
-    static ReturnType get(lua_State* L, int index) { return Userdata::get<T>(L, index, false); }
+    static ReturnType get(lua_State* L, int index)
+    {
+        if (lua_isnil(L, index))
+            return static_cast<T*>(nullptr);
+
+        auto* userdata = Userdata::getUserdata<T>(L, index, false);
+        if (!userdata)
+            return makeErrorCode(ErrorCode::InvalidTypeCast);
+
+        auto* ptr = static_cast<T*>(userdata->rawPointer());
+        return UserdataPointerPolicy<T>::validate(L, index, ptr, userdata->getLifetimeToken());
+    }
 
     template <class U = T>
     static bool isInstance(lua_State* L, int index) { return Userdata::isInstance<U>(L, index); }
@@ -3656,7 +3752,18 @@ struct StackOpSelector<const T*, true>
 
     static Result push(lua_State* L, const T* value) { return UserdataPtr::push(L, value); }
 
-    static ReturnType get(lua_State* L, int index) { return Userdata::get<T>(L, index, true); }
+    static ReturnType get(lua_State* L, int index)
+    {
+        if (lua_isnil(L, index))
+            return static_cast<const T*>(nullptr);
+
+        auto* userdata = Userdata::getUserdata<T>(L, index, true);
+        if (!userdata)
+            return makeErrorCode(ErrorCode::InvalidTypeCast);
+
+        auto* ptr = static_cast<const T*>(userdata->rawPointer());
+        return UserdataPointerPolicy<T>::validate(L, index, ptr, userdata->getLifetimeToken());
+    }
 
     template <class U = T>
     static bool isInstance(lua_State* L, int index) { return Userdata::isInstance<U>(L, index); }
@@ -10569,4 +10676,3 @@ struct Stack<std::vector<T>>
 
 // End File: Source/LuaBridge/Vector.h
 // clang-format on
-

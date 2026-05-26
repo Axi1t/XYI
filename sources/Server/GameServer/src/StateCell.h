@@ -10,6 +10,10 @@
 
 #include "PreAlloc.h"
 #include "Character.h"
+#include <algorithm>
+#include <cstddef>
+#include <unordered_set>
+#include <vector>
 
 class CChaListNode : public dbc::PreAllocStru
 {
@@ -133,7 +137,9 @@ public:
 	CActStateCell()
 	{
 		m_pHead  = 0;
+		m_pCur = 0;
 		m_lCount = 0;
+		m_snapshotIndex = 0;
 	}
 
 	void		Add(CStateCell *pObj);
@@ -147,17 +153,24 @@ public:
 protected:
 
 private:
+	enum { MAX_ACTIVE_CELL_SNAPSHOT = 100000 };
+
 	CStateCell	*m_pHead;
 
 	CStateCell	*m_pCur;
 
 	long		m_lCount;
 
+	std::vector<CStateCell*> m_snapshot;
+	std::size_t m_snapshotIndex;
+
 };
 
 inline void CActStateCell::Add(CStateCell *pObj)
 {
-	if (pObj->m_pCLast || pObj->m_pCNext)
+	if (!pObj)
+		return;
+	if (m_pHead == pObj || pObj->m_pCLast || pObj->m_pCNext)
 	{
 		//LG("", " [%d,%d] ", pObj->m_sPosX, pObj->m_sPosY);
 		ToLogService("errors", LogLevel::Error, "when add entity[{},{}] to state cell, find it is not break away foregone manage cell", pObj->m_sPosX, pObj->m_sPosY);
@@ -176,8 +189,17 @@ inline void CActStateCell::Del(CStateCell *pObj)
 {
 	if (!pObj)
 		return;
+	CStateCell* pNext = pObj->m_pCNext;
+	std::vector<CStateCell*>::iterator snapshotIt = std::find(m_snapshot.begin(), m_snapshot.end(), pObj);
+	if (snapshotIt != m_snapshot.end())
+	{
+		const std::size_t erasedIndex = static_cast<std::size_t>(snapshotIt - m_snapshot.begin());
+		m_snapshot.erase(snapshotIt);
+		if (erasedIndex < m_snapshotIndex && m_snapshotIndex > 0)
+			--m_snapshotIndex;
+	}
 	if (m_pCur == pObj)
-		m_pCur = pObj->m_pCNext;
+		m_pCur = (m_snapshotIndex < m_snapshot.size()) ? m_snapshot[m_snapshotIndex] : pNext;
 
 	if (pObj->m_pCLast)
 		pObj->m_pCLast->m_pCNext = pObj->m_pCNext;
@@ -189,21 +211,62 @@ inline void CActStateCell::Del(CStateCell *pObj)
 	pObj->m_pCNext = 0;
 	pObj->m_pCLast = 0;
 
-	m_lCount--;
+	if (m_lCount > 0)
+		m_lCount--;
+	else
+		m_lCount = 0;
 }
 
 inline void CActStateCell::BeginGet()
 {
-	m_pCur = m_pHead;
+	m_snapshot.clear();
+	m_snapshotIndex = 0;
+	m_pCur = 0;
+
+	if (m_lCount > 0 && m_lCount < MAX_ACTIVE_CELL_SNAPSHOT)
+		m_snapshot.reserve(static_cast<std::size_t>(m_lCount));
+
+	CStateCell* pCur = m_pHead;
+	long lScanCount = 0;
+	bool bCountMismatchLogged = false;
+	std::unordered_set<CStateCell*> seen;
+	if (m_lCount > 0 && m_lCount < MAX_ACTIVE_CELL_SNAPSHOT)
+		seen.reserve(static_cast<std::size_t>(m_lCount));
+	while (pCur)
+	{
+		if (++lScanCount > MAX_ACTIVE_CELL_SNAPSHOT)
+		{
+			ToLogService("errors", LogLevel::Error, "state active cell snapshot exceeded max count {}", static_cast<long>(MAX_ACTIVE_CELL_SNAPSHOT));
+			break;
+		}
+		if (!seen.insert(pCur).second)
+		{
+			ToLogService("errors", LogLevel::Error, "state active cell snapshot detected loop at cell[{},{}]", pCur->m_sPosX, pCur->m_sPosY);
+			break;
+		}
+		if (!bCountMismatchLogged && m_lCount > 0 && lScanCount > m_lCount)
+		{
+			bCountMismatchLogged = true;
+			ToLogService("errors", LogLevel::Error, "state active cell count mismatch expected {}, snapshot scan exceeds it", m_lCount);
+		}
+		m_snapshot.push_back(pCur);
+		pCur = pCur->m_pCNext;
+	}
+
+	if (!m_snapshot.empty())
+		m_pCur = m_snapshot[0];
 }
 
 inline CStateCell* CActStateCell::GetNext()
 {
-	CStateCell	*pRet = m_pCur;
+	if (m_snapshotIndex >= m_snapshot.size())
+	{
+		m_pCur = 0;
+		return 0;
+	}
 
-	if (m_pCur)
-		m_pCur = m_pCur->m_pCNext;
-
+	CStateCell* pRet = m_snapshot[m_snapshotIndex++];
+	m_pCur = (m_snapshotIndex < m_snapshot.size()) ? m_snapshot[m_snapshotIndex] : 0;
 	return pRet;
 }
 

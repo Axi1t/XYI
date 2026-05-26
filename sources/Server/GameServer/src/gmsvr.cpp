@@ -149,6 +149,10 @@ int myiocpclt::on_recvdat(PER_SOCKET_CONTEXT* sk_ctx, DWORD size)
 
         // receive a packet header
         pkt_size = Packet::pkt_len(buf);
+        if (pkt_size <= 0 || pkt_size > MAX_BUFF_SIZE)
+            {
+            break;
+            }
         if (len < pkt_size)
             {
             remain_len = pkt_size - len;

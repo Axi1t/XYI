@@ -92,7 +92,7 @@ public:
 	long m_lSayInterval; //
 	char m_szResDir[255]; //
 	char m_szLogDir[255]; // Log
-	char m_chMapMask; //
+	unsigned char m_chMapMask; //
 	long m_lDBSave; //
 
 	BOOL m_bLogAI; // AIlog

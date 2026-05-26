@@ -72,9 +72,9 @@ public:
 	void		SetPos(void *pPos) {m_pPos = pPos;}
 	void*		GetPos(void) {return m_pPos;}
 
-	void			SetMapName(dbc::cChar *cszMapName) {if (!cszMapName) return; strncpy(m_szMapName, cszMapName, MAX_MAPNAME_LENGTH - 1); m_szMapName[MAX_MAPNAME_LENGTH -1] = '\0';}
+	void			SetMapName(dbc::cChar *cszMapName) {if (!cszMapName) return; strncpy_s(m_szMapName, sizeof(m_szMapName), cszMapName, _TRUNCATE);}
 	dbc::cChar*		GetMapName(void) const {return m_szMapName;}
-	void			SetTMapName(dbc::cChar *cszTMapName) {if (!cszTMapName) return; strncpy(m_szTMapName, cszTMapName, MAX_MAPNAME_LENGTH - 1); m_szTMapName[MAX_MAPNAME_LENGTH -1] = '\0';}
+	void			SetTMapName(dbc::cChar *cszTMapName) {if (!cszTMapName) return; strncpy_s(m_szTMapName, sizeof(m_szTMapName), cszTMapName, _TRUNCATE);}
 	dbc::cChar*		GetTMapName(void) const {return m_szTMapName;}
 	const Point*	GetEntiPos(void) const {return &m_SEntiPos;}
 	void			SetEntiPos(const Point* cpSPos) {m_SEntiPos = *cpSPos;}

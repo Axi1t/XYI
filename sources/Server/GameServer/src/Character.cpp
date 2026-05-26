@@ -31,8 +31,29 @@
 #include "CharStall.h"
 #include "CommandMessages.h"
 #include "LuaAPI.h"
+#include <bcrypt.h>
+#include <cctype>
+#include <climits>
+
+#pragma comment(lib, "bcrypt.lib")
 
 using namespace std;
+
+static constexpr DWORD kMaxCharacterMoney = 2000000000UL;
+static constexpr int kMaxImpValue = 2000000;
+static constexpr int kMillisecondsPerSecond = 1000;
+static constexpr int kMillisecondsPerMinute = 60 * kMillisecondsPerSecond;
+static constexpr int kDefaultChaseRange = 1000;
+static constexpr DWORD kBoatSalvageCost = 1000;
+static constexpr size_t kKitbagLogBufferLen = 8192;
+static constexpr long kPartyExpShareRange = 4000;
+static constexpr long kPartyExpOutOfRange = kPartyExpShareRange + 1;
+
+template <typename T, size_t N>
+constexpr size_t ArraySize(const T (&)[N])
+{
+	return N;
+}
 
 static void CopyCharacterText(char* dest, size_t destSize, const char* src, const char* context)
 {
@@ -54,16 +75,376 @@ static void CopyCharacterText(char* dest, size_t destSize, const char* src, cons
 	}
 }
 
+static bool IsValidSwitchMapName(const char* mapName)
+{
+	if (!mapName)
+		return false;
+
+	const size_t len = strnlen_s(mapName, MAX_MAPNAME_LENGTH);
+	if (len == 0 || len >= MAX_MAPNAME_LENGTH)
+		return false;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		const unsigned char ch = static_cast<unsigned char>(mapName[i]);
+		if (!std::isalnum(ch) && ch != '_' && ch != '-')
+			return false;
+	}
+
+	return true;
+}
+
+static bool ConstantTimeEquals(std::string_view left, const char* right)
+{
+	if (!right)
+		return false;
+
+	const size_t rightLen = std::strlen(right);
+	const size_t maxLen = (std::max)(left.size(), rightLen);
+	size_t diff = left.size() ^ rightLen;
+
+	for (size_t i = 0; i < maxLen; i++)
+	{
+		const unsigned char leftCh = (i < left.size()) ? static_cast<unsigned char>(left[i]) : 0;
+		const unsigned char rightCh = (i < rightLen) ? static_cast<unsigned char>(right[i]) : 0;
+		diff |= static_cast<size_t>(leftCh ^ rightCh);
+	}
+
+	return diff == 0;
+}
+
+static bool SecureRandomIntInclusive(int minValue, int maxValue, int& result)
+{
+	if (minValue > maxValue)
+		return false;
+
+	const unsigned int range = static_cast<unsigned int>(maxValue - minValue) + 1U;
+	const unsigned int limit = UINT_MAX - (UINT_MAX % range);
+	unsigned int randomValue = 0;
+
+	do
+	{
+		if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&randomValue),
+			sizeof(randomValue), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+		{
+			return false;
+		}
+	} while (randomValue >= limit);
+
+	result = minValue + static_cast<int>(randomValue % range);
+	return true;
+}
+
+static int SecureRandomIntOrMin(int minValue, int maxValue, const char* context)
+{
+	int result = minValue;
+	if (!SecureRandomIntInclusive(minValue, maxValue, result))
+	{
+		ToLogService("errors", LogLevel::Error, "secure random failed, context={}", context ? context : "");
+	}
+	return result;
+}
+
+static bool TryReadLuaLongResult(lua_State* state, const char* context, dbc::Long& value)
+{
+	if (!state || !lua_isnumber(state, -1))
+	{
+		ToLogService("lua", LogLevel::Error, "{} returned non-numeric result", context ? context : "<null>");
+		return false;
+	}
+
+	value = static_cast<dbc::Long>(lua_tonumber(state, -1));
+	return true;
+}
+
+static bool TryComputeMoneyTotal(long unitPrice, unsigned int count, DWORD& total, const char* context, unsigned int itemId = 0)
+{
+	if (count == 0 || unitPrice < 0)
+	{
+		ToLogService("trade", LogLevel::Error, "{} rejected invalid money input: item_id={}, unit_price={}, count={}",
+			context ? context : "", itemId, unitPrice, count);
+		return false;
+	}
+
+	const unsigned long long total64 = static_cast<unsigned long long>(unitPrice) * static_cast<unsigned long long>(count);
+	if (total64 > kMaxCharacterMoney)
+	{
+		ToLogService("trade", LogLevel::Error, "{} money total exceeds cap: item_id={}, unit_price={}, count={}, total={}",
+			context ? context : "", itemId, unitPrice, count, total64);
+		return false;
+	}
+
+	total = static_cast<DWORD>(total64);
+	return true;
+}
+
+static bool ValidateForgeItemShape(const SForgeItem* item, const char* context)
+{
+	if (!item)
+	{
+		ToLogService("errors", LogLevel::Error, "forge validation failed: null item, context={}", context);
+		return false;
+	}
+
+	for (int i = 0; i < defMAX_ITEM_FORGE_GROUP; i++)
+	{
+		const short gridNum = item->SGroup[i].sGridNum;
+		if (gridNum < 0 || gridNum > defMAX_KBITEM_NUM_PER_TYPE)
+		{
+			ToLogService("errors", LogLevel::Error, "forge validation failed: invalid group size {}, group={}, context={}", gridNum, i, context);
+			return false;
+		}
+
+		for (short j = 0; j < gridNum; j++)
+		{
+			if (item->SGroup[i].SGrid[j].sItemNum <= 0)
+			{
+				ToLogService("errors", LogLevel::Error, "forge validation failed: invalid item count {}, group={}, index={}, context={}", item->SGroup[i].SGrid[j].sItemNum, i, j, context);
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+static bool ValidateLifeSkillItemShape(const SLifeSkillItem* item, const char* context)
+{
+	if (!item)
+	{
+		ToLogService("errors", LogLevel::Error, "life skill validation failed: null item, context={}", context);
+		return false;
+	}
+
+	if (item->sbagCount < 0 || item->sbagCount > defMAX_ITEM_LIFESKILL_GROUP)
+	{
+		ToLogService("errors", LogLevel::Error, "life skill validation failed: invalid bag count {}, context={}", item->sbagCount, context);
+		return false;
+	}
+
+	return true;
+}
+
+static bool TryParseIntToken(std::string_view token, int& value)
+{
+	if (token.empty())
+		return false;
+
+	int parsed = 0;
+	const auto result = std::from_chars(token.data(), token.data() + token.size(), parsed);
+	if (result.ec != std::errc() || result.ptr != token.data() + token.size())
+		return false;
+
+	value = parsed;
+	return true;
+}
+
 #pragma warning(disable: 4355)
 
 // 
-Point			g_SSkillPoint;
-bool			g_bBeatBack = false;
-unsigned char	g_uchFightID;
-//
-extern char g_skillstate[1024];
 
 _DBC_USING
+
+struct TakeItemEntry
+{
+	Short pos;
+	Short count;
+};
+
+struct ForgeGridCheck
+{
+	SItemGrid* grid;
+	int count;
+};
+
+static bool TryReadCharacterMoney(CCharacter* character, DWORD& money, const char* context)
+{
+	if (!character)
+	{
+		ToLogService("trade", LogLevel::Error, "{} failed: null character", context ? context : "");
+		return false;
+	}
+
+	const Long rawMoney = character->getAttr(ATTR_GD);
+	if (rawMoney < 0 || static_cast<unsigned long long>(rawMoney) > kMaxCharacterMoney)
+	{
+		ToLogService("trade", LogLevel::Error, "{} failed: invalid money value, character={}, money={}",
+			context ? context : "", character->GetName(), rawMoney);
+		return false;
+	}
+
+	money = static_cast<DWORD>(rawMoney);
+	return true;
+}
+
+static bool TryAddMoneyValues(DWORD currentMoney, DWORD deltaMoney, DWORD& resultMoney, const char* context, const char* characterName)
+{
+	const unsigned long long total = static_cast<unsigned long long>(currentMoney) + static_cast<unsigned long long>(deltaMoney);
+	if (total > kMaxCharacterMoney)
+	{
+		ToLogService("trade", LogLevel::Error, "{} money cap exceeded: character={}, current={}, delta={}, total={}",
+			context ? context : "", characterName ? characterName : "", currentMoney, deltaMoney, total);
+		return false;
+	}
+
+	resultMoney = static_cast<DWORD>(total);
+	return true;
+}
+
+static bool TryComputeAddedMoney(CCharacter* character, DWORD deltaMoney, DWORD& resultMoney, const char* context)
+{
+	DWORD currentMoney = 0;
+	if (!TryReadCharacterMoney(character, currentMoney, context))
+		return false;
+
+	return TryAddMoneyValues(currentMoney, deltaMoney, resultMoney, context, character->GetName());
+}
+
+static Short StagePopKitbagItem(CKitbag& bag, SItemGrid& grid, Short pos, Short expectedItemID = 0)
+{
+	const Short ret = bag.Pop(&grid, pos);
+	if (ret != enumKBACT_SUCCESS)
+		return ret;
+	if (expectedItemID > 0 && grid.sID != expectedItemID)
+		return enumKBACT_ERROR_PUSHITEMID;
+	return enumKBACT_SUCCESS;
+}
+
+static Short StagePushKitbagItem(CCharacter& target, CKitbag& bag, SItemGrid& grid, Short& pos)
+{
+	target.CheckItemValid(&grid);
+	const Short ret = bag.Push(&grid, pos);
+	if (ret == enumKBACT_SUCCESS && grid.sNum != 0)
+		return enumKBACT_ERROR_FULL;
+	return ret;
+}
+
+static bool StageTakeItemByID(CKitbag& bag, USHORT itemID, USHORT count, const char* context)
+{
+	if (count == 0)
+		return true;
+
+	int collected = 0;
+	const USHORT usedSlots = bag.GetUseGridNum();
+	std::vector<TakeItemEntry> entries;
+	entries.reserve(usedSlots);
+	for (int i = 0; i < usedSlots; i++)
+	{
+		SItemGrid* grid = bag.GetGridContByNum(i);
+		if (!grid || grid->sID != itemID)
+			continue;
+
+		const int needCount = static_cast<int>(count) - collected;
+		const int takeCount = (std::min)(needCount, static_cast<int>(grid->sNum));
+		if (takeCount <= 0)
+			continue;
+
+		const Short posId = bag.GetPosIDByNum(i);
+		if (posId < 0)
+			continue;
+
+		entries.push_back({ posId, static_cast<Short>(takeCount) });
+		collected += takeCount;
+		if (collected >= count)
+			break;
+	}
+
+	if (collected < count)
+	{
+		ToLogService("trade", LogLevel::Error, "{} failed: insufficient source item. item_id={}, need={}, collected={}",
+			context ? context : "StageTakeItemByID", itemID, count, collected);
+		return false;
+	}
+
+	for (const TakeItemEntry& entry : entries)
+	{
+		SItemGrid grid;
+		grid.sNum = entry.count;
+		const Short ret = StagePopKitbagItem(bag, grid, entry.pos, static_cast<Short>(itemID));
+		if (ret != enumKBACT_SUCCESS)
+		{
+			ToLogService("trade", LogLevel::Error, "{} failed: staged pop rejected. item_id={}, count={}, pos={}, ret={}",
+				context ? context : "StageTakeItemByID", itemID, entry.count, entry.pos, static_cast<int>(ret));
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static bool PersistCharacterAssetsTransaction(CCharacter& first, CCharacter* second, const char* context)
+{
+	if (!game_db.BeginTran())
+	{
+		ToLogService("trade", LogLevel::Error, "{} failed: BeginTran rejected", context ? context : "assets transaction");
+		return false;
+	}
+
+	bool saved = first.SaveAssets();
+	if (saved && second && second != &first)
+		saved = second->SaveAssets();
+
+	if (!saved)
+	{
+		game_db.RollBack();
+		ToLogService("trade", LogLevel::Error, "{} failed: SaveAssets rejected, transaction rolled back", context ? context : "assets transaction");
+		return false;
+	}
+
+	if (!game_db.CommitTran())
+	{
+		game_db.RollBack();
+		ToLogService("trade", LogLevel::Error, "{} failed: CommitTran rejected, transaction rolled back", context ? context : "assets transaction");
+		return false;
+	}
+
+	return true;
+}
+
+static Long ClampLongFromDouble(double value, const char* context)
+{
+	if (!std::isfinite(value))
+	{
+		ToLogService("errors", LogLevel::Error, "{} produced non-finite attribute delta", context ? context : "");
+		return 0;
+	}
+
+	if (value > static_cast<double>(LONG_MAX))
+	{
+		ToLogService("errors", LogLevel::Error, "{} attribute delta exceeds LONG_MAX: value={}", context ? context : "", value);
+		return static_cast<Long>(LONG_MAX);
+	}
+
+	if (value < static_cast<double>(LONG_MIN))
+	{
+		ToLogService("errors", LogLevel::Error, "{} attribute delta below LONG_MIN: value={}", context ? context : "", value);
+		return static_cast<Long>(LONG_MIN);
+	}
+
+	return static_cast<Long>(value);
+}
+
+static bool TrySpawnOverflowItem(CCharacter* pCCtrlCha, CCharacter* pCMainCha, SItemGrid* pGrid, const char* context)
+{
+	if (!pCCtrlCha || !pCMainCha || !pGrid)
+	{
+		ToLogService("errors", LogLevel::Error, "overflow item spawn failed: invalid character or item, context={}", context ? context : "");
+		return false;
+	}
+
+	SubMap* pSubMap = pCCtrlCha->GetSubMap();
+	if (!pSubMap)
+	{
+		ToLogService("errors", LogLevel::Error, "overflow item spawn failed: null submap, character={}, context={}", pCCtrlCha->GetLogName(), context ? context : "");
+		return false;
+	}
+
+	Long lPosX = 0;
+	Long lPosY = 0;
+	pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
+	pSubMap->ItemSpawn(pGrid, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle());
+	return true;
+}
 
 CCharacter::CCharacter()
 : m_CAction(this),
@@ -72,8 +453,10 @@ _dwLastAreaTick(0),
 m_AIType(0),
 m_AITarget(0),
 m_HostCha(0),
+m_lHostChaID(0),
+m_lHostChaHandle(0),
 _btBlockCnt(0),
-m_sChaseRange(1000),
+m_sChaseRange(kDefaultChaseRange),
 m_btPatrolState(0),
 m_pHate(NULL),
 m_dwBoatCtrlTick(0),
@@ -81,6 +464,7 @@ m_bRelive(false),
 m_bVol(false),
 m_bInvited(false),
 m_ExpScale(100),
+m_dwLastUseExpendItemTick(0),
 _dwStallTick(NULL),
 chatColour(0xFFFFFFFF),
 appCheck(),
@@ -112,6 +496,56 @@ CCharacter::~CCharacter()
 	}
 }
 
+void CCharacter::SetHostCha(CCharacter* pHost)
+{
+	if (!pHost || pHost == this)
+	{
+		ClearHostCha();
+		return;
+	}
+
+	Entity* pValidHost = g_pGameApp ? g_pGameApp->IsMapEntity(pHost->GetID(), pHost->GetHandle()) : nullptr;
+	CCharacter* pHostCha = pValidHost ? pValidHost->IsCharacter() : nullptr;
+	if (!pHostCha)
+	{
+		ClearHostCha();
+		return;
+	}
+
+	m_HostCha = pHostCha;
+	m_lHostChaID = pHostCha->GetID();
+	m_lHostChaHandle = pHostCha->GetHandle();
+}
+
+void CCharacter::ClearHostCha()
+{
+	m_HostCha = nullptr;
+	m_lHostChaID = 0;
+	m_lHostChaHandle = 0;
+}
+
+CCharacter* CCharacter::ResolveHostCha()
+{
+	if (!m_HostCha && (m_lHostChaID == 0 || m_lHostChaHandle == 0))
+		return nullptr;
+
+	Entity* pValidHost = g_pGameApp ? g_pGameApp->IsMapEntity(m_lHostChaID, m_lHostChaHandle) : nullptr;
+	CCharacter* pHostCha = pValidHost ? pValidHost->IsCharacter() : nullptr;
+	if (!pHostCha)
+	{
+		ClearHostCha();
+		return nullptr;
+	}
+
+	m_HostCha = pHostCha;
+	return m_HostCha;
+}
+
+bool CCharacter::IsHostedBy(CCharacter* pHost) const
+{
+	return pHost && m_lHostChaID == pHost->GetID() && m_lHostChaHandle == pHost->GetHandle();
+}
+
 
 void CCharacter::Initially()
 {
@@ -119,6 +553,7 @@ void CCharacter::Initially()
 
 	m_AIType = 0;
 	m_AITarget = 0;
+	ClearHostCha();
 	m_nPatrolX = 0;
 	m_nPatrolY = 0;
 	m_sChaseRange = 0;
@@ -141,20 +576,26 @@ void CCharacter::Initially()
 	memset(&m_STempChaPart, 0, sizeof(m_STempChaPart));
 
 	m_pTradeData = NULL;
+	if (m_pCKitbagTmp)
+	{
+		delete m_pCKitbagTmp;
+		m_pCKitbagTmp = 0;
+	}
 	SetKitbagRecDBID(0);
     SetKitbagTmpRecDBID(0);
 	SetStoreItemID(0);
 	SetStoreBuy(false);
 	SetPetNum(0);
 	m_dwStoreTime = 0;
+	m_dwLastUseExpendItemTick = 0;
 
     m_timerAI.Begin(500);
     m_timerAreaCheck.Begin(2000);
 	m_timerDBUpdate.Begin(g_Config.m_lDBSave);
-	m_timerDie.Begin(1000);
-	m_timerMission.Begin( 60*1000 );
-	m_timerSkillState.Begin(1000);
-	m_timerTeam.Begin(1000);
+	m_timerDie.Begin(kMillisecondsPerSecond);
+	m_timerMission.Begin(60 * kMillisecondsPerSecond);
+	m_timerSkillState.Begin(kMillisecondsPerSecond);
+	m_timerTeam.Begin(kMillisecondsPerSecond);
 	m_timerScripts.Begin(defCHA_SCRIPT_TIMER);
 	m_timerPing.Begin(defPING_INTERVAL);
 	m_ulPingDataLen = 0;
@@ -172,7 +613,7 @@ void CCharacter::Initially()
 	SetInOutMapQueue(false);
 
 	m_ulNetSendLen = 0;
-	m_timerNetSendFreq.Begin(1 * 1000);
+	m_timerNetSendFreq.Begin(kMillisecondsPerSecond);
 
 	_dwLifeTime = 0;
 
@@ -241,6 +682,7 @@ void CCharacter::Finally()
 
 		BreakAction();
 		m_AITarget = 0;
+		ClearHostCha();
 		if (m_submap)
 			m_submap->GoOut(this);
 		CMoveAble::Finally();
@@ -253,7 +695,6 @@ void CCharacter::Finally()
 		else
 			//LG("exception3", "[ %sID %u], [CCharacter::Finally]\n", GetLogName(), GetPlayer()->GetDBActId());
 			ToLogService("errors", LogLevel::Error, "character player[name {}DatabaseID {}]release occured abnormity, [CCharacter::Finally]", GetLogName(), GetPlayer()->GetDBActId());
-		throw;
 	}
 }
 
@@ -349,14 +790,36 @@ void CCharacter::WriteInt64PartInfo(net::WPacket& packet)
 void CCharacter::SwitchMap(SubMap *pCSrcMap, cChar *szTarMapName, Long lTarX, Long lTarY, bool bNeedOutSrcMap, Char chSwitchType, Long lTMapCpyNO)
 {
 	if (!pCSrcMap)
+	{
+		ToLogService("map", LogLevel::Error, "SwitchMap rejected: null source map, character={}", GetLogName());
 		return;
+	}
+
+	if (!IsValidSwitchMapName(szTarMapName))
+	{
+		ToLogService("map", LogLevel::Error, "SwitchMap rejected: invalid target map name, character={}", GetLogName());
+		return;
+	}
+
+	const char* sourceMapName = pCSrcMap->GetName();
+	if (!sourceMapName)
+	{
+		ToLogService("map", LogLevel::Error, "SwitchMap rejected: source map has null name, character={}", GetLogName());
+		return;
+	}
 
 	BreakAction();
 	
 	if( IsPlayerCha() ) 
 	{
+		CPlayer* pPlayer = GetPlayer();
+		if (!pPlayer)
+		{
+			ToLogService("map", LogLevel::Error, "SwitchMap rejected: player character has null player, character={}", GetLogName());
+			return;
+		}
 		SetSubMap( pCSrcMap );
-		GetPlayer()->MisGooutMap();
+		pPlayer->MisGooutMap();
 		SetSubMap( NULL );
 	}
 
@@ -365,7 +828,7 @@ void CCharacter::SwitchMap(SubMap *pCSrcMap, cChar *szTarMapName, Long lTarX, Lo
 
 	
 
-	if (!strcmp(pCSrcMap->GetName(), szTarMapName)) // 
+	if (!strcmp(sourceMapName, szTarMapName)) // 
 	{
 		if (GetPlayer())
 			//LG("enter_map", "SwitchMap( %s[ %s] %s)--------\n", GetLogName(), GetPlyMainCha()->GetLogName(), szTarMapName);
@@ -383,11 +846,12 @@ void CCharacter::SwitchMap(SubMap *pCSrcMap, cChar *szTarMapName, Long lTarX, Lo
 		}
 		else
 		{
-			SStateData2String(this, g_skillstate, 1024, enumSAVE_TYPE_SWITCH);
+			char skillState[1024] = {};
+			SStateData2String(this, skillState, sizeof(skillState), enumSAVE_TYPE_SWITCH);
 			if (IsBoat())
-				g_strChaState[1] = g_skillstate;
+				SetChaStateScratch(EChaStateScratchSlot::Boat, skillState);
 			else
-				g_strChaState[0] = g_skillstate;
+				SetChaStateScratch(EChaStateScratchSlot::Main, skillState);
 			Square SSrcShape = GetShape();
 			Square STarShape = {{lTarX, lTarY}, SSrcShape.radius};
 			if (!pCSrcMap->EnsurePos(&STarShape, this)) // 
@@ -408,19 +872,19 @@ void CCharacter::SwitchMap(SubMap *pCSrcMap, cChar *szTarMapName, Long lTarX, Lo
 	else
 	{
 		bool bVolunteer = false;
-		SubMap	*pCBackM = GetSubMap();
-		SetSubMap(pCSrcMap);
-		pCSrcMap->BeforePlyOutMap(this);
-		//LG("enter_map", "SwitchMap(Server %s[ %s] %s %s)--------\n", GetLogName(), GetPlyMainCha()->GetLogName(), pCSrcMap->GetName(), szTarMapName);
-		ToLogService("map", "SwitchMap(differ Server map switchcontrol player name {}[mainplayer {}]formerly map {}aimmap {})--------", GetLogName(), GetPlyMainCha()->GetLogName(), pCSrcMap->GetName(), szTarMapName);
-		if (GetSubMap())
-			//LG("enter_map", " %s\n", GetSubMap()->GetName());
-			ToLogService("map", "character map name {}", GetSubMap()->GetName());
-		// 
 		CPlayer	*pPlayer = GetPlayer();
 		if(!pPlayer)
 			return;
 
+		SubMap	*pCBackM = GetSubMap();
+		SetSubMap(pCSrcMap);
+		pCSrcMap->BeforePlyOutMap(this);
+		//LG("enter_map", "SwitchMap(Server %s[ %s] %s %s)--------\n", GetLogName(), GetPlyMainCha()->GetLogName(), pCSrcMap->GetName(), szTarMapName);
+		ToLogService("map", "SwitchMap(differ Server map switchcontrol player name {}[mainplayer {}]formerly map {}aimmap {})--------", GetLogName(), GetPlyMainCha()->GetLogName(), sourceMapName, szTarMapName);
+		if (GetSubMap())
+			//LG("enter_map", " %s\n", GetSubMap()->GetName());
+			ToLogService("map", "character map name {}", GetSubMap()->GetName());
+		// 
 		//
 		if(GetPlyMainCha()->IsVolunteer())
 		{
@@ -441,7 +905,7 @@ void CCharacter::SwitchMap(SubMap *pCSrcMap, cChar *szTarMapName, Long lTarX, Lo
 		// Typed: map switch
 		{
 			net::msg::MtSwitchMapMessage msg;
-			msg.currentMapName = pCSrcMap->GetName();
+			msg.currentMapName = sourceMapName;
 			msg.currentCopyNo = pCSrcMap->GetCopyNO();
 			msg.posX = GetShape().centre.x;
 			msg.posY = GetShape().centre.y;
@@ -454,7 +918,7 @@ void CCharacter::SwitchMap(SubMap *pCSrcMap, cChar *szTarMapName, Long lTarX, Lo
 			msg.gateAddr = GetPlayer()->GetGateAddr();
 			msg.aimNum = 1;
 			auto l_wpk = net::msg::serialize(msg);
-			m_pCPlayer->GetGate()->SendData(l_wpk);
+			SENDTOSINGLE(l_wpk, m_pCPlayer);
 		}
 
         g_pGameApp->DelPlayerIdx(pPlayer->GetDBChaId());
@@ -497,7 +961,7 @@ void CCharacter::ReflectINFof(Entity *srcent, net::WPacket chginf)
 	chginf.WriteInt64(GetPlayer()->GetGateAddr());
 	chginf.WriteInt64(1);
 
-	m_pCPlayer->GetGate()->SendData(chginf);
+	SENDTOSINGLE(chginf, m_pCPlayer);
 }
 
 bool CCharacter::IsPKSilver()
@@ -510,6 +974,8 @@ bool CCharacter::IsPKSilver()
 
 void CCharacter::OnBeginSeen(CCharacter *pCCha)
 {
+	if (!pCCha)
+		return;
 	if (!pCCha->IsPlayerCha()) // 
 		return;
 
@@ -578,6 +1044,8 @@ void CCharacter::OnBeginSeen(CCharacter *pCCha)
 
 void CCharacter::OnEndSeen(CCharacter *pCCha)
 {
+	if (!pCCha)
+		return;
 	if (!pCCha->IsPlayerCha()) // 
 		return;
 
@@ -762,6 +1230,12 @@ bool CCharacter::SetEquipValid(dbc::Char chEquipPos, bool bValid, bool bSyn)
 		return false;
 
 	CCharacter	*pCMainCha = GetPlyMainCha();
+	CCharacter	*pCCtrlCha = GetPlyCtrlCha();
+	if (!pCMainCha || !pCCtrlCha)
+	{
+		ToLogService("errors", LogLevel::Error, "SetEquipValid rejected: missing main/control character, character={}", GetName());
+		return false;
+	}
 	if (bSyn)
 	{
 		pCMainCha->m_CSkillBag.SetChangeFlag(false);
@@ -776,11 +1250,11 @@ bool CCharacter::SetEquipValid(dbc::Char chEquipPos, bool bValid, bool bSyn)
 	ChangeItem(bValid, pSEquipIt, chEquipPos);
 	if (!bValid)
 		CheckItemValid(pSEquipIt);
-	GetPlyCtrlCha()->SkillRefresh();
+	pCCtrlCha->SkillRefresh();
 
 	if (bSyn)
 	{
-		GetPlyMainCha()->SynSkillBag(enumSYN_SKILLBAG_MODI);
+		pCMainCha->SynSkillBag(enumSYN_SKILLBAG_MODI);
 		SynSkillStateToEyeshot();
 		g_luaAPI.Call("AttrRecheck", static_cast<CCharacter*>(this));
 		GetPlayer()->RefreshBoatAttr();
@@ -910,14 +1384,37 @@ bool CCharacter::CheckForgeItem(SForgeItem *pSItem)
 		return false;
 	if (!pSItem)
 		pSItem = pCPly->GetForgeItem();
+	if (!ValidateForgeItemShape(pSItem, "CheckForgeItem"))
+		return false;
 	SItemGrid	*pSGridCont;
+	std::vector<ForgeGridCheck> checkedGrids;
+	checkedGrids.reserve(defMAX_ITEM_FORGE_GROUP * defMAX_KBITEM_NUM_PER_TYPE);
 	for (int i = 0; i < defMAX_ITEM_FORGE_GROUP; i++)
 	{
 		for (short j = 0; j < pSItem->SGroup[i].sGridNum; j++)
 		{
-			pSGridCont = m_CKitbag.GetGridContByID(pSItem->SGroup[i].SGrid[j].sGridID);
-			if (!pSGridCont || pSGridCont->sNum < pSItem->SGroup[i].SGrid[j].sItemNum)
+			const short gridId = pSItem->SGroup[i].SGrid[j].sGridID;
+			const short itemNum = pSItem->SGroup[i].SGrid[j].sItemNum;
+			if (gridId < 0 || itemNum <= 0)
 				return false;
+
+			pSGridCont = m_CKitbag.GetGridContByID(gridId);
+			if (!pSGridCont || pSGridCont->sNum < itemNum)
+				return false;
+
+			auto checked = std::find_if(checkedGrids.begin(), checkedGrids.end(),
+				[pSGridCont](const ForgeGridCheck& entry) { return entry.grid == pSGridCont; });
+			if (checked == checkedGrids.end())
+			{
+				checkedGrids.push_back({pSGridCont, itemNum});
+				continue;
+			}
+
+			const unsigned long long combinedCount =
+				static_cast<unsigned long long>(checked->count) + static_cast<unsigned long long>(itemNum);
+			if (combinedCount > static_cast<unsigned long long>(pSGridCont->sNum))
+				return false;
+			checked->count = static_cast<int>(combinedCount);
 		}
 	}
 
@@ -1043,7 +1540,9 @@ Short CCharacter::KbClearItem(bool bRecheckAttr, bool bSynAttr, Short sPosID, Sh
 	if (sPosID == sEspeGridID) // 
 	{
 		SItemGrid SGrid;
-		SItemGrid *pGrid = m_CKitbag.GetGridContByID(sEspeGridID);
+		SItemGrid *pGrid = m_CKitbag.GetGridContByID(sEspeGridID, sType);
+		if (!pGrid)
+			return enumKBACT_ERROR_NULLGRID;
 		CItemRecord* pItem = GetItemRecordInfo(pGrid->sID);
 		if(pItem == NULL)
 			return enumKBACT_ERROR_PUSHITEMID;
@@ -1242,16 +1741,34 @@ bool CCharacter::String2KitbagTmpData(std::string &strData)
 		return true;
 	}
 
+	delete m_pCKitbagTmp;
+	m_pCKitbagTmp = 0;
 	return false;
 }
 
 // 
 bool CCharacter::DoForgeLikeScript(dbc::cChar *cszFunc, dbc::Long &lRet)
 {
+	if (!cszFunc || cszFunc[0] == '\0')
+		return false;
+
 	CPlayer	*pCPly = GetPlayer();
 	if (!pCPly)
 		return false;
 	SForgeItem *pSItem = pCPly->GetForgeItem();
+	if (!CheckForgeItem(pSItem))
+		return false;
+
+	LuaExecutionGuard luaExec(cszFunc);
+	if (!luaExec.Entered())
+		return false;
+	if (!g_pLuaState)
+	{
+		ToLogService("lua", LogLevel::Error, "DoForgeLikeScript skipped because Lua state is null. function={}", cszFunc);
+		return false;
+	}
+
+	LuaStackGuard luaStack(g_pLuaState);
 
 	int	nParamNum = 0;
 	int nRetNum = 1;
@@ -1279,23 +1796,46 @@ bool CCharacter::DoForgeLikeScript(dbc::cChar *cszFunc, dbc::Long &lRet)
 	{
 		ToLogService("lua", LogLevel::Error, "DoString {}", cszFunc);
 		lua_callalert(g_pLuaState, nState);
-		lua_settop(g_pLuaState, 0);
+		luaStack.Restore();
 		return false;
 	}
-	lRet = (Long)lua_tonumber(g_pLuaState, -1);
-	lua_settop(g_pLuaState, 0);
+	if (!TryReadLuaLongResult(g_pLuaState, cszFunc, lRet))
+	{
+		luaStack.Restore();
+		return false;
+	}
+	luaStack.Restore();
 
 	return true;
 }
 
 bool CCharacter::DoLifeSkillcript(dbc::cChar *cszFunc, dbc::Long &lRet)
 {
+	if (!cszFunc || cszFunc[0] == '\0')
+		return false;
+
 	CPlayer	*pCPly = GetPlayer();
 	if (!pCPly)
 		return false;
 	SLifeSkillItem *pSItem = pCPly->GetLifeSkillItem();
-	if(!pSItem)
+	if(!ValidateLifeSkillItemShape(pSItem, "DoLifeSkillcript"))
 		return false;
+	for (int i = 0; i < pSItem->sbagCount; i++)
+	{
+		if (!m_CKitbag.GetGridContByID(pSItem->sGridID[i]))
+			return false;
+	}
+
+	LuaExecutionGuard luaExec(cszFunc);
+	if (!luaExec.Entered())
+		return false;
+	if (!g_pLuaState)
+	{
+		ToLogService("lua", LogLevel::Error, "DoLifeSkillcript skipped because Lua state is null. function={}", cszFunc);
+		return false;
+	}
+
+	LuaStackGuard luaStack(g_pLuaState);
 	int	nParamNum = 0;
 	int nRetNum = 1;
 	lua_getglobal(g_pLuaState, cszFunc);
@@ -1323,19 +1863,37 @@ bool CCharacter::DoLifeSkillcript(dbc::cChar *cszFunc, dbc::Long &lRet)
 	{
 		ToLogService("lua", LogLevel::Error, "DoString {}", cszFunc);
 		lua_callalert(g_pLuaState, nState);
-		lua_settop(g_pLuaState, 0);
+		luaStack.Restore();
 		return false;
 	}
-	lRet = (Long)lua_tonumber(g_pLuaState, -1);
-	lua_settop(g_pLuaState, 0);
+	if (!TryReadLuaLongResult(g_pLuaState, cszFunc, lRet))
+	{
+		luaStack.Restore();
+		return false;
+	}
+	luaStack.Restore();
 	return true;
 }
 
 bool CCharacter::DoTigerScript(dbc::cChar *cszFunc)
 {
+	if (!cszFunc || cszFunc[0] == '\0')
+		return false;
+
 	CPlayer	*pCPly = GetPlayer();
 	if (!pCPly)
 		return false;
+
+	LuaExecutionGuard luaExec(cszFunc ? cszFunc : "DoTigerScript");
+	if (!luaExec.Entered())
+		return false;
+	if (!g_pLuaState)
+	{
+		ToLogService("lua", LogLevel::Error, "DoTigerScript skipped because Lua state is null. function={}", cszFunc ? cszFunc : "");
+		return false;
+	}
+
+	LuaStackGuard luaStack(g_pLuaState);
 
 	if(!strcmp(cszFunc, "TigerStart"))
 	{
@@ -1359,7 +1917,7 @@ bool CCharacter::DoTigerScript(dbc::cChar *cszFunc)
 		{
 			ToLogService("lua", LogLevel::Error, "DoString {}", cszFunc);
 			lua_callalert(g_pLuaState, nState);
-			lua_settop(g_pLuaState, 0);
+			luaStack.Restore();
 			return false;
 		}
 
@@ -1372,13 +1930,13 @@ bool CCharacter::DoTigerScript(dbc::cChar *cszFunc)
 				memset(m_sTigerSel, 0, sizeof(m_sTigerSel));
 				ToLogService("lua", LogLevel::Error, "DoString {}", cszFunc);
 				lua_callalert(g_pLuaState, nState);
-				lua_settop(g_pLuaState, 0);
+				luaStack.Restore();
 				return false;
 			}
 			m_sTigerItemID[i] = sRet;
 		}
 		
-		lua_settop(g_pLuaState, 0);
+		luaStack.Restore();
 	}
 	else if(!strcmp(cszFunc, "TigerStop"))
 	{
@@ -1406,11 +1964,11 @@ bool CCharacter::DoTigerScript(dbc::cChar *cszFunc)
 		{
 			ToLogService("lua", LogLevel::Error, "DoString {}", cszFunc);
 			lua_callalert(g_pLuaState, nState);
-			lua_settop(g_pLuaState, 0);
+			luaStack.Restore();
 			return false;
 		}
 
-		lua_settop(g_pLuaState, 0);
+		luaStack.Restore();
 	}
 
 	return true;
@@ -1476,7 +2034,12 @@ void CCharacter::OnDie(DWORD dwCurTime)
 						if (m_chReliveLv > 0)
 						{
 							SubMap	*pCMap = GetSubMap();
-							GetSubMap()->GoOut(this);
+							if (!pCMap)
+							{
+								ToLogService("errors", LogLevel::Error, "OnDie origin relive failed: null submap, character={}", GetLogName());
+								return;
+							}
+							pCMap->GoOut(this);
 							SetExistState(enumEXISTS_NATALITY);
 							//m_timerScripts.Reset();
 
@@ -1754,7 +2317,7 @@ void CCharacter::Die()
 			strncpy_s(SwitchInfo.szTarMapName, sizeof(SwitchInfo.szTarMapName), SwitchInfo.szSrcMapName, _TRUNCATE);
 			Point SPos;
 			SPos = m_STerritory.centre;
-			SPos.move(rand() % 360, 3 * 100);
+			SPos.move(SecureRandomIntOrMin(0, 359, "JustDie.move"), 3 * 100);
 			if (!pCMap->IsValidPos(SPos.x, SPos.y))
 				SPos = m_STerritory.centre;
 			SwitchInfo.STarPos = SPos;
@@ -1766,6 +2329,8 @@ void CCharacter::Die()
 
 void CCharacter::JustDie(CCharacter *pCSrcCha)
 {
+	if (!pCSrcCha)
+		return;
 	g_EventHandler.Event_ChaDie(this, pCSrcCha);
 }
 
@@ -1777,11 +2342,20 @@ void CCharacter::MoveCity(cChar *szCityName, Long lMapCopyNO, Char chSwitchType)
 	MPTimer t; t.Begin();
 
 	SBirthPoint	*pSBirthP;
-	if (!strcmp(szCityName, ""))
+	if (!szCityName || szCityName[0] == '\0')
 		pSBirthP = GetRandBirthPoint(GetLogName(), GetBirthCity());
 	else
 		pSBirthP = GetRandBirthPoint(GetLogName(), szCityName);
-	SwitchMap(GetSubMap(), pSBirthP->szMapName, (pSBirthP->x + 2 - rand() % 4) * 100, (pSBirthP->y + 2 - rand() % 4) * 100, true, chSwitchType, lMapCopyNO);
+	if (!pSBirthP)
+	{
+		ToLogService("errors", LogLevel::Error, "MoveCity failed: no birth point, character={}", GetLogName());
+		return;
+	}
+
+	SwitchMap(GetSubMap(), pSBirthP->szMapName,
+		(pSBirthP->x + 2 - SecureRandomIntOrMin(0, 3, "MoveCity.x")) * 100,
+		(pSBirthP->y + 2 - SecureRandomIntOrMin(0, 3, "MoveCity.y")) * 100,
+		true, chSwitchType, lMapCopyNO);
 
 	// temp...
 	DWORD dwEndTime = t.End();
@@ -1804,9 +2378,25 @@ void CCharacter::MoveCity(cChar *szCityName, Long lMapCopyNO, Char chSwitchType)
 void CCharacter::BackToCity(bool bDie, cChar *szCityName, Long lMapCpyNO, Char chSwitchType)
 {
 	SubMap    *pCMap = GetSubMap();
+	if (!pCMap)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCity failed: null submap, character={}", GetLogName());
+		return;
+	}
+	const char* currentMapName = pCMap->GetName();
+	if (!currentMapName)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCity failed: source map name is null, character={}", GetLogName());
+		return;
+	}
 	pCMap->GoOut(this);
 	SetToMainCha(bDie);
 	CCharacter    *pCMainCha = GetPlyMainCha();
+	if (!pCMainCha)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCity failed: null main character, character={}", GetLogName());
+		return;
+	}
 	pCMainCha->SetExistState(enumEXISTS_NATALITY);
 	//pCMainCha->m_timerScripts.Reset();
 
@@ -1858,14 +2448,30 @@ void CCharacter::BackToCity(bool bDie, cChar *szCityName, Long lMapCpyNO, Char c
 void CCharacter::BackToCity(bool bDie, cChar *szCityName, Long lMapCpyNO, Char chSwitchType)
 {
 	SubMap    *pCMap = GetSubMap();
+	if (!pCMap)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCity failed: null submap, character={}", GetLogName());
+		return;
+	}
+	const char* currentMapName = pCMap->GetName();
+	if (!currentMapName)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCity failed: source map name is null, character={}", GetLogName());
+		return;
+	}
 	pCMap->GoOut(this);
 	SetToMainCha(bDie);
 	CCharacter    *pCMainCha = GetPlyMainCha();
+	if (!pCMainCha)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCity failed: null main character, character={}", GetLogName());
+		return;
+	}
 	pCMainCha->SetExistState(enumEXISTS_NATALITY);
 	//pCMainCha->m_timerScripts.Reset();
 
 	// angelix@pkodev.net 7/31/2019
-	auto respawnResult = g_luaAPI.CallR<std::string>("MapRespawnOnDeath", static_cast<CCharacter*>(pCMainCha), pCMap->GetName());
+	auto respawnResult = g_luaAPI.CallR<std::string>("MapRespawnOnDeath", static_cast<CCharacter*>(pCMainCha), currentMapName);
 	if (respawnResult)
 		szCityName = respawnResult.value().c_str();
 	//
@@ -1875,6 +2481,11 @@ void CCharacter::BackToCity(bool bDie, cChar *szCityName, Long lMapCpyNO, Char c
 	{
 		SBirthPoint    *pSBirthP;
 		pSBirthP = GetRandBirthPoint(GetLogName(), szCityName);
+		if (!pSBirthP)
+		{
+			ToLogService("errors", LogLevel::Error, "BackToCity failed: no birth point, character={}, city={}", GetLogName(), szCityName);
+			return;
+		}
 		SetBirthMap(pSBirthP->szMapName);
 		SetPos(pSBirthP->x * 100, pSBirthP->y * 100);
 	}
@@ -1883,9 +2494,24 @@ void CCharacter::BackToCity(bool bDie, cChar *szCityName, Long lMapCpyNO, Char c
 void CCharacter::BackToCityEx(bool bDie, cChar *szCityName, Long lMapCpyNO, Char chSwitchType)
 {
 	SubMap	*pCMap = GetSubMap();
+	if (!pCMap)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCityEx failed: null submap, character={}", GetLogName());
+		return;
+	}
+	if (!pCMap->GetName())
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCityEx failed: source map name is null, character={}", GetLogName());
+		return;
+	}
 	pCMap->GoOut(this);
 	SetToMainCha(bDie);
 	CCharacter	*pCMainCha = GetPlyMainCha();
+	if (!pCMainCha)
+	{
+		ToLogService("errors", LogLevel::Error, "BackToCityEx failed: null main character, character={}", GetLogName());
+		return;
+	}
 	pCMainCha->SetExistState(enumEXISTS_NATALITY);
 	//pCMainCha->m_timerScripts.Reset();
 
@@ -1895,6 +2521,11 @@ void CCharacter::BackToCityEx(bool bDie, cChar *szCityName, Long lMapCpyNO, Char
 	{
 		SBirthPoint	*pSBirthP;
 		pSBirthP = GetRandBirthPoint(GetLogName(), szCityName);
+		if (!pSBirthP)
+		{
+			ToLogService("errors", LogLevel::Error, "BackToCityEx failed: no birth point, character={}, city={}", GetLogName(), szCityName);
+			return;
+		}
 		SetBirthMap(pSBirthP->szMapName);
 		SetPos(pSBirthP->x * 100, pSBirthP->y * 100);
 	}
@@ -1924,7 +2555,7 @@ void CCharacter::BickerNotice( const char szData[], ... )
 	memset(szTemp, 0, sizeof(szTemp));
 	va_list list;
 	va_start( list, szData );
-	_vsnprintf(szTemp, sizeof(szTemp) - 1, szData, list );
+	if (_vsnprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, szData, list) < 0) szTemp[0] = '\0';
 	// End
 	va_end( list );
 
@@ -1939,7 +2570,7 @@ void CCharacter::ColourNotice( DWORD rgb, const char szData[], ... )
 	memset(szTemp, 0, sizeof(szTemp));
 	va_list list;
 	va_start( list, szData );
-	_vsnprintf(szTemp, sizeof(szTemp) - 1, szData, list );
+	if (_vsnprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, szData, list) < 0) szTemp[0] = '\0';
 	va_end( list );
 
 	//  :  
@@ -1954,7 +2585,7 @@ void CCharacter::SystemNotice( const char szData[], ... )
 	memset(szTemp, 0, sizeof(szTemp));
 	va_list list;
 	va_start( list, szData );
-	_vsnprintf(szTemp, sizeof(szTemp) - 1, szData, list );
+	if (_vsnprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, szData, list) < 0) szTemp[0] = '\0';
 	// End
 	va_end( list );
 
@@ -1970,7 +2601,7 @@ void CCharacter::PopupNotice( const char szData[], ... )
 	memset(szTemp, 0, sizeof(szTemp));
 	va_list list;
 	va_start( list, szData );
-	_vsnprintf(szTemp, sizeof(szTemp) - 1, szData, list );
+	if (_vsnprintf_s(szTemp, sizeof(szTemp), _TRUNCATE, szData, list) < 0) szTemp[0] = '\0';
 	// End
 	va_end( list );
 
@@ -2026,29 +2657,29 @@ BOOL CCharacter::GetNumMission( DWORD dwNpcID, BYTE& byNum )
 	return FALSE;
 }
 
-BOOL CCharacter::GetNextMission( DWORD dwNpcID, BYTE& byIndex, BYTE& byID, BYTE& byState )
+BOOL CCharacter::GetNextMission( DWORD dwNpcID, BYTE& byIndex, WORD& wID, BYTE& byState )
 {
 	if( GetPlayer() )
 	{
-		return GetPlayer()->MisGetNextMission( dwNpcID, byIndex, byID, byState );
+		return GetPlayer()->MisGetNextMission( dwNpcID, byIndex, wID, byState );
 	}
 	return FALSE;
 }
 
-BOOL CCharacter::GetMissionInfo( DWORD dwNpcID, BYTE byIndex, BYTE& byID, BYTE& byState )
+BOOL CCharacter::GetMissionInfo( DWORD dwNpcID, BYTE byIndex, WORD& wID, BYTE& byState )
 {
 	if( GetPlayer() )
 	{
-		return GetPlayer()->MisGetMissionInfo( dwNpcID, byIndex, byID, byState );
+		return GetPlayer()->MisGetMissionInfo( dwNpcID, byIndex, wID, byState );
 	}
 	return FALSE;
 }
 
-BOOL CCharacter::GetCharMission( DWORD dwNpcID, BYTE byID, BYTE& byState )
+BOOL CCharacter::GetCharMission( DWORD dwNpcID, WORD wID, BYTE& byState )
 {
 	if( GetPlayer() )
 	{
-		return GetPlayer()->MisGetCharMission( dwNpcID, byID, byState );
+		return GetPlayer()->MisGetCharMission( dwNpcID, wID, byState );
 	}
 	return FALSE;
 }
@@ -2062,11 +2693,11 @@ BOOL CCharacter::GetMissionState( DWORD dwNpcID, BYTE& byState )
 	return FALSE;
 }
 
-BOOL CCharacter::AddMissionState( DWORD dwNpcID, BYTE byID, BYTE byState )
+BOOL CCharacter::AddMissionState( DWORD dwNpcID, WORD wID, BYTE byState )
 {
 	if( GetPlayer() )
 	{
-		return GetPlayer()->MisAddMissionState( dwNpcID, byID, byState );
+		return GetPlayer()->MisAddMissionState( dwNpcID, wID, byState );
 	}
 	return FALSE;
 }
@@ -2175,9 +2806,12 @@ BOOL CCharacter::ConvoyNpc( WORD wRoleID, BYTE byIndex, WORD wNpcCharID, BYTE by
 	{
 		Point pos;
 		pos = GetPos();
-		pos.x += rand()%100;
-		pos.y += rand()%100;
-		CCharacter* pNpc = this->GetSubMap()->ChaSpawn( wNpcCharID, enumCHACTRL_NPC, rand()%360, &pos, TRUE );
+		pos.x += SecureRandomIntOrMin(0, 99, "ConvoyNpc.x");
+		pos.y += SecureRandomIntOrMin(0, 99, "ConvoyNpc.y");
+		SubMap* pSubMap = GetSubMap();
+		if (!pSubMap)
+			return FALSE;
+		CCharacter* pNpc = pSubMap->ChaSpawn( wNpcCharID, enumCHACTRL_NPC, SecureRandomIntOrMin(0, 359, "ConvoyNpc.angle"), &pos, TRUE );
 		if( !pNpc )
 		{
 			return FALSE;
@@ -2186,6 +2820,12 @@ BOOL CCharacter::ConvoyNpc( WORD wRoleID, BYTE byIndex, WORD wNpcCharID, BYTE by
 		// 
 		pNpc->m_AIType = byAiType;
 		pNpc->m_AITarget = this;
+		pNpc->m_SFightInit.chTarType = 1;
+		pNpc->m_SFightInit.lTarInfo1 = GetID();
+		pNpc->m_SFightInit.lTarInfo2 = GetHandle();
+		pNpc->m_SMoveInit.STargetInfo.chType = 1;
+		pNpc->m_SMoveInit.STargetInfo.lInfo1 = GetID();
+		pNpc->m_SMoveInit.STargetInfo.lInfo2 = GetHandle();
 
 		if( !GetPlayer()->MisAddFollowNpc( wRoleID, byIndex, wNpcCharID, pNpc, byAiType ) )
 		{
@@ -2549,7 +3189,21 @@ BOOL CCharacter::GetRandMissionNum( WORD wRoleID, WORD& wNum )
 
 BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwMoney )
 {
-	if(GetPlyMainCha()->m_CKitbag.IsPwdLocked())
+	CCharacter* pMainCha = GetPlyMainCha();
+	CPlayer* pPlayer = GetPlayer();
+	if (!pMainCha || !pPlayer)
+	{
+		ToLogService("trade", LogLevel::Error, "SafeSale rejected: missing player/main character, character={}", GetName());
+		return FALSE;
+	}
+
+	if(byCount == 0)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+		return FALSE;
+	}
+
+	if(pMainCha->m_CKitbag.IsPwdLocked())
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00002));
@@ -2572,7 +3226,7 @@ BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwM
 
 	////fix end end 
 	//add by ALLEN 2007-10-16
-		if(GetPlyMainCha()->IsReadBook())
+		if(pMainCha->IsReadBook())
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00003));
@@ -2587,6 +3241,13 @@ BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwM
 		return FALSE;
 	}
 
+	SItemGrid* pSaleGrid = m_CKitbag.GetGridContByID(byIndex);
+	if (!pSaleGrid)
+	{
+		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00007), byIndex );
+		return FALSE;
+	}
+
 	wItemID = (WORD)m_CKitbag.GetID(byIndex);
 	CItemRecord* pItem = GetItemRecordInfo( wItemID );
 	if( pItem == NULL )
@@ -2596,18 +3257,16 @@ BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwM
 		return FALSE;
 	}
 
-	if( !pItem->chIsTrade || !m_CKitbag.GetGridContByID(byIndex)->GetInstAttr(ITEMATTR_TRADABLE))
+	if( !pItem->chIsTrade || !pSaleGrid->GetInstAttr(ITEMATTR_TRADABLE))
 	{
 		//SystemNotice( "%s!", pItem->szName.c_str() );
 		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00006), pItem->szName.c_str() );
 		return FALSE;
 	}
 
-	::SItemGrid*	sig	=	m_CKitbag.GetGridContByID(	byIndex	);
-
-	if(	sig	)
+	if(	pSaleGrid	)
 	{
-		if(	sig->dwDBID )
+		if(	pSaleGrid->dwDBID )
 		{
 			SystemNotice(	"This item cannot be traded!"	);
 			return	FALSE;
@@ -2629,40 +3288,100 @@ BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwM
 	}
 	
 	// 
-	DWORD dwPrice = pItem->lPrice;
+	long unitPrice = pItem->lPrice;
+	DWORD dwBoatID = 0;
+	CCharacter* pBoatForSale = nullptr;
 	if( pItem->sType == enumItemTypeBoat )
 	{
-		DWORD dwBoatID = (DWORD)m_CKitbag.GetDBParam( enumITEMDBP_INST_ID, byIndex );
-		CCharacter* pBoat = GetPlayer()->GetBoat( dwBoatID );
-		if( !pBoat )
+		if (byCount != 1)
+		{
+			SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+			return FALSE;
+		}
+		dwBoatID = (DWORD)m_CKitbag.GetDBParam( enumITEMDBP_INST_ID, byIndex );
+		pBoatForSale = pPlayer->GetBoat( dwBoatID );
+		if( !pBoatForSale )
 		{
 			//SystemNotice( "!" );
 			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00009) );
 			return FALSE;
 		}
-		dwPrice = (long)pBoat->getAttr( ATTR_BOAT_PRICE );
+		unitPrice = (long)pBoatForSale->getAttr( ATTR_BOAT_PRICE );
+	}
+	if (unitPrice < 0)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+		return FALSE;
+	}
 
-		if( !BoatClear( m_CKitbag.GetDBParam( enumITEMDBP_INST_ID, byIndex ) ) )
+	DWORD saleMoney = 0;
+	if (!TryComputeMoneyTotal(unitPrice / 2, byCount, saleMoney, "SafeSale", wItemID))
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+		return FALSE;
+	}
+
+	DWORD dwCharMoney = 0;
+	if (!TryComputeAddedMoney(this, saleMoney, dwCharMoney, "SafeSale"))
+	{
+		BickerNotice("Total money cannot exceed 2b...");
+		return FALSE;
+	}
+
+	CKitbag originalBag = m_CKitbag;
+	const Long originalMoney = getAttr(ATTR_GD);
+	CKitbag stagedBag = originalBag;
+	stagedBag.SetChangeFlag(false);
+
+	SItemGrid Grid;
+	Grid.sNum = byCount;
+	Short sStageRet = StagePopKitbagItem(stagedBag, Grid, byIndex, static_cast<Short>(wItemID));
+	if (sStageRet != enumKBACT_SUCCESS)
+	{
+		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00007), byIndex );
+		ToLogService("trade", LogLevel::Error, "SafeSale staging pop failed: character={}, item_id={}, count={}, pos={}, ret={}",
+			GetName(), wItemID, static_cast<int>(byCount), static_cast<int>(byIndex), static_cast<int>(sStageRet));
+		return FALSE;
+	}
+
+	m_CChaAttr.ResetChangeFlag();
+	SetBoatAttrChangeFlag(false);
+
+	m_CKitbag = stagedBag;
+	dwMoney = saleMoney;
+	setAttr( ATTR_GD, dwCharMoney );
+
+	CCharacter* pDetachedBoat = nullptr;
+	if (pBoatForSale)
+	{
+		pDetachedBoat = pPlayer->DetachBoat(dwBoatID, true);
+		if (!pDetachedBoat)
 		{
-			//SystemNotice( "%s!", pItem->szName.c_str() );			
-			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00010), pItem->szName.c_str() );			
+			m_CKitbag = originalBag;
+			setAttr(ATTR_GD, originalMoney);
+			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00010), pItem->szName.c_str() );
+			ToLogService("trade", LogLevel::Error, "SafeSale boat detach failed: character={}, boat_id={}", GetName(), dwBoatID);
 			return enumITEMOPT_ERROR_UNUSE;
 		}
 	}
 
-	m_CKitbag.SetChangeFlag( false );
-	m_CChaAttr.ResetChangeFlag();
-	SetBoatAttrChangeFlag(false);
-	
-	SItemGrid Grid;
-	Grid.sNum = byCount;
-	KbPopItem( true, false, &Grid, byIndex );
+	if (!PersistCharacterAssetsTransaction(*this, nullptr, "SafeSale"))
+	{
+		if (pDetachedBoat && !pPlayer->AttachBoat(*pDetachedBoat, true))
+		{
+			ToLogService("errors", LogLevel::Error, "SafeSale rollback failed to reattach boat: character={}, boat_id={}", GetName(), dwBoatID);
+		}
+		m_CKitbag = originalBag;
+		setAttr(ATTR_GD, originalMoney);
+		SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+		SynAttr( enumATTRSYN_TRADE );
+		SyncBoatAttr(enumATTRSYN_TRADE);
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+		return FALSE;
+	}
+	if (pDetachedBoat)
+		pDetachedBoat->Free();
 
-	dwMoney = (dwPrice>>1) * byCount;
-	DWORD dwCharMoney = (long)getAttr( ATTR_GD );
-	dwCharMoney += dwMoney;
-
-	setAttr( ATTR_GD, dwCharMoney );
 	SynAttr( enumATTRSYN_TRADE );
 	SyncBoatAttr(enumATTRSYN_TRADE);
 
@@ -2671,7 +3390,8 @@ BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwM
 	char szLog[128] = "";
 	if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d%s", byCount, pItem->szName.c_str()) < 0)
 	{
-		ToLogService("trade", "sell item log format overflow");
+		szLog[0] = '\0';
+		ToLogService("trade", "sell item log format overflow: item_id {}, count {}", pItem->lID, byCount);
 	}
 	ToLogService("trade", "[CHA_SELL] {} : {}", GetName(), szLog);
 
@@ -2682,10 +3402,7 @@ BOOL CCharacter::SafeSale( BYTE byIndex, BYTE byCount, WORD& wItemID, DWORD& dwM
 	SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
 
 	// 
-	SaveAssets();
 	LogAssets(enumLASSETS_TRADE);
-
-	CItemRecord*	cir	=	::GetItemRecordInfo(	Grid.sID	);
 
 	return TRUE;
 }
@@ -2695,8 +3412,14 @@ BOOL CCharacter::ExchangeReq(short sSrcID, short sSrcNum, short sTarID, short sT
 	//char szNpc[128] = "";
 	char szNpc[128];
 	CopyCharacterText(szNpc, sizeof(szNpc), RES_STRING(GM_CHARACTER_CPP_00012), "ExchangeReq.szNpc");
+	CCharacter* pMainCha = GetPlyMainCha();
+	if (!pMainCha || sSrcID <= 0 || sSrcNum <= 0 || sTarID <= 0 || sTarNum <= 0)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00013));
+		return FALSE;
+	}
 
-	if (!GetPlyMainCha()->HasItem( sSrcID, sSrcNum ))
+	if (!pMainCha->HasItem( sSrcID, sSrcNum ))
 	{
 		//SystemNotice("!");
 		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00013));
@@ -2725,8 +3448,41 @@ BOOL CCharacter::ExchangeReq(short sSrcID, short sSrcNum, short sTarID, short sT
 	}
 	//~~
 
-	GetPlyMainCha()->TakeItem( sSrcID, sSrcNum, szNpc );
-	GetPlyMainCha()->AddItem( sTarID, sTarNum, szNpc );
+	CKitbag originalBag = pMainCha->m_CKitbag;
+	CKitbag stagedBag = originalBag;
+	stagedBag.SetChangeFlag(false);
+	if (!StageTakeItemByID(stagedBag, static_cast<USHORT>(sSrcID), static_cast<USHORT>(sSrcNum), "ExchangeReq"))
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00013));
+		return FALSE;
+	}
+
+	SItemGrid targetGrid;
+	targetGrid.sID = sTarID;
+	targetGrid.sNum = sTarNum;
+	pMainCha->ItemInstance(enumITEM_INST_TASK, &targetGrid);
+	Short sPushPos = defKITBAG_DEFPUSH_POS;
+	const Short sPushRet = StagePushKitbagItem(*pMainCha, stagedBag, targetGrid, sPushPos);
+	if (sPushRet != enumKBACT_SUCCESS)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00014));
+		ToLogService("trade", LogLevel::Error, "ExchangeReq staging target push failed: character={}, src_id={}, src_num={}, tar_id={}, tar_num={}, ret={}",
+			pMainCha->GetName(), sSrcID, sSrcNum, sTarID, sTarNum, static_cast<int>(sPushRet));
+		return FALSE;
+	}
+
+	pMainCha->m_CKitbag = stagedBag;
+	if (!PersistCharacterAssetsTransaction(*pMainCha, nullptr, "ExchangeReq"))
+	{
+		pMainCha->m_CKitbag = originalBag;
+		pMainCha->SynKitbagNew(enumSYN_KITBAG_SYSTEM);
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00014));
+		return FALSE;
+	}
+
+	pMainCha->AfterPeekItem(static_cast<USHORT>(sTarID), static_cast<USHORT>(sTarNum));
+	pMainCha->RefreshNeedItem(static_cast<USHORT>(sSrcID));
+	pMainCha->SynKitbagNew(enumSYN_KITBAG_SYSTEM);
 	//SystemNotice("!");
 
 	//  :      ()
@@ -2741,7 +3497,14 @@ BOOL CCharacter::ExchangeReq(short sSrcID, short sSrcNum, short sTarID, short sT
 
 BOOL CCharacter::SafeBuy( WORD wItemID, BYTE byCount, BYTE byIndex, DWORD& dwMoney )
 {
-	if(GetPlyMainCha()->m_CKitbag.IsPwdLocked())
+	CCharacter* pMainCha = GetPlyMainCha();
+	if (!pMainCha)
+	{
+		ToLogService("trade", LogLevel::Error, "SafeBuy rejected: missing main character, character={}", GetName());
+		return FALSE;
+	}
+
+	if(pMainCha->m_CKitbag.IsPwdLocked())
 	{
 		//SystemNotice("Item bar is locked!");
 		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00002));
@@ -2749,13 +3512,13 @@ BOOL CCharacter::SafeBuy( WORD wItemID, BYTE byCount, BYTE byIndex, DWORD& dwMon
 	}
 	///stall/trade dupe fix [ mothannakh 15/8/2019]/
 	//check if trade mode
-	if (GetPlyMainCha()->GetTradeData())
+	if (pMainCha->GetTradeData())
 	{
 		SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00029));
 		return FALSE;
 	}
 	//check if player stalling
-	if (GetPlyMainCha()->GetStallData())
+	if (pMainCha->GetStallData())
 	{
 		//character.SystemNotice( "Stalling, not trading" );
 		SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00003));
@@ -2763,7 +3526,7 @@ BOOL CCharacter::SafeBuy( WORD wItemID, BYTE byCount, BYTE byIndex, DWORD& dwMon
 	}
 
 	//add by ALLEN 2007-10-16
-		if(GetPlyMainCha()->IsReadBook())
+		if(pMainCha->IsReadBook())
 	{
 		//SystemNotice("Reading, not trading!");
 		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00003));
@@ -2792,7 +3555,19 @@ BOOL CCharacter::SafeBuy( WORD wItemID, BYTE byCount, BYTE byIndex, DWORD& dwMon
 		return FALSE;
 	}
 	
-	dwMoney = pItem->lPrice * byCount;
+	if (pItem->lPrice < 0)
+	{
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+		return FALSE;
+	}
+
+	const unsigned long long totalCost = static_cast<unsigned long long>(pItem->lPrice) * static_cast<unsigned long long>(byCount);
+	if (totalCost > kMaxCharacterMoney)
+	{
+		BickerNotice("Total cost cannot exceed 2b...");
+		return FALSE;
+	}
+	dwMoney = static_cast<DWORD>(totalCost);
 	USHORT sSize = m_CKitbag.GetCapacity();
 	if( byIndex >= sSize )
 	{
@@ -2811,37 +3586,30 @@ BOOL CCharacter::SafeBuy( WORD wItemID, BYTE byCount, BYTE byIndex, DWORD& dwMon
 		}
 	}
 
-	DWORD dwCharMoney = (long)getAttr( ATTR_GD );
+	DWORD dwCharMoney = 0;
+	if (!TryReadCharacterMoney(this, dwCharMoney, "SafeBuy"))
+		return FALSE;
 	if( dwCharMoney < dwMoney )
 	{
 		//SystemNotice( "Your money (% d) is not enough to purchase% d items "% s"! Unit price (% d)", dwCharMoney,byCount, pItem->szName.c_str(), pItem->lPrice );
 		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00018), dwCharMoney,byCount, pItem->szName.c_str(), pItem->lPrice );
 		return FALSE;
 	}
-	//fix money npc exploit >mothannakh<
-	if (dwMoney >= 2000000000 && dwCharMoney != 0)
-	{
-		if (dwMoney > 2000000000)
-		{
-			BickerNotice("Total cost cannot exceed 2b...");
-			return FALSE;
-		}
-	}
-
 	USHORT sNum = byCount;
+
+	CKitbag originalBag = m_CKitbag;
+	const Long originalMoney = getAttr(ATTR_GD);
+	CKitbag stagedBag = originalBag;
+	stagedBag.SetChangeFlag(false);
 
 	SItemGrid SGridCont;
 	SGridCont.sID = wItemID;
 	SGridCont.sNum = byCount;
 	ItemInstance( enumITEM_INST_BUY, &SGridCont );
 	
-	m_CKitbag.SetChangeFlag(false);
-	m_CChaAttr.ResetChangeFlag();
-	SetBoatAttrChangeFlag(false);
 	// Deposit instantiated items
 	Short sPushPos = defKITBAG_DEFPUSH_POS;
-	Short sPushRet = KbPushItem( true, false, &SGridCont, sPushPos );
-	SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+	Short sPushRet = StagePushKitbagItem(*this, stagedBag, SGridCont, sPushPos);
 	if( sPushRet == enumKBACT_ERROR_LOCK ) // Item bar is locked
 	{
 		ItemOprateFailed( enumITEMOPT_ERROR_KBLOCK );
@@ -2862,32 +3630,57 @@ BOOL CCharacter::SafeBuy( WORD wItemID, BYTE byCount, BYTE byIndex, DWORD& dwMon
 			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00019) );
 			return TRUE;
 		}
-		// Get item trigger event
-		AfterPeekItem( wItemID, sNum );
 	}
 	else if( sPushRet == enumKBACT_SUCCESS )
 	{
-		// Get item trigger event
-		AfterPeekItem( wItemID, sNum );
+		sNum = byCount;
+	}
+	else
+	{
+		ItemOprateFailed( enumITEMOPT_ERROR_NONE );
+		return FALSE;
 	}
 
-	dwMoney = sNum * pItem->lPrice;
+	DWORD finalCost = 0;
+	if (!TryComputeMoneyTotal(pItem->lPrice, sNum, finalCost, "SafeBuy.final", wItemID))
+		return FALSE;
+	if (dwCharMoney < finalCost)
+		return FALSE;
+	dwMoney = finalCost;
 	dwCharMoney -= dwMoney;
+
+	m_CChaAttr.ResetChangeFlag();
+	SetBoatAttrChangeFlag(false);
+	m_CKitbag = stagedBag;
 	setAttr( ATTR_GD, dwCharMoney );
+	if (!PersistCharacterAssetsTransaction(*this, nullptr, "SafeBuy"))
+	{
+		m_CKitbag = originalBag;
+		setAttr(ATTR_GD, originalMoney);
+		SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+		SynAttr( enumATTRSYN_TRADE );
+		SyncBoatAttr(enumATTRSYN_TRADE);
+		SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+		return FALSE;
+	}
+
+	// Get item trigger event
+	AfterPeekItem( wItemID, sNum );
 	SynAttr( enumATTRSYN_TRADE );
 	SyncBoatAttr(enumATTRSYN_TRADE);
+	SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
 
 	//SystemNotice( "You have purchased% d "% s" and spent (% d) money! Balance (%d)", sNum, pItem->szName.c_str(), dwMoney, dwCharMoney );
 	SystemNotice( RES_STRING(GM_CHARACTER_CPP_00020), sNum, pItem->szName.c_str(), dwMoney, dwCharMoney );
 	char szLog[128] = "";
 	if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d??%s", sNum, pItem->szName.c_str()) < 0)
 	{
-		ToLogService("trade", "buy item log format overflow");
+		szLog[0] = '\0';
+		ToLogService("trade", "buy item log format overflow: item_id {}, count {}", pItem->lID, sNum);
 	}
 	ToLogService("trade", "[CHA_BUY] {} : {}", GetName(), szLog);
 
 	// Database save
-	SaveAssets();
 	LogAssets(enumLASSETS_TRADE);
 
 	return TRUE;
@@ -2927,6 +3720,18 @@ BOOL CCharacter::SafeSaleGoods( DWORD dwBoatID, BYTE byIndex, BYTE byCount, WORD
 {
 	if( m_pCPlayer )
 	{
+		CCharacter* pMainCha = GetPlyMainCha();
+		if (!pMainCha)
+		{
+			ToLogService("trade", LogLevel::Error, "SafeSaleGoods rejected: missing main character, character={}", GetName());
+			return FALSE;
+		}
+		if (byCount == 0)
+		{
+			SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+			return FALSE;
+		}
+
 		USHORT sBerthID, sxPos, syPos, sDir;
 		m_pCPlayer->GetBerth( sBerthID, sxPos, syPos, sDir );
 
@@ -2939,7 +3744,7 @@ BOOL CCharacter::SafeSaleGoods( DWORD dwBoatID, BYTE byIndex, BYTE byCount, WORD
 				CKitbag& Bag = pBoat->m_CKitbag;
 				USHORT sSize = Bag.GetCapacity();
 
-				if(GetPlyMainCha()->m_CKitbag.IsPwdLocked())
+				if(pMainCha->m_CKitbag.IsPwdLocked())
 				{
 					//SystemNotice( "Item bar is locked!" );
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
@@ -2947,13 +3752,13 @@ BOOL CCharacter::SafeSaleGoods( DWORD dwBoatID, BYTE byIndex, BYTE byCount, WORD
 				}
 				//stall/trade dupe fix [ mothannakh 15/8/2019]/
 				//check if trade mode
-				if (GetPlyMainCha()->GetTradeData())
+				if (pMainCha->GetTradeData())
 				{
 					SystemNotice(RES_STRING(GM_CHARSTALL_CPP_00029));
 					return FALSE;
 				}
 				//check if player stalling
-				if (GetPlyMainCha()->GetStallData())
+				if (pMainCha->GetStallData())
 				{
 					//character.SystemNotice( "Stalling, not trading" );
 					SystemNotice(RES_STRING(GM_CHARTRADE_CPP_00003));
@@ -2961,7 +3766,7 @@ BOOL CCharacter::SafeSaleGoods( DWORD dwBoatID, BYTE byIndex, BYTE byCount, WORD
 				}
 
 				//add by ALLEN 2007-10-16
-				if(GetPlyMainCha()->IsReadBook())
+				if(pMainCha->IsReadBook())
 				{
 					//SystemNotice( "Reading, not trading!" );
 					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00003));
@@ -3004,47 +3809,103 @@ BOOL CCharacter::SafeSaleGoods( DWORD dwBoatID, BYTE byIndex, BYTE byCount, WORD
 					return FALSE;
 				}
 
+				if (pItem->lPrice < 0)
+				{
+					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+					return FALSE;
+				}
+
+				DWORD saleMoney = 0;
+				if (!TryComputeMoneyTotal(pItem->lPrice / 2, byCount, saleMoney, "SafeSaleGoods", wItemID))
+				{
+					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+					return FALSE;
+				}
+				DWORD dwCharMoney = 0;
+				if (!TryComputeAddedMoney(this, saleMoney, dwCharMoney, "SafeSaleGoods"))
+				{
+					BickerNotice("Total money cannot exceed 2b...");
+					return FALSE;
+				}
+
 				// Judge discarded captain's certificate
+				DWORD soldBoatID = 0;
+				CCharacter* pSoldBoat = nullptr;
 				if( pItem->sType == enumItemTypeBoat )
 				{
-					if( !BoatClear( Bag.GetDBParam( enumITEMDBP_INST_ID, byIndex ) ) )
+					if (byCount != 1)
 					{
-						//SystemNotice( "Failed to sell "% s", you are using the boat!", pItem->szName.c_str() );
+						SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+						return FALSE;
+					}
+					soldBoatID = (DWORD)Bag.GetDBParam( enumITEMDBP_INST_ID, byIndex );
+					pSoldBoat = m_pCPlayer->GetBoat(soldBoatID);
+					if( !pSoldBoat || pSoldBoat == pBoat )
+					{
 						SystemNotice( RES_STRING(GM_CHARACTER_CPP_00010), pItem->szName.c_str() );
 						return enumITEMOPT_ERROR_UNUSE;
 					}
 				}
 
-				Bag.SetChangeFlag( false );
-				m_CChaAttr.ResetChangeFlag();
-				SetBoatAttrChangeFlag(false);
+				CKitbag originalBoatBag = Bag;
+				const Long originalMoney = getAttr(ATTR_GD);
+				CKitbag stagedBoatBag = originalBoatBag;
+				stagedBoatBag.SetChangeFlag(false);
 
 				SItemGrid Grid;
 				Grid.sNum = byCount;
-				if( pBoat->KbPopItem( true, false, &Grid, byIndex ) != enumKBACT_SUCCESS )
+				Short sStageRet = StagePopKitbagItem(stagedBoatBag, Grid, byIndex, static_cast<Short>(wItemID));
+				if( sStageRet != enumKBACT_SUCCESS )
 				{
-					//SystemNotice( "Failed to fetch% s cabin for sale!", pBoat->GetName() );
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00022), pBoat->GetName() );
-					//LG( "trade_error", "Failed to fetch character% s vessel% s cabin for sale of cargo!ID[%d], Count[%d]", GetName(), pBoat->GetName(), wItemID, byCount );
-					ToLogService("trade", LogLevel::Error, "distill character {} boat {} cabin sale goods failed!ID[{}], Count[{}]", GetName(), pBoat->GetName(), wItemID, byCount );
+					ToLogService("trade", LogLevel::Error, "SafeSaleGoods staging pop failed: character={}, boat={}, item_id={}, count={}, pos={}, ret={}",
+						GetName(), pBoat->GetName(), wItemID, static_cast<int>(byCount), static_cast<int>(byIndex), static_cast<int>(sStageRet));
 					return FALSE;
 				}
 
-				// Sync Item Data
-				pBoat->SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+				m_CChaAttr.ResetChangeFlag();
+				SetBoatAttrChangeFlag(false);
 
-				DWORD dwPrice = ( dwMoney > 0 ) ? dwMoney : (pItem->lPrice)>>1;
-				dwMoney = dwPrice * byCount;
-				DWORD dwCharMoney = (long)getAttr( ATTR_GD );
-				dwCharMoney += dwMoney;
-
+				pBoat->m_CKitbag = stagedBoatBag;
+				dwMoney = saleMoney;
 				setAttr( ATTR_GD, dwCharMoney );
+
+				CCharacter* pDetachedBoat = nullptr;
+				if (pSoldBoat)
+				{
+					pDetachedBoat = m_pCPlayer->DetachBoat(soldBoatID, true);
+					if (!pDetachedBoat)
+					{
+						pBoat->m_CKitbag = originalBoatBag;
+						setAttr(ATTR_GD, originalMoney);
+						SystemNotice( RES_STRING(GM_CHARACTER_CPP_00010), pItem->szName.c_str() );
+						ToLogService("trade", LogLevel::Error, "SafeSaleGoods boat detach failed: character={}, sold_boat_id={}", GetName(), soldBoatID);
+						return enumITEMOPT_ERROR_UNUSE;
+					}
+				}
+
+				if (!PersistCharacterAssetsTransaction(*this, pBoat, "SafeSaleGoods"))
+				{
+					if (pDetachedBoat && !m_pCPlayer->AttachBoat(*pDetachedBoat, true))
+					{
+						ToLogService("errors", LogLevel::Error, "SafeSaleGoods rollback failed to reattach boat: character={}, sold_boat_id={}", GetName(), soldBoatID);
+					}
+					pBoat->m_CKitbag = originalBoatBag;
+					setAttr(ATTR_GD, originalMoney);
+					pBoat->SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+					SynAttr( enumATTRSYN_TRADE );
+					SyncBoatAttr(enumATTRSYN_TRADE);
+					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+					return FALSE;
+				}
+				if (pDetachedBoat)
+					pDetachedBoat->Free();
+
+				pBoat->SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
 				SynAttr( enumATTRSYN_TRADE );
 				SyncBoatAttr(enumATTRSYN_TRADE);
 
 				// Database save
-				pBoat->SaveAssets();
-				SaveAssets();
 				pBoat->LogAssets(enumLASSETS_TRADE);
 
 				//SystemNotice( "You sold% d "% s" items and got (% d) money, total(%d)!", byCount, pItem->szName.c_str(), dwMoney, dwCharMoney );				
@@ -3053,7 +3914,8 @@ BOOL CCharacter::SafeSaleGoods( DWORD dwBoatID, BYTE byIndex, BYTE byCount, WORD
 				char szLog[128] = "";
 				if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d??%s", byCount, pItem->szName.c_str()) < 0)
 				{
-					ToLogService("trade", "boat sell item log format overflow");
+					szLog[0] = '\0';
+					ToLogService("trade", "boat sell item log format overflow: item_id {}, count {}", pItem->lID, byCount);
 				}
 				ToLogService("trade", "[BOAT_SYS] {} : {}", GetName(), szLog);
 				return TRUE;
@@ -3068,6 +3930,18 @@ BOOL CCharacter::SafeBuyGoods( DWORD dwBoatID, WORD wItemID, BYTE byCount, BYTE 
 {
 	if( m_pCPlayer )
 	{
+		CCharacter* pMainCha = GetPlyMainCha();
+		if (!pMainCha)
+		{
+			ToLogService("trade", LogLevel::Error, "SafeBuyGoods rejected: missing main character, character={}", GetName());
+			return FALSE;
+		}
+		if (byCount == 0)
+		{
+			SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+			return FALSE;
+		}
+
 		USHORT sBerthID, sxPos, syPos, sDir;
 		m_pCPlayer->GetBerth( sBerthID, sxPos, syPos, sDir );
 
@@ -3084,10 +3958,15 @@ BOOL CCharacter::SafeBuyGoods( DWORD dwBoatID, WORD wItemID, BYTE byCount, BYTE 
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00005), wItemID );
 					return FALSE;
 				}
+				if (pItem->lPrice < 0)
+				{
+					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+					return FALSE;
+				}
 
 				CKitbag& Bag = pBoat->m_CKitbag;
 				USHORT sSize = Bag.GetCapacity();
-				if(GetPlyMainCha()->m_CKitbag.IsPwdLocked())
+				if(pMainCha->m_CKitbag.IsPwdLocked())
 				{
 					//SystemNotice( "Item bar is locked!" );
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
@@ -3095,7 +3974,7 @@ BOOL CCharacter::SafeBuyGoods( DWORD dwBoatID, WORD wItemID, BYTE byCount, BYTE 
 				}
 
 				//add by ALLEN 2007-10-16
-				if(GetPlyMainCha()->IsReadBook())
+				if(pMainCha->IsReadBook())
 				{
 					//SystemNotice( "Reading, not trading!" );
 					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00003));
@@ -3128,29 +4007,32 @@ BOOL CCharacter::SafeBuyGoods( DWORD dwBoatID, WORD wItemID, BYTE byCount, BYTE 
 
 				// Calculate the total price of an item
 				USHORT sNum = byCount;
-				DWORD dwPrice = ( dwMoney > 0 ) ? dwMoney : pItem->lPrice;
-				dwMoney = sNum * dwPrice;
+				DWORD initialCost = 0;
+				if (!TryComputeMoneyTotal(pItem->lPrice, byCount, initialCost, "SafeBuyGoods", wItemID))
+					return FALSE;
 
-				DWORD dwCharMoney = (long)getAttr( ATTR_GD );
-				if( dwCharMoney < dwMoney )
+				DWORD dwCharMoney = 0;
+				if (!TryReadCharacterMoney(this, dwCharMoney, "SafeBuyGoods"))
+					return FALSE;
+				if( dwCharMoney < initialCost )
 				{
 					//SystemNotice( "Your money (% d) is not enough to purchase% d items "% s"!??(%d)", dwCharMoney,byCount, pItem->szName.c_str(), dwPrice );
-					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00018), dwCharMoney,byCount, pItem->szName.c_str(), dwPrice );
+					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00018), dwCharMoney,byCount, pItem->szName.c_str(), pItem->lPrice );
 					return FALSE;
 				}				
+
+				CKitbag originalBoatBag = Bag;
+				const Long originalMoney = getAttr(ATTR_GD);
+				CKitbag stagedBoatBag = originalBoatBag;
+				stagedBoatBag.SetChangeFlag(false);
 
 				SItemGrid SGridCont;
 				SGridCont.sID = wItemID;
 				SGridCont.sNum = byCount;
-				ItemInstance( enumITEM_INST_BUY, &SGridCont );
+				pBoat->ItemInstance( enumITEM_INST_BUY, &SGridCont );
 
-				Bag.SetChangeFlag(false);
-				m_CChaAttr.ResetChangeFlag();
-				SetBoatAttrChangeFlag(false);
-				// Deposit instantiated items
 				Short sPushPos = defKITBAG_DEFPUSH_POS;
-				Short sPushRet = pBoat->KbPushItem( true, false, &SGridCont, sPushPos );
-				pBoat->SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+				Short sPushRet = StagePushKitbagItem(*pBoat, stagedBoatBag, SGridCont, sPushPos);
 				if( sPushRet == enumKBACT_ERROR_LOCK ) // Item bar is locked
 				{
 					ItemOprateFailed( enumITEMOPT_ERROR_KBLOCK );
@@ -3171,23 +4053,47 @@ BOOL CCharacter::SafeBuyGoods( DWORD dwBoatID, WORD wItemID, BYTE byCount, BYTE 
 						SystemNotice( RES_STRING(GM_CHARACTER_CPP_00019) );
 						return TRUE;
 					}
-					// Get item trigger event
-					AfterPeekItem( wItemID, sNum );
 				}
 				else if( sPushRet == enumKBACT_SUCCESS )
 				{
-					// Get item trigger event
-					AfterPeekItem( wItemID, sNum );
+					sNum = byCount;
+				}
+				else
+				{
+					ItemOprateFailed( enumITEMOPT_ERROR_NONE );
+					return FALSE;
 				}
 
+				DWORD finalCost = 0;
+				if (!TryComputeMoneyTotal(pItem->lPrice, sNum, finalCost, "SafeBuyGoods.final", wItemID))
+					return FALSE;
+				if (dwCharMoney < finalCost)
+					return FALSE;
+				dwMoney = finalCost;
 				dwCharMoney -= dwMoney;
+
+				m_CChaAttr.ResetChangeFlag();
+				SetBoatAttrChangeFlag(false);
+				pBoat->m_CKitbag = stagedBoatBag;
 				setAttr( ATTR_GD, dwCharMoney );
+				if (!PersistCharacterAssetsTransaction(*this, pBoat, "SafeBuyGoods"))
+				{
+					pBoat->m_CKitbag = originalBoatBag;
+					setAttr(ATTR_GD, originalMoney);
+					pBoat->SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
+					SynAttr( enumATTRSYN_TRADE );
+					SyncBoatAttr(enumATTRSYN_TRADE);
+					SystemNotice(RES_STRING(GM_CHARACTER_CPP_00015));
+					return FALSE;
+				}
+
+				// Get item trigger event
+				AfterPeekItem( wItemID, sNum );
+				pBoat->SynKitbagNew( enumSYN_KITBAG_FROM_NPC );
 				SynAttr( enumATTRSYN_TRADE );
 				SyncBoatAttr(enumATTRSYN_TRADE);
 
 				// Database save
-				pBoat->SaveAssets();
-				SaveAssets();
 				pBoat->LogAssets(enumLASSETS_TRADE);
 
 				//SystemNotice( "You have purchased% d "% s" and spent (% d) money! Balance (% d)", sNum, pItem->szName.c_str(), dwMoney, dwCharMoney );
@@ -3196,7 +4102,8 @@ BOOL CCharacter::SafeBuyGoods( DWORD dwBoatID, WORD wItemID, BYTE byCount, BYTE 
 				char szLog[128] = "";
 				if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d??%s", sNum, pItem->szName.c_str()) < 0)
 				{
-					ToLogService("trade", "system boat buy item log format overflow");
+					szLog[0] = '\0';
+					ToLogService("trade", "system boat buy item log format overflow: item_id {}, count {}", pItem->lID, sNum);
 				}
 				ToLogService("trade", "[SYS_BOAT] {} : {}", GetName(), szLog);
 
@@ -3228,8 +4135,22 @@ bool CCharacter::StallAction(bool bLock)
 void CCharacter::AddMoney( const char szName[], DWORD dwMoney )
 {
 	m_CChaAttr.ResetChangeFlag();
-	DWORD dwCharMoney = (long)this->getAttr( ATTR_GD );
-	dwCharMoney += dwMoney;
+	DWORD currentMoney = 0;
+	if (!TryReadCharacterMoney(this, currentMoney, "AddMoney"))
+		return;
+
+	const unsigned long long totalMoney = static_cast<unsigned long long>(currentMoney) + static_cast<unsigned long long>(dwMoney);
+	DWORD dwCharMoney = 0;
+	if (totalMoney > kMaxCharacterMoney)
+	{
+		ToLogService("trade", LogLevel::Error, "AddMoney capped at max: character={}, current={}, delta={}, total={}",
+			GetName(), currentMoney, dwMoney, totalMoney);
+		dwCharMoney = kMaxCharacterMoney;
+	}
+	else
+	{
+		dwCharMoney = static_cast<DWORD>(totalMoney);
+	}
 	setAttr( ATTR_GD, dwCharMoney );
 
 	// 
@@ -3242,7 +4163,9 @@ void CCharacter::AddMoney( const char szName[], DWORD dwMoney )
 BOOL CCharacter::TakeMoney( const char szName[], DWORD dwMoney )
 {
 	m_CChaAttr.ResetChangeFlag();
-	DWORD dwCharMoney = (long)this->getAttr( ATTR_GD );
+	DWORD dwCharMoney = 0;
+	if (!TryReadCharacterMoney(this, dwCharMoney, "TakeMoney"))
+		return FALSE;
 	if( dwCharMoney < dwMoney )
 		return FALSE;
 	dwCharMoney -= dwMoney;
@@ -3257,7 +4180,8 @@ BOOL CCharacter::TakeMoney( const char szName[], DWORD dwMoney )
 
 BOOL CCharacter::HasMoney( DWORD dwMoney )
 {
-	return (DWORD)getAttr( ATTR_GD ) >= dwMoney;
+	DWORD currentMoney = 0;
+	return TryReadCharacterMoney(this, currentMoney, "HasMoney") && currentMoney >= dwMoney;
 }
 
 BOOL CCharacter::MakeItem( USHORT sItemID, USHORT sCount, USHORT& sItemPos, BYTE byAddType, BYTE bySoundType )
@@ -3308,7 +4232,8 @@ BOOL CCharacter::MakeItem( USHORT sItemID, USHORT sCount, USHORT& sItemPos, BYTE
 	char szLog[128] = "";
 	if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d%s", sCount, pItem->szName.c_str()) < 0)
 	{
-		ToLogService("trade", "mission item log format overflow");
+		szLog[0] = '\0';
+		ToLogService("trade", "mission item log format overflow: item_id {}, count {}", sItemID, sCount);
 	}
 	ToLogService("trade", "[CHA_MIS] {} : {}", GetName(), szLog);
 
@@ -3367,9 +4292,7 @@ BOOL CCharacter::GiveItem( USHORT sItemID, USHORT sCount, BYTE byAddType, BYTE b
 		if( sNum > 0 ) AfterPeekItem( sItemID, sNum );
 		
 		CCharacter	*pCCtrlCha = GetPlyCtrlCha(), *pCMainCha = GetPlyMainCha();
-		Long	lPosX, lPosY;
-		pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
-		pCCtrlCha->GetSubMap()->ItemSpawn( &SGridCont, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle() );
+		TrySpawnOverflowItem(pCCtrlCha, pCMainCha, &SGridCont, "GiveItem");
 		ItemOprateFailed(enumITEMOPT_ERROR_KBFULL);
 		
 	}
@@ -3442,9 +4365,7 @@ BOOL CCharacter::GiveItem2KitbagTemp( USHORT sItemID, USHORT sCount, ItemInfo *p
 		if( sNum > 0 ) AfterPeekItem( sItemID, sNum );
 
 		CCharacter	*pCCtrlCha = GetPlyCtrlCha(), *pCMainCha = GetPlyMainCha();
-		Long	lPosX, lPosY;
-		pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
-		pCCtrlCha->GetSubMap()->ItemSpawn( &SGridCont, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle() );
+		TrySpawnOverflowItem(pCCtrlCha, pCMainCha, &SGridCont, "GiveItem2KitbagTempAttr");
 		ItemOprateFailed( enumITEMOPT_ERROR_KBFULL );
 	}
 	else if( sPushRet == enumKBACT_SUCCESS )
@@ -3479,7 +4400,8 @@ BOOL CCharacter::AddItem( USHORT sItemID, USHORT sCount, const char szName[], BY
 		char szLog[128] = "";
 		if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, RES_STRING(GM_CHARACTER_CPP_00096), sCount, szItem) < 0)
 		{
-			ToLogService("trade", "mission item RES_STRING log format overflow");
+			szLog[0] = '\0';
+			ToLogService("trade", "mission item RES_STRING log format overflow: item_id {}, count {}", sItemID, sCount);
 		}
 		ToLogService("trade", "[CHA_MIS] {} : {}", GetName(), szLog);
 
@@ -3545,7 +4467,8 @@ BOOL CCharacter::AddItem2KitbagTemp(USHORT sItemID, USHORT sCount, const char sz
 		char szLog[255] = "";
 		if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d %s", sCount, szItem.c_str()) < 0)
 		{
-			ToLogService("trade", "kitbag temp item log format overflow");
+			szLog[0] = '\0';
+			ToLogService("trade", "kitbag temp item log format overflow: item_id {}, count {}", sItemID, sCount);
 		}
 		ToLogService("trade", "[CHA_MIS] {} : {}", GetName(), szLog);
 		return TRUE;
@@ -3596,9 +4519,7 @@ BOOL CCharacter::GiveItem2KitbagTemp( USHORT sItemID, USHORT sCount, BYTE byAddT
 		if( sNum > 0 ) AfterPeekItem( sItemID, sNum );
 
 		CCharacter	*pCCtrlCha = GetPlyCtrlCha(), *pCMainCha = GetPlyMainCha();
-		Long	lPosX, lPosY;
-		pCCtrlCha->GetTrowItemPos(&lPosX, &lPosY);
-		pCCtrlCha->GetSubMap()->ItemSpawn( &SGridCont, lPosX, lPosY, enumITEM_APPE_THROW, pCCtrlCha->GetID(), pCMainCha->GetID(), pCMainCha->GetHandle() );
+		TrySpawnOverflowItem(pCCtrlCha, pCMainCha, &SGridCont, "GiveItem2KitbagTemp");
 		ItemOprateFailed( enumITEMOPT_ERROR_KBFULL );
 	}
 	else if( sPushRet == enumKBACT_SUCCESS )
@@ -3613,10 +4534,15 @@ BOOL CCharacter::GiveItem2KitbagTemp( USHORT sItemID, USHORT sCount, BYTE byAddT
 
 BOOL CCharacter::TakeItemBagTemp(USHORT sItemID, USHORT sCount, const char szName[])
 {
-	int nNum = 0, nCount = 0;
+	int nCount = 0;
 	//char szItem[32] = "";
 	char szItem[128];
 	CopyCharacterText(szItem, sizeof(szItem), RES_STRING(GM_CHARACTER_CPP_00031), "TakeItemBagTemp.szItem.default");
+	if (!m_pCKitbagTmp)
+	{
+		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00043) );
+		return FALSE;
+	}
 
 	CItemRecord* pItem = GetItemRecordInfo( sItemID );
 	if( pItem == NULL )
@@ -3625,10 +4551,10 @@ BOOL CCharacter::TakeItemBagTemp(USHORT sItemID, USHORT sCount, const char szNam
 		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00035), sItemID );
 		return FALSE;
 	}
-	strncpy_s(szItem, sizeof(szItem), pItem->szName.c_str(), _TRUNCATE);
+	CopyCharacterText(szItem, sizeof(szItem), pItem->szName.c_str(), "TakeItemBagTemp.szItem");
 	USHORT sSize = m_pCKitbagTmp->GetUseGridNum();
-	Short sIndex[defMAX_KBITEM_NUM_PER_TYPE][2];
-	memset( sIndex, 0, sizeof(Short)*sSize );
+	std::vector<TakeItemEntry> entries;
+	entries.reserve(sSize);
 	SItemGrid	*pGrid;
 	SItemGrid SGridCont;
 	for( int i = 0; i < sSize; i++ )
@@ -3638,12 +4564,15 @@ BOOL CCharacter::TakeItemBagTemp(USHORT sItemID, USHORT sCount, const char szNam
 			continue;
 		if( pGrid->sID == sItemID )
 		{
-			sIndex[nNum][0] = m_pCKitbagTmp->GetPosIDByNum(i);
-			sIndex[nNum][1] = sCount - nCount;
-			if (sIndex[nNum][1] > pGrid->sNum)
-				sIndex[nNum][1] = pGrid->sNum;
-			nNum++;
-			nCount += pGrid->sNum;
+			const int needCount = static_cast<int>(sCount) - nCount;
+			const int takeCount = (std::min)(needCount, static_cast<int>(pGrid->sNum));
+			if (takeCount <= 0)
+				continue;
+			const Short posId = m_pCKitbagTmp->GetPosIDByNum(i);
+			if (posId < 0)
+				continue;
+			entries.push_back({posId, static_cast<Short>(takeCount)});
+			nCount += takeCount;
 			if( nCount >= sCount )
 			{
 				nCount = sCount;
@@ -3660,10 +4589,10 @@ BOOL CCharacter::TakeItemBagTemp(USHORT sItemID, USHORT sCount, const char szNam
 	}
 
 	m_pCKitbagTmp->SetChangeFlag(false);
-	for( int i = 0; i < nNum; i++ )
+	for( const TakeItemEntry& entry : entries )
 	{
-		SGridCont.sNum = sIndex[i][1];
-		m_pCKitbagTmp->Pop(&SGridCont, sIndex[i][0]);
+		SGridCont.sNum = entry.count;
+		m_pCKitbagTmp->Pop(&SGridCont, entry.pos);
 		/*if( KbPopItem(true, true, &SGridCont, sIndex[i][0]) != enumKBACT_SUCCESS )
 		{
 			SystemNotice( "%s%d%s!GridID = %d, NumItem = %d", szName, sCount, szItem, sIndex[i][0], sIndex[i][1] );
@@ -3678,7 +4607,8 @@ BOOL CCharacter::TakeItemBagTemp(USHORT sItemID, USHORT sCount, const char szNam
 	char szLog[128] = "";
 	if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d%s", sCount, szItem) < 0)
 	{
-		ToLogService("trade", "mission character kitbag temp log format overflow");
+		szLog[0] = '\0';
+		ToLogService("trade", "mission character kitbag temp log format overflow: item_id {}, count {}", sItemID, sCount);
 	}
 	ToLogService("trade", "[MIS_CHA] {} : {}", GetName(), szLog);
 
@@ -3689,18 +4619,12 @@ BOOL CCharacter::TakeItemBagTemp(USHORT sItemID, USHORT sCount, const char szNam
 
 BOOL CCharacter::TakeItem( USHORT sItemID, USHORT sCount, const char szName[] )
 {
-	int nNum = 0, nCount = 0;
+	int nCount = 0;
 	//char szItem[32] = "";
 	char szItem[128];	
 	//char szItem[100] = { 0 };
 	//strncpy(szItem, RES_STRING(GM_CHARACTER_CPP_00031), 46 - 1);
 	CopyCharacterText(szItem, sizeof(szItem), RES_STRING(GM_CHARACTER_CPP_00031), "TakeItem.szItem.default");
-	if (_countof(szItem) > 128)
-	{
-		SystemNotice("Item Name too Long Pm GM !!");
-		return false;
-	}
-
 
 	////
 	CItemRecord* pItem = GetItemRecordInfo( sItemID );
@@ -3717,10 +4641,10 @@ BOOL CCharacter::TakeItem( USHORT sItemID, USHORT sCount, const char szName[] )
 		return false;
 	}
 	// exploit fix end --
-	strncpy_s(szItem, sizeof(szItem), pItem->szName.c_str(), _TRUNCATE);
+	CopyCharacterText(szItem, sizeof(szItem), pItem->szName.c_str(), "TakeItem.szItem");
 	USHORT sSize = m_CKitbag.GetUseGridNum();
-	Short sIndex[defMAX_KBITEM_NUM_PER_TYPE][2];
-	memset( sIndex, 0, sizeof(Short)*sSize );
+	std::vector<TakeItemEntry> entries;
+	entries.reserve(sSize);
 	SItemGrid	*pGrid;
 	SItemGrid SGridCont;
 	for( int i = 0; i < sSize; i++ )
@@ -3730,12 +4654,15 @@ BOOL CCharacter::TakeItem( USHORT sItemID, USHORT sCount, const char szName[] )
 			continue;
 		if( pGrid->sID == sItemID )
 		{
-			sIndex[nNum][0] = m_CKitbag.GetPosIDByNum(i);
-			sIndex[nNum][1] = sCount - nCount;
-			if (sIndex[nNum][1] > pGrid->sNum)
-				sIndex[nNum][1] = pGrid->sNum;
-			nNum++;
-			nCount += pGrid->sNum;
+			const int needCount = static_cast<int>(sCount) - nCount;
+			const int takeCount = (std::min)(needCount, static_cast<int>(pGrid->sNum));
+			if (takeCount <= 0)
+				continue;
+			const Short posId = m_CKitbag.GetPosIDByNum(i);
+			if (posId < 0)
+				continue;
+			entries.push_back({posId, static_cast<Short>(takeCount)});
+			nCount += takeCount;
 			if( nCount >= sCount )
 			{
 				nCount = sCount;
@@ -3752,13 +4679,13 @@ BOOL CCharacter::TakeItem( USHORT sItemID, USHORT sCount, const char szName[] )
 	}
 
 	m_CKitbag.SetChangeFlag(false);
-	for( int i = 0; i < nNum; i++ )
+	for( const TakeItemEntry& entry : entries )
 	{
-		SGridCont.sNum = sIndex[i][1];
-		if( KbPopItem(true, true, &SGridCont, sIndex[i][0]) != enumKBACT_SUCCESS )
+		SGridCont.sNum = entry.count;
+		if( KbPopItem(true, true, &SGridCont, entry.pos) != enumKBACT_SUCCESS )
 		{
 			//SystemNotice( "%s%d%s!GridID = %d, NumItem = %d", szName, sCount, szItem, sIndex[i][0], sIndex[i][1] );
-			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00037), szName, sCount, szItem, sIndex[i][0], sIndex[i][1] );
+			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00037), szName, sCount, szItem, entry.pos, entry.count );
 			return FALSE;
 		}
 	}
@@ -3770,7 +4697,8 @@ BOOL CCharacter::TakeItem( USHORT sItemID, USHORT sCount, const char szName[] )
 	char szLog[128] = "";
 	if (_snprintf_s(szLog, sizeof(szLog), _TRUNCATE, "%d%s", sCount, szItem) < 0)
 	{
-		ToLogService("trade", "mission character kitbag log format overflow");
+		szLog[0] = '\0';
+		ToLogService("trade", "mission character kitbag log format overflow: item_id {}, count {}", sItemID, sCount);
 	}
 	ToLogService("trade", "[MIS_CHA] {} : {}", GetName(), szLog);
 
@@ -4206,8 +5134,15 @@ bool CCharacter::LearnSkill(Short sSkillID, Char chLv, bool bSetLv, bool bUsePoi
 	ChangeItem(false, &m_SChaPart.SLink[enumEQUIP_LHAND], enumEQUIP_LHAND);
 	if (bIsNewSkill)
 	{
-		GetPlyCtrlCha()->SkillRefresh();
-		GetPlyMainCha()->SynSkillBag(enumSYN_SKILLBAG_ADD);
+		CCharacter* pCtrlCha = GetPlyCtrlCha();
+		CCharacter* pMainCha = GetPlyMainCha();
+		if (!pCtrlCha || !pMainCha)
+		{
+			ToLogService("errors", LogLevel::Error, "skill add rejected: missing main/control character, character={}", GetName());
+			return false;
+		}
+		pCtrlCha->SkillRefresh();
+		pMainCha->SynSkillBag(enumSYN_SKILLBAG_ADD);
 	}
 	else
 	{
@@ -4374,6 +5309,8 @@ dbc::Short CCharacter::CanEquipItem(SItemGrid* pSEquipIt)
 		return enumITEMOPT_ERROR_NONE;
 
 	CItemRecord	*pCItemRec = GetItemRecordInfo(pSEquipIt->sID);
+	if (!pCItemRec)
+		return enumITEMOPT_ERROR_NONE;
 	if (!pCItemRec->IsAllowEquip(m_pCChaRecord->lID))
 		return enumITEMOPT_ERROR_BODY;
 
@@ -4384,12 +5321,12 @@ dbc::Short CCharacter::CanEquipItem(SItemGrid* pSEquipIt)
 	{
 		if (pCItemRec->szWork[i] == cchItemRecordKeyValue)
 			break;
-		if (pCItemRec->szWork[i] == -1)
+		if (pCItemRec->szWork[i] == 0xFF)
 			return enumITEMOPT_SUCCESS;
 		if (m_CChaAttr.GetAttr(ATTR_JOB) == pCItemRec->szWork[i])
 			return enumITEMOPT_SUCCESS;
 	}
-
+	ToLogService("common", LogLevel::Warning, "CanEquipItem: job check failed. cha_job={}, item_szWork[0]={}, item_name={}", m_CChaAttr.GetAttr(ATTR_JOB), pCItemRec->szWork[0], pCItemRec->szName);
 	return enumITEMOPT_ERROR_EQUIPJOB;
 }
 
@@ -4414,7 +5351,7 @@ Short CCharacter::CanEquipItem(dbc::Short sItemID)
 	{
 		if (pCItemRec->szWork[i] == cchItemRecordKeyValue)
 			break;
-		if (pCItemRec->szWork[i] == -1)
+		if (pCItemRec->szWork[i] == 0xFF)
 			return enumITEMOPT_SUCCESS;
 		if (m_CChaAttr.GetAttr(ATTR_JOB) == pCItemRec->szWork[i])
 			return enumITEMOPT_SUCCESS;
@@ -4714,6 +5651,9 @@ void CCharacter::RestoreAll()
 
 long CCharacter::ExecuteEvent(Entity *pCObj, dbc::uShort usEventID)
 {
+	if (!pCObj)
+		return 0;
+
 	long	lRet = 1;
 
 	switch (pCObj->GetEvent().GetTouchType())
@@ -4728,12 +5668,16 @@ long CCharacter::ExecuteEvent(Entity *pCObj, dbc::uShort usEventID)
 			if (usEventEType == enumEVENTE_SMAP_ENTRY)
 			{
 				CSwitchMapRecord *pCSwitchMapRecord = (CSwitchMapRecord *)pTableRec;
+				if (!pCSwitchMapRecord)
+					break;
 
 				SwitchMap(GetSubMap(), pCSwitchMapRecord->szTarMapName, pCSwitchMapRecord->STarPos.x, pCSwitchMapRecord->STarPos.y);
 			}
 			else if (usEventEType == enumEVENTE_DMAP_ENTRY)
 			{
 				CDynMapEntryCell	*pCEntry = (CDynMapEntryCell*)pTableRec;
+				if (!pCEntry)
+					break;
 				CMapEntryCopyCell	*pCCopyInfo = pCEntry->GetCopy(0);
 				if (!pCCopyInfo)
 				{
@@ -4758,12 +5702,17 @@ long CCharacter::ExecuteEvent(Entity *pCObj, dbc::uShort usEventID)
 							break;
 					}
 				}
-				pCCopyInfo->AddCurPlyNum(1);
+				if (!pCCopyInfo->AddCurPlyNum(1))
+					break;
 
 				string	strScript1 = "begin_enter_";
 				strScript1 += pCEntry->GetTMapName();
 
-				g_luaAPI.Call(strScript1.c_str(), static_cast<CCharacter*>(this), pCCopyInfo);
+				if (!g_luaAPI.Call(strScript1.c_str(), static_cast<CCharacter*>(this), pCCopyInfo))
+				{
+					pCCopyInfo->AddCurPlyNum(-1);
+					break;
+				}
 			}
 		}
 		break;
@@ -4776,6 +5725,8 @@ long CCharacter::ExecuteEvent(Entity *pCObj, dbc::uShort usEventID)
 
 void CCharacter::AfterObjDie(CCharacter *pCAtk, CCharacter *pCDead)
 {
+	if (!pCDead)
+		return;
 	if (GetPlayer())
 	{
 		bool	bExecProc = true;
@@ -4995,6 +5946,12 @@ void CCharacter::ChangeItem(bool bEquip, SItemGrid *pItemCont, Char chLinkID)
 	if (this->IsReadBook())
 	return;
 	
+	if (!pItemCont)
+	return;
+
+	if (chLinkID < 0 || static_cast<size_t>(chLinkID) >= ArraySize(appCheck))
+	return;
+
 	if (!pItemCont->IsValid())
 	return;
 
@@ -5042,16 +5999,16 @@ void CCharacter::ChangeItem(bool bEquip, SItemGrid *pItemCont, Char chLinkID)
 	if (!bEquip) // 
 		chType = -1;
 
-	float	fBalance;
+	double	fBalance;
 	if (chLinkID == enumEQUIP_LHAND)
-		fBalance = 1 - pCItemRec->sLHandValu * (100 - m_CChaAttr.GetAttr(ATTR_LHAND_ITEMV)) / float(100);
+		fBalance = 1.0 - static_cast<double>(pCItemRec->sLHandValu) * static_cast<double>(100 - m_CChaAttr.GetAttr(ATTR_LHAND_ITEMV)) / 100.0;
 	else
-		fBalance = 1;
+		fBalance = 1.0;
 
 	long	lChaAttrType;
-	float fLvEffect1 = 1.0;
-	float fLvEffect2 = 0.0;
-	float fLvEffect3 = 0.0;
+	double fLvEffect1 = 1.0;
+	double fLvEffect2 = 0.0;
+	double fLvEffect3 = 0.0;
 	int nLv = 10;
 
 	// modify by ning.yan  20080821  begin
@@ -5063,20 +6020,20 @@ void CCharacter::ChangeItem(bool bEquip, SItemGrid *pItemCont, Char chLinkID)
 	//now items not checked if it is fused, just check lvel.
 	//also changed from 2% to 1%
 	if (pItemCont->GetItemLevel() > 0){
-		fLvEffect1 = float(1);// float(80) / 100;
-		fLvEffect2 = float(pItemCont->GetItemLevel())/100;
-		fLvEffect3 = float(pItemCont->GetItemLevel() - nLv) / 100;//remove the starting at 80%
+		fLvEffect1 = 1.0;// float(80) / 100;
+		fLvEffect2 = static_cast<double>(pItemCont->GetItemLevel()) / 100.0;
+		fLvEffect3 = static_cast<double>(pItemCont->GetItemLevel() - nLv) / 100.0;//remove the starting at 80%
 		for (int i = ITEMATTR_COE_STR; i <= ITEMATTR_COE_COL; i++)
 		{
 			lChaAttrType = g_ConvItemAttrTypeToCha(i);
 			long lTemp = pItemCont->GetAttr(i);
-			m_CChaAttr.AddAttr(lChaAttrType, Long(chType * lTemp * (lTemp > 0 ? fLvEffect1 + fLvEffect2 : float(1.0) - fLvEffect3) ));
+			m_CChaAttr.AddAttr(lChaAttrType, ClampLongFromDouble(static_cast<double>(chType) * static_cast<double>(lTemp) * (lTemp > 0 ? fLvEffect1 + fLvEffect2 : 1.0 - fLvEffect3), "ChangeItem.level.coe"));
 		}
 		for (int i = ITEMATTR_VAL_STR; i <= ITEMATTR_VAL_PDEF; i++)
 		{
 			lChaAttrType = g_ConvItemAttrTypeToCha(i);
 			long lTemp = pItemCont->GetAttr(i);
-			m_CChaAttr.AddAttr(lChaAttrType, Long(chType * lTemp * (lTemp > 0 ? fLvEffect1 + fLvEffect2 : float(1.0) - fLvEffect3) ));
+			m_CChaAttr.AddAttr(lChaAttrType, ClampLongFromDouble(static_cast<double>(chType) * static_cast<double>(lTemp) * (lTemp > 0 ? fLvEffect1 + fLvEffect2 : 1.0 - fLvEffect3), "ChangeItem.level.val"));
 		}
 	}
 	else
@@ -5084,26 +6041,30 @@ void CCharacter::ChangeItem(bool bEquip, SItemGrid *pItemCont, Char chLinkID)
 		for (int i = ITEMATTR_COE_STR; i <= ITEMATTR_COE_COL; i++)
 		{
 			lChaAttrType = g_ConvItemAttrTypeToCha(i);
-			long lTemp = pItemCont->GetAttr(i);
-			m_CChaAttr.AddAttr(lChaAttrType, Long(chType * pItemCont->GetAttr(i)));
+			m_CChaAttr.AddAttr(lChaAttrType, ClampLongFromDouble(static_cast<double>(chType) * static_cast<double>(pItemCont->GetAttr(i)), "ChangeItem.coe"));
 		}
 		for (int i = ITEMATTR_VAL_STR; i <= ITEMATTR_VAL_PDEF; i++)
 		{
 			lChaAttrType = g_ConvItemAttrTypeToCha(i);
-			m_CChaAttr.AddAttr(lChaAttrType, Long(chType * pItemCont->GetAttr(i)));
+			m_CChaAttr.AddAttr(lChaAttrType, ClampLongFromDouble(static_cast<double>(chType) * static_cast<double>(pItemCont->GetAttr(i)), "ChangeItem.val"));
 		}
 	}
 
-	m_CChaAttr.AddAttr(ATTR_ITEMV_MNATK, -1 * chType * pItemCont->GetAttr(ITEMATTR_VAL_MNATK));
-	m_CChaAttr.AddAttr(ATTR_ITEMV_MXATK, -1 * chType * pItemCont->GetAttr(ITEMATTR_VAL_MXATK));
-	m_CChaAttr.AddAttr(ATTR_ITEMV_MNATK, Long(chType * pItemCont->GetAttr(ITEMATTR_VAL_MNATK) * fBalance));
-	m_CChaAttr.AddAttr(ATTR_ITEMV_MXATK, Long(chType * pItemCont->GetAttr(ITEMATTR_VAL_MXATK) * fBalance));
+	m_CChaAttr.AddAttr(ATTR_ITEMV_MNATK, ClampLongFromDouble(-1.0 * static_cast<double>(chType) * static_cast<double>(pItemCont->GetAttr(ITEMATTR_VAL_MNATK)), "ChangeItem.mnatk.reset"));
+	m_CChaAttr.AddAttr(ATTR_ITEMV_MXATK, ClampLongFromDouble(-1.0 * static_cast<double>(chType) * static_cast<double>(pItemCont->GetAttr(ITEMATTR_VAL_MXATK)), "ChangeItem.mxatk.reset"));
+	m_CChaAttr.AddAttr(ATTR_ITEMV_MNATK, ClampLongFromDouble(static_cast<double>(chType) * static_cast<double>(pItemCont->GetAttr(ITEMATTR_VAL_MNATK)) * fBalance, "ChangeItem.mnatk.balance"));
+	m_CChaAttr.AddAttr(ATTR_ITEMV_MXATK, ClampLongFromDouble(static_cast<double>(chType) * static_cast<double>(pItemCont->GetAttr(ITEMATTR_VAL_MXATK)) * fBalance, "ChangeItem.mxatk.balance"));
 }
 
 void CCharacter::SkillRefresh()
 {
 	CCharacter	*pCMainCha = GetPlyMainCha();
 	CCharacter	*pCCtrlCha = GetPlyCtrlCha();
+	if (!pCMainCha || !pCCtrlCha)
+	{
+		ToLogService("errors", LogLevel::Error, "SkillRefresh rejected: missing main/control character, character={}", GetName());
+		return;
+	}
 	CCharacter	*pCExecCha;
 
 	bool		bIsBoat = pCCtrlCha->IsBoat();
@@ -5363,6 +6324,8 @@ void CCharacter::SynSkillBag(Char chType)
 
 void CCharacter::SynAddItemCha(CCharacter *pCItemCha)
 {
+	if (!pCItemCha)
+		return;
 	net::msg::McAddItemChaMessage msg;
 	msg.mainChaId = GetPlayer()->GetMainCha()->GetID();
 	pCItemCha->FillBaseInfo(msg.base);
@@ -5377,6 +6340,8 @@ void CCharacter::SynAddItemCha(CCharacter *pCItemCha)
 
 void CCharacter::SynDelItemCha(CCharacter *pCItemCha)
 {
+	if (!pCItemCha)
+		return;
 	//  :  -
 	auto pk = net::msg::serialize(net::msg::McDelItemChaMessage{
 		GetPlayer()->GetMainCha()->GetID(), pCItemCha->GetID()
@@ -5488,7 +6453,14 @@ BOOL CCharacter::BoatLoad( const BOAT_LOAD_INFO& Info )
 // 
 void CCharacter::BoatDie( CCharacter& Attacker, CCharacter& Boat )
 {
-	GetPlayer()->SetLuanchOut( -1 );
+	CPlayer* pPlayer = GetPlayer();
+	if (!pPlayer)
+	{
+		ToLogService("errors", LogLevel::Error, "BoatDie rejected: missing player, character={}, boat={}", GetName(), Boat.GetName());
+		return;
+	}
+
+	pPlayer->SetLuanchOut( -1 );
 	if( Boat.OnBoatDie( Attacker ) )
 	{
 		//BickerNotice( "%s!", Boat.GetName() );
@@ -5497,6 +6469,8 @@ void CCharacter::BoatDie( CCharacter& Attacker, CCharacter& Boat )
 		// 
 		DWORD dwBoatID = (long)Boat.getAttr( ATTR_BOAT_DBID );
 		USHORT sNumGird = m_CKitbag.GetUseGridNum();
+		bool foundCertificate = false;
+		bool clearedCertificate = false;
 		for( int i = 0; i < sNumGird; i++ )
 		{
 			SItemGrid *pGridCont = m_CKitbag.GetGridContByNum( i );
@@ -5514,6 +6488,7 @@ void CCharacter::BoatDie( CCharacter& Attacker, CCharacter& Boat )
 				}
 				if( pItem->sType == enumItemTypeBoat && dwBoatID == pGridCont->GetDBParam( enumITEMDBP_INST_ID ) )
 				{
+					foundCertificate = true;
 					short sPosID = m_CKitbag.GetPosIDByNum(i);
 					if (sPosID < 0)
 					{
@@ -5532,17 +6507,27 @@ void CCharacter::BoatDie( CCharacter& Attacker, CCharacter& Boat )
 						ToLogService("errors", LogLevel::Error, "BoatDie:destroy captain prove failed! ID[0x{:X}]", dwBoatID );
 						break;
 					}
+					clearedCertificate = true;
+					break;
 				}
 			}
 		}
+
+		if (!foundCertificate || !clearedCertificate)
+		{
+			ToLogService("errors", LogLevel::Error, "BoatDie aborted ClearBoat because certificate cleanup did not complete: boat_id=0x{:X}, found={}, cleared={}",
+				dwBoatID, foundCertificate, clearedCertificate);
+			return;
+		}
 		
 		// 
-		if( !GetPlayer()->ClearBoat( dwBoatID ) )
+		if( !pPlayer->ClearBoat( dwBoatID ) )
 		{
-			char szData[128];
+			char szData[128] = "";
 			if (_snprintf_s(szData, sizeof(szData), _TRUNCATE, RES_STRING(GM_CHARACTER_CPP_00061), Boat.GetName(), Boat.getAttr(ATTR_BOAT_DBID)) < 0)
 			{
-				ToLogService("errors", "boat clear error message format overflow");
+				szData[0] = '\0';
+				ToLogService("errors", "boat clear error message format overflow: boat_id {}, boat_name {}", Boat.getAttr(ATTR_BOAT_DBID), Boat.GetName());
 			}
 			SystemNotice(szData);
 			g_logManager.InternalLog(LogLevel::Error, "errors", szData);
@@ -5565,15 +6550,16 @@ BOOL CCharacter::OnBoatDie( CCharacter& Attacker )
 
 BOOL CCharacter::GetBoatID( BYTE byIndex, DWORD& dwBoatID )
 {
-	if( GetPlayer() )
+	CPlayer* pPlayer = GetPlayer();
+	if( pPlayer )
 	{
 		USHORT sBerthID, sxPos, syPos, sDir;
-		GetPlayer()->GetBerth( sBerthID, sxPos, syPos, sDir );
+		pPlayer->GetBerth( sBerthID, sxPos, syPos, sDir );
 
 		BOAT_BERTH_DATA Data;
 		memset( &Data, 0, sizeof(BOAT_BERTH_DATA) );
 		BYTE byNumBoat;
-		GetPlayer()->GetBerthBoat( sBerthID, byNumBoat, Data );
+		pPlayer->GetBerthBoat( sBerthID, byNumBoat, Data );
 		if( byNumBoat == 0 )
 		{
 			//SystemNotice( "BoatSelected:!" );
@@ -5588,7 +6574,7 @@ BOOL CCharacter::GetBoatID( BYTE byIndex, DWORD& dwBoatID )
 			return FALSE;
 		}
 
-		CCharacter* pBoat = GetPlayer()->GetBoat( Data.byID[byIndex] );
+		CCharacter* pBoat = pPlayer->GetBoat( Data.byID[byIndex] );
 		if( !pBoat )
 		{
 			return FALSE;
@@ -5831,6 +6817,13 @@ void CCharacter::RepairBoat()
 	{
 		CCharacter* pChar = GetPlayer()->GetMainCha();
 		CCharacter* pBoat = GetPlayer()->GetLuanchOut();
+		if (!pChar)
+			return;
+		if (pChar->m_CKitbag.IsPwdLocked())
+		{
+			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
+			return;
+		}
 		if( pBoat == NULL )
 		{
 			//SystemNotice( "!" );
@@ -5849,8 +6842,16 @@ void CCharacter::RepairBoat()
 		USHORT sLv = (USHORT)pChar->getAttr( ATTR_LV );
 		if( sLv > 10 )
 		{
-			DWORD dwCharMoney = (long)pChar->getAttr( ATTR_GD );			
-			DWORD dwMoney = DWORD(float(dwReHp)*0.05) + sLv * 20;
+			DWORD dwCharMoney = 0;
+			if (!TryReadCharacterMoney(pChar, dwCharMoney, "RepairBoat.repair"))
+				return;
+			const unsigned long long repairCost = static_cast<unsigned long long>(dwReHp) / 20ULL + static_cast<unsigned long long>(sLv) * 20ULL;
+			if (repairCost > kMaxCharacterMoney)
+			{
+				ToLogService("trade", LogLevel::Error, "RepairBoat repair cost overflow: character={}, boat={}, cost={}", GetName(), pBoat->GetName(), repairCost);
+				return;
+			}
+			DWORD dwMoney = static_cast<DWORD>(repairCost);
 			//if( !pChar->TakeMoney( "", dwMoney ) )
 			if( !pChar->TakeMoney( RES_STRING(GM_CHARACTER_CPP_00012), dwMoney ) )
 			{
@@ -5875,6 +6876,13 @@ void CCharacter::SupplyBoat()
 	{
 		CCharacter* pChar = GetPlayer()->GetMainCha();
 		CCharacter* pBoat = GetPlayer()->GetLuanchOut();
+		if (!pChar)
+			return;
+		if (pChar->m_CKitbag.IsPwdLocked())
+		{
+			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
+			return;
+		}
 		if( pBoat == NULL )
 		{
 			//SystemNotice( "!" );
@@ -5894,8 +6902,16 @@ void CCharacter::SupplyBoat()
 		USHORT sLv = (USHORT)pChar->getAttr( ATTR_LV );
 		if( sLv > 10 )
 		{
-			DWORD dwCharMoney = (long)pChar->getAttr( ATTR_GD );
-			DWORD dwMoney = dwReSp + sLv * 20;
+			DWORD dwCharMoney = 0;
+			if (!TryReadCharacterMoney(pChar, dwCharMoney, "SupplyBoat"))
+				return;
+			const unsigned long long supplyCost = static_cast<unsigned long long>(dwReSp) + static_cast<unsigned long long>(sLv) * 20ULL;
+			if (supplyCost > kMaxCharacterMoney)
+			{
+				ToLogService("trade", LogLevel::Error, "SupplyBoat supply cost overflow: character={}, boat={}, cost={}", GetName(), pBoat->GetName(), supplyCost);
+				return;
+			}
+			DWORD dwMoney = static_cast<DWORD>(supplyCost);
 			//if( !pChar->TakeMoney( "", dwMoney ) )
 			if( !pChar->TakeMoney( RES_STRING(GM_CHARACTER_CPP_00012), dwMoney ) )
 			{
@@ -5918,7 +6934,8 @@ void CCharacter::SupplyBoat()
 
 BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 {
-	if( !GetPlayer() ) {
+	CPlayer* pPlayer = GetPlayer();
+	if( !pPlayer ) {
 		return FALSE;
 	}
 
@@ -5932,8 +6949,23 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 
 	// 
 	USHORT sBerthID, sxPos, syPos, sDir;
-	GetPlayer()->GetBerth( sBerthID, sxPos, syPos, sDir );
-	CCharacter* pChar = GetPlayer()->GetMainCha();
+	pPlayer->GetBerth( sBerthID, sxPos, syPos, sDir );
+	CCharacter* pChar = pPlayer->GetMainCha();
+	if (!pChar)
+	{
+		ToLogService("errors", LogLevel::Error, "BoatSelected rejected: missing main character, character={}", GetName());
+		return FALSE;
+	}
+
+	const bool requiresUnlockedKitbag =
+		byType == mission::BERTH_REPAIR_LIST ||
+		byType == mission::BERTH_SALVAGE_LIST ||
+		byType == mission::BERTH_SUPPLY_LIST;
+	if (requiresUnlockedKitbag && pChar->m_CKitbag.IsPwdLocked())
+	{
+		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
+		return FALSE;
+	}
 
 	if( byType == mission::BERTH_REPAIR_LIST )
 	{
@@ -5975,8 +7007,16 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 		USHORT sLv = (USHORT)pChar->getAttr( ATTR_LV );
 		if( sLv > 10 )
 		{
-			DWORD dwCharMoney = (long)pChar->getAttr( ATTR_GD );			
-			DWORD dwMoney = DWORD(float(dwReHp)*0.05) + sLv * 20;
+			DWORD dwCharMoney = 0;
+			if (!TryReadCharacterMoney(pChar, dwCharMoney, "BoatSelected.repair"))
+				return FALSE;
+			const unsigned long long repairCost = static_cast<unsigned long long>(dwReHp) / 20ULL + static_cast<unsigned long long>(sLv) * 20ULL;
+			if (repairCost > kMaxCharacterMoney)
+			{
+				ToLogService("trade", LogLevel::Error, "BoatSelected repair cost overflow: character={}, boat={}, cost={}", GetName(), pBoat->GetName(), repairCost);
+				return FALSE;
+			}
+			DWORD dwMoney = static_cast<DWORD>(repairCost);
 			//if( !pChar->TakeMoney( "", dwMoney ) )
 			if( !pChar->TakeMoney( RES_STRING(GM_CHARACTER_CPP_00012), dwMoney ) )
 			{
@@ -5998,7 +7038,7 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 		BOAT_BERTH_DATA Data;
 		memset( &Data, 0, sizeof(BOAT_BERTH_DATA) );
 		BYTE byNumBoat;
-		GetPlayer()->GetDeadBerthBoat( sBerthID, byNumBoat, Data );
+		pPlayer->GetDeadBerthBoat( sBerthID, byNumBoat, Data );
 		if( byNumBoat == 0 )
 		{
 			//SystemNotice( "BoatSelected:!" );
@@ -6013,7 +7053,7 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 			return FALSE;
 		}
 
-		CCharacter* pBoat = GetPlayer()->GetBoat( Data.byID[byIndex] );
+		CCharacter* pBoat = pPlayer->GetBoat( Data.byID[byIndex] );
 		if( !pBoat )
 		{
 			//SystemNotice( "BoatSelected:ID[%d]!", byIndex );
@@ -6021,8 +7061,10 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 			return FALSE;
 		}
 		
-		DWORD dwCharMoney = (long)pChar->getAttr( ATTR_GD );
-		DWORD dwMoney = 1000;
+		DWORD dwCharMoney = 0;
+		if (!TryReadCharacterMoney(pChar, dwCharMoney, "BoatSelected.salvage"))
+			return FALSE;
+		DWORD dwMoney = kBoatSalvageCost;
 		//if( !pChar->TakeMoney( "", dwMoney ) )
 		if( !pChar->TakeMoney( RES_STRING(GM_CHARACTER_CPP_00012), dwMoney ) )
 		{
@@ -6051,7 +7093,7 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 		BOAT_BERTH_DATA Data;
 		memset( &Data, 0, sizeof(BOAT_BERTH_DATA) );
 		BYTE byNumBoat;
-		GetPlayer()->GetBerthBoat( sBerthID, byNumBoat, Data );
+		pPlayer->GetBerthBoat( sBerthID, byNumBoat, Data );
 		if( byNumBoat == 0 )
 		{
 			//SystemNotice( "BoatSelected:!" );
@@ -6066,7 +7108,7 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 			return FALSE;
 		}
 
-		CCharacter* pBoat = GetPlayer()->GetBoat( Data.byID[byIndex] );
+		CCharacter* pBoat = pPlayer->GetBoat( Data.byID[byIndex] );
 		if( !pBoat )
 		{
 			//SystemNotice( "BoatSelected:ID[%d]!", byIndex );
@@ -6086,8 +7128,16 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 		USHORT sLv = (USHORT)pChar->getAttr( ATTR_LV );
 		if( sLv > 10 )
 		{
-			DWORD dwCharMoney = (long)pChar->getAttr( ATTR_GD );
-			DWORD dwMoney = dwReSp + sLv * 20;
+			DWORD dwCharMoney = 0;
+			if (!TryReadCharacterMoney(pChar, dwCharMoney, "BoatSelected.supply"))
+				return FALSE;
+			const unsigned long long supplyCost = static_cast<unsigned long long>(dwReSp) + static_cast<unsigned long long>(sLv) * 20ULL;
+			if (supplyCost > kMaxCharacterMoney)
+			{
+				ToLogService("trade", LogLevel::Error, "BoatSelected supply cost overflow: character={}, boat={}, cost={}", GetName(), pBoat->GetName(), supplyCost);
+				return FALSE;
+			}
+			DWORD dwMoney = static_cast<DWORD>(supplyCost);
 			//if( !pChar->TakeMoney( "", dwMoney ) )
 			if( !pChar->TakeMoney( RES_STRING(GM_CHARACTER_CPP_00012), dwMoney ) )
 			{
@@ -6109,7 +7159,7 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 		BOAT_BERTH_DATA Data;
 		memset( &Data, 0, sizeof(BOAT_BERTH_DATA) );
 		BYTE byNumBoat;
-		GetPlayer()->GetBerthBoat( sBerthID, byNumBoat, Data );
+		pPlayer->GetBerthBoat( sBerthID, byNumBoat, Data );
 		if( byNumBoat == 0 )
 		{
 			//SystemNotice( "BoatSelected:!" );
@@ -6123,37 +7173,25 @@ BOOL CCharacter::BoatSelected( BYTE byType, BYTE byIndex )
 			return FALSE;
 		}
 
-		CCharacter* pBoat = GetPlayer()->GetBoat( Data.byID[byIndex] );
+		CCharacter* pBoat = pPlayer->GetBoat( Data.byID[byIndex] );
 		if( !pBoat )
 		{
 			//SystemNotice( "BoatSelected:ID[%d]!", byIndex );
 			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00093), byIndex );
 			return FALSE;
 		}
-		// 
-		lua_getglobal( g_pLuaState, "BoatLevelUp" );
-		if( !lua_isfunction( g_pLuaState, -1 ) )
-		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "BoatLevelUp" );
-			return FALSE;
-		}
-
-		luabridge::push( g_pLuaState, static_cast<CCharacter*>(this) );
-		luabridge::push( g_pLuaState, static_cast<CCharacter*>(pBoat) );
-		lua_pushnumber( g_pLuaState, pBoat->getAttr( ATTR_LV ) + 1 );
-		int nStatus = lua_pcall( g_pLuaState, 3, 1, 0 );
-		if( nStatus )
+		auto result = g_luaAPI.CallR<int>("BoatLevelUp",
+			static_cast<CCharacter*>(this),
+			static_cast<CCharacter*>(pBoat),
+			static_cast<int>(pBoat->getAttr(ATTR_LV) + 1));
+		if( !result )
 		{
 			//SystemNotice( "[%s][BoatLevelUp]!", m_name );
 			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00094), m_name );
-			lua_settop(g_pLuaState, 0);
 			return FALSE;
 		}
 
-		DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-		lua_settop(g_pLuaState, 0);
-		if( dwResult != LUA_TRUE )
+		if( *result != LUA_TRUE )
 		{
 			//SystemNotice( "[%s][BoatLevelUp]!", m_name );
 			SystemNotice( RES_STRING(GM_CHARACTER_CPP_00095), m_name );
@@ -6258,6 +7296,36 @@ BOOL CCharacter::BoatClear( DWORD dwDBID )
 	return FALSE;
 }
 
+BOOL CCharacter::BoatTransferTo( CCharacter& target, DWORD dwDBID )
+{
+	CPlayer* pSourcePlayer = GetPlayer();
+	CPlayer* pTargetPlayer = target.GetPlayer();
+	if( !pSourcePlayer || !pTargetPlayer || pSourcePlayer == pTargetPlayer )
+		return FALSE;
+	if( pSourcePlayer->GetLuanchID() == dwDBID )
+		return FALSE;
+	if( pTargetPlayer->GetBoat( dwDBID ) || pTargetPlayer->IsBoatFull() )
+		return FALSE;
+
+	CCharacter* pBoat = pSourcePlayer->DetachBoat( dwDBID, true );
+	if( !pBoat )
+		return FALSE;
+
+	if( !pTargetPlayer->AttachBoat( *pBoat, true ) )
+	{
+		if( !pSourcePlayer->AttachBoat( *pBoat, true ) )
+		{
+			ToLogService("errors", LogLevel::Error, "BoatTransferTo rollback failed: boat_id={}, source={}, target={}",
+				dwDBID, GetName(), target.GetName());
+			pBoat->Free();
+		}
+		return FALSE;
+	}
+
+	g_luaAPI.Call("Ship_Tran", &target, pBoat);
+	return TRUE;
+}
+
 BOOL CCharacter::BoatPackBagList( USHORT sBerthID, BYTE byType, BYTE byLevel )
 {
 	if( GetPlayer() )
@@ -6292,6 +7360,13 @@ BOOL CCharacter::BoatPackBagList( USHORT sBerthID, BYTE byType, BYTE byLevel )
 
 BOOL CCharacter::PackBag( CCharacter& Boat, USHORT sItemID, USHORT sCount, USHORT sPileID, USHORT& sNumPack )
 {
+	if (sCount == 0)
+	{
+		sNumPack = 0;
+		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00098) );
+		return FALSE;
+	}
+
 	USHORT sTemp = Boat.m_CKitbag.GetCapacity() - Boat.m_CKitbag.GetUseGridNum();
 	if( sTemp == 0 )
 	{
@@ -6343,7 +7418,14 @@ BOOL CCharacter::PackBag( CCharacter& Boat, USHORT sItemID, USHORT sCount, USHOR
 		return TRUE;
 	}
 
-	for( int i = 0; i < sNumPack && !Boat.m_CKitbag.IsFull(); i++ )
+	CKitbag originalMainBag = m_CKitbag;
+	CKitbag originalBoatBag = Boat.m_CKitbag;
+	CKitbag stagedMainBag = originalMainBag;
+	CKitbag stagedBoatBag = originalBoatBag;
+	stagedMainBag.SetChangeFlag(false);
+	stagedBoatBag.SetChangeFlag(false);
+
+	for( int i = 0; i < sNumPack && !stagedBoatBag.IsFull(); i++ )
 	{
 		USHORT sNum = sCount;
 		for( int n = sStartGrid; n < sGridID; n++ )
@@ -6353,18 +7435,29 @@ BOOL CCharacter::PackBag( CCharacter& Boat, USHORT sItemID, USHORT sCount, USHOR
 			{
 				// 
 				g.sNum = sNum;
-				if( KbPopItem( true, false, &g, Data[n].byIndex ) != enumKBACT_SUCCESS )
+				Short sStageRet = StagePopKitbagItem(stagedMainBag, g, Data[n].byIndex, static_cast<Short>(sItemID));
+				if( sStageRet != enumKBACT_SUCCESS )
 				{
 					//SystemNotice( "ID[%d]%d!" );
 					//SystemNotice( "!" );
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00099) );
+					ToLogService("trade", LogLevel::Error, "PackBag staging source pop failed: character={}, boat={}, item_id={}, count={}, pos={}, ret={}",
+						GetName(), Boat.GetName(), sItemID, sNum, static_cast<int>(Data[n].byIndex), static_cast<int>(sStageRet));
 					return FALSE;
 				}
-				//if( !Boat.AddItem( sPileID, 1, "" ) )
-				if( !Boat.AddItem( sPileID, 1, RES_STRING(GM_CHARACTER_CPP_00012) ) )
+
+				SItemGrid pileGrid;
+				pileGrid.sID = sPileID;
+				pileGrid.sNum = 1;
+				Boat.ItemInstance(enumITEM_INST_TASK, &pileGrid);
+				Short sPushPos = defKITBAG_DEFPUSH_POS;
+				sStageRet = StagePushKitbagItem(Boat, stagedBoatBag, pileGrid, sPushPos);
+				if( sStageRet != enumKBACT_SUCCESS )
 				{
 					//SystemNotice( "%d!ID[%d]", 1, sPileID );
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00100), 1, sPileID );
+					ToLogService("trade", LogLevel::Error, "PackBag staging boat push failed: character={}, boat={}, pile_id={}, ret={}",
+						GetName(), Boat.GetName(), sPileID, static_cast<int>(sStageRet));
 					return FALSE;
 				}
 				Data[n].sNum -= sNum;
@@ -6381,11 +7474,14 @@ BOOL CCharacter::PackBag( CCharacter& Boat, USHORT sItemID, USHORT sCount, USHOR
 			else
 			{
 				g.sNum = Data[n].sNum;
-				if( KbPopItem( true, false, &g, Data[n].byIndex ) != enumKBACT_SUCCESS )
+				Short sStageRet = StagePopKitbagItem(stagedMainBag, g, Data[n].byIndex, static_cast<Short>(sItemID));
+				if( sStageRet != enumKBACT_SUCCESS )
 				{
 					//SystemNotice( "ID[%d]%d!" );
 					//SystemNotice( "!" );
 					SystemNotice( RES_STRING(GM_CHARACTER_CPP_00099) );
+					ToLogService("trade", LogLevel::Error, "PackBag staging partial source pop failed: character={}, boat={}, item_id={}, count={}, pos={}, ret={}",
+						GetName(), Boat.GetName(), sItemID, Data[n].sNum, static_cast<int>(Data[n].byIndex), static_cast<int>(sStageRet));
 					return FALSE;
 				}
 				sNum -= Data[n].sNum;
@@ -6395,6 +7491,18 @@ BOOL CCharacter::PackBag( CCharacter& Boat, USHORT sItemID, USHORT sCount, USHOR
 		}
 	}
 
+	m_CKitbag = stagedMainBag;
+	Boat.m_CKitbag = stagedBoatBag;
+	if (!PersistCharacterAssetsTransaction(*this, &Boat, "PackBag"))
+	{
+		m_CKitbag = originalMainBag;
+		Boat.m_CKitbag = originalBoatBag;
+		SynKitbagNew( enumSYN_KITBAG_SYSTEM );
+		Boat.SynKitbagNew( enumSYN_KITBAG_SYSTEM );
+		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00099) );
+		return FALSE;
+	}
+
 	SynKitbagNew( enumSYN_KITBAG_SYSTEM );
 	Boat.SynKitbagNew( enumSYN_KITBAG_SYSTEM );
 	return TRUE;
@@ -6402,32 +7510,19 @@ BOOL CCharacter::PackBag( CCharacter& Boat, USHORT sItemID, USHORT sCount, USHOR
 
 BOOL CCharacter::PackBag( CCharacter& boat, BYTE byType, BYTE byLevel )
 {
-	// 
-	lua_getglobal( g_pLuaState, "PackBagGoods" );
-	if( !lua_isfunction( g_pLuaState, -1 ) )
-	{
-		lua_pop( g_pLuaState, 1 );
-		ToLogService("common", "PackBagGoods" );
-		return FALSE;
-	}
-
-	luabridge::push( g_pLuaState, static_cast<CCharacter*>(this) );
-	luabridge::push( g_pLuaState, &boat );
-	lua_pushnumber( g_pLuaState, byType );
-	lua_pushnumber( g_pLuaState, byLevel );
-	int nStatus = lua_pcall( g_pLuaState, 4, 1, 0 );
-	if( nStatus )
+	auto result = g_luaAPI.CallR<int>("PackBagGoods",
+		static_cast<CCharacter*>(this),
+		&boat,
+		static_cast<int>(byType),
+		static_cast<int>(byLevel));
+	if( !result )
 	{
 		//SystemNotice( "[%s][PackBagGoods]!", m_name );
 		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00101), m_name );
-		lua_callalert( g_pLuaState, nStatus );
-		lua_settop(g_pLuaState, 0);
 		return FALSE;
 	}
 
-	DWORD dwResult = (DWORD)lua_tonumber( g_pLuaState, -1 );
-	lua_settop(g_pLuaState, 0);
-	if( dwResult != LUA_TRUE )
+	if( *result != LUA_TRUE )
 	{
 		//SystemNotice( "[%s][PackBagGoods]!", m_name );
 		SystemNotice( RES_STRING(GM_CHARACTER_CPP_00102), m_name );
@@ -6441,10 +7536,13 @@ BOOL CCharacter::BoatPackBag( BYTE byIndex )
 {
 	if( GetPlayer() )
 	{
-        if(GetPlyMainCha()->m_CKitbag.IsPwdLocked())
+		CCharacter* pMainCha = GetPlyMainCha();
+		if (!pMainCha)
+			return FALSE;
+        if(pMainCha->m_CKitbag.IsPwdLocked())
         {
             //GetPlyMainCha()->SystemNotice( "!" );
-			GetPlyMainCha()->SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
+			pMainCha->SystemNotice( RES_STRING(GM_CHARACTER_CPP_00002) );
 			return FALSE;
         }
         
@@ -7033,12 +8131,8 @@ void CCharacter::SetReadBookState(bool bIsReadBook)
 	m_SReadBook.dwLastReadCallTick = 0;
 }
 
-enum { kKitbagLogBufferLen = 8192 };
-extern char	g_kitbag[kKitbagLogBufferLen];
-extern char g_kitbagTmp[kKitbagLogBufferLen];
 void CCharacter::LogAssets(Char chLType)
 {
-	return;
 	//char	*szLTypeStr[] = {"", "", "", "", "", ""};
 	const char	*szLTypeStr[] = {
 		RES_STRING(GM_CHARACTER_CPP_00109), 
@@ -7047,13 +8141,15 @@ void CCharacter::LogAssets(Char chLType)
 		RES_STRING(GM_CHARACTER_CPP_00112),
 		RES_STRING(GM_CHARACTER_CPP_00113),
 		RES_STRING(GM_CHARACTER_CPP_00114)};
+	if (chLType < 0 || static_cast<size_t>(chLType) >= ArraySize(szLTypeStr))
+		return;
 
 	short	sItemNum = m_CKitbag.GetUseGridNum();
-    short   sItemTmpNum = m_pCKitbagTmp->GetUseGridNum();
-	g_kitbag[0] = '\0';
-    g_kitbagTmp[0] = '\0';
-	if (_snprintf_s(g_kitbag, kKitbagLogBufferLen, _TRUNCATE, "%d@", sItemNum) < 0 ||
-		_snprintf_s(g_kitbagTmp, kKitbagLogBufferLen, _TRUNCATE, "%d@", sItemTmpNum) < 0)
+    short   sItemTmpNum = m_pCKitbagTmp ? m_pCKitbagTmp->GetUseGridNum() : 0;
+	char kitbagLog[kKitbagLogBufferLen] = {};
+	char kitbagTmpLog[kKitbagLogBufferLen] = {};
+	if (_snprintf_s(kitbagLog, sizeof(kitbagLog), _TRUNCATE, "%d@", sItemNum) < 0 ||
+		_snprintf_s(kitbagTmpLog, sizeof(kitbagTmpLog), _TRUNCATE, "%d@", sItemTmpNum) < 0)
 	{
 		return;
 	}
@@ -7067,15 +8163,19 @@ void CCharacter::LogAssets(Char chLType)
 		pCItem = GetItemRecordInfo(pGridCont->sID);
 		if (!pCItem)
 			continue;
-		const size_t usedLen = strnlen_s(g_kitbag, kKitbagLogBufferLen);
-		if (usedLen >= kKitbagLogBufferLen ||
-			_snprintf_s(g_kitbag + usedLen, kKitbagLogBufferLen - usedLen, _TRUNCATE, "%s[%d],%d;",
-				pCItem->szName.c_str(), pGridCont->sID, pGridCont->sNum) < 0)
+		const size_t usedLen = strnlen_s(kitbagLog, sizeof(kitbagLog));
+		if (usedLen >= sizeof(kitbagLog))
 		{
 			break;
 		}
+		if (_snprintf_s(kitbagLog + usedLen, sizeof(kitbagLog) - usedLen, _TRUNCATE, "%s[%d],%d;",
+				pCItem->szName.c_str(), pGridCont->sID, pGridCont->sNum) < 0)
+		{
+			kitbagLog[usedLen] = '\0';
+			break;
+		}
 	}
-    for (short i = 0; i < sItemTmpNum; i++)
+    for (short i = 0; m_pCKitbagTmp && i < sItemTmpNum; i++)
 	{
 		pGridCont = m_pCKitbagTmp->GetGridContByNum(i);
 		if (!pGridCont)
@@ -7083,16 +8183,20 @@ void CCharacter::LogAssets(Char chLType)
 		pCItem = GetItemRecordInfo(pGridCont->sID);
 		if (!pCItem)
 			continue;
-		const size_t usedLen = strnlen_s(g_kitbagTmp, kKitbagLogBufferLen);
-		if (usedLen >= kKitbagLogBufferLen ||
-			_snprintf_s(g_kitbagTmp + usedLen, kKitbagLogBufferLen - usedLen, _TRUNCATE, "%s[%d],%d;",
-				pCItem->szName.c_str(), pGridCont->sID, pGridCont->sNum) < 0)
+		const size_t usedLen = strnlen_s(kitbagTmpLog, sizeof(kitbagTmpLog));
+		if (usedLen >= sizeof(kitbagTmpLog))
 		{
 			break;
 		}
+		if (_snprintf_s(kitbagTmpLog + usedLen, sizeof(kitbagTmpLog) - usedLen, _TRUNCATE, "%s[%d],%d;",
+				pCItem->szName.c_str(), pGridCont->sID, pGridCont->sNum) < 0)
+		{
+			kitbagTmpLog[usedLen] = '\0';
+			break;
+		}
 	}
-	//LG("", "%s(%s)%s %u%s, %s.\n", GetLogName(), GetPlyMainCha()->GetLogName(), szLTypeStr[chLType], GetPlyMainCha()->getAttr(ATTR_GD), g_kitbag, g_kitbagTmp);
-	ToLogService("common", "player {}({}), {} operator; coin {}, kitbag {}, Tempkitbag {}.", GetLogName(), GetPlyMainCha()->GetLogName(), szLTypeStr[chLType], GetPlyMainCha()->getAttr(ATTR_GD), static_cast<const char*>(g_kitbag), static_cast<const char*>(g_kitbagTmp));
+	//LG("", "%s(%s)%s %u%s, %s.\n", GetLogName(), GetPlyMainCha()->GetLogName(), szLTypeStr[chLType], GetPlyMainCha()->getAttr(ATTR_GD), kitbagLog, kitbagTmpLog);
+	ToLogService("common", "player {}({}), {} operator; coin {}, kitbag {}, Tempkitbag {}.", GetLogName(), GetPlyMainCha()->GetLogName(), szLTypeStr[chLType], GetPlyMainCha()->getAttr(ATTR_GD), kitbagLog, kitbagTmpLog);
 }
 
 bool CCharacter::SaveAssets(void)
@@ -7112,27 +8216,37 @@ int CCharacter::GetLotteryIssue()
 
 bool CCharacter::IsRangePoint(dbc::Long lPosX, dbc::Long lPosY, dbc::Long lDist)
 {
-	Point	CurPos = GetPlyCtrlCha()->GetPos();
-	__int64	llErr = 100 * 100;
+	if (lDist < 0)
+		return false;
+
+	CCharacter* pCtrlCha = GetPlyCtrlCha();
+	if (!pCtrlCha)
+		return false;
+	Point	CurPos = pCtrlCha->GetPos();
+	__int64	llErr = static_cast<__int64>(100) * 100;
 
 	__int64	llDistX = lPosX - CurPos.x;
 	__int64 llDistY = lPosY - CurPos.y;
 	__int64 llDistXY2 = llDistX * llDistX + llDistY * llDistY;
-	if (llDistXY2 > (lDist * lDist + llErr))
+	const __int64 llDist = static_cast<__int64>(lDist);
+	if (llDistXY2 > (llDist * llDist + llErr))
 		return false;
 
 	return true;
 }
 
-bool CCharacter::IsRangePoint2(dbc::Long lPosX, dbc::Long lPosY, dbc::Long lDist2)
+bool CCharacter::IsRangePoint2(dbc::Long lPosX, dbc::Long lPosY, dbc::Long lDistSq)
 {
-	Point	CurPos = GetPlyCtrlCha()->GetPos();
+	CCharacter* pCtrlCha = GetPlyCtrlCha();
+	if (!pCtrlCha)
+		return false;
+	Point	CurPos = pCtrlCha->GetPos();
 	__int64	llErr = 0;
 
 	__int64	llDistX = lPosX - CurPos.x;
 	__int64 llDistY = lPosY - CurPos.y;
 	__int64 llDistXY2 = llDistX * llDistX + llDistY * llDistY;
-	if (llDistXY2 > (lDist2 + llErr))
+	if (llDistXY2 > (lDistSq + llErr))
 		return false;
 
 	return true;
@@ -7189,25 +8303,21 @@ void CCharacter::InitCheatX()
 
 DWORD CCharacter::GetCheatInterval(int state)
 {
-	#define RAND_IN_NUM(x) (rand() % ((x) + 1))
-	const int MS_IN_ONE_MINUTE = 60 * 1000;
-	const int MS_IN_ONE_SECOND = 1000;
-
 	DWORD ret = 0;
 	
 	switch(state)
 	{
 	case 0://
-		ret = 20 * MS_IN_ONE_SECOND + 100 * RAND_IN_NUM(MS_IN_ONE_SECOND);
+		ret = 20 * kMillisecondsPerSecond + 100 * SecureRandomIntOrMin(0, kMillisecondsPerSecond, "GetCheatInterval.state0");
 		break;
 	case 1://
-		ret = 65 * MS_IN_ONE_SECOND;
+		ret = 65 * kMillisecondsPerSecond;
 		break;
 	case 3://
-		ret = (m_sCheatX.Xn > 3) ? (40 * MS_IN_ONE_MINUTE) : (60 * RAND_IN_NUM(MS_IN_ONE_SECOND) + 10 * m_sCheatX.Xn * MS_IN_ONE_MINUTE);
+		ret = (m_sCheatX.Xn > 3) ? (40 * kMillisecondsPerMinute) : (60 * SecureRandomIntOrMin(0, kMillisecondsPerSecond, "GetCheatInterval.state3") + 10 * m_sCheatX.Xn * kMillisecondsPerMinute);
 		break;
 	default:
-		ret = 20 * MS_IN_ONE_SECOND + 100 * RAND_IN_NUM(MS_IN_ONE_SECOND);
+		ret = 20 * kMillisecondsPerSecond + 100 * SecureRandomIntOrMin(0, kMillisecondsPerSecond, "GetCheatInterval.default");
 		break;
 	}
 	return ret;
@@ -7238,6 +8348,11 @@ void CCharacter::CheatRun(DWORD dwCurTime)
 			else
 			{
 				m_sCheatX.Xtype = 2;
+				if (!g_pGameApp || !g_pGameApp->m_PicSet)
+				{
+					ToLogService("errors", LogLevel::Error, "CheatRun failed: captcha picture set is unavailable");
+					return;
+				}
 				char buf[5];
 				buf[0] = g_pGameApp->m_PicSet->RandGetID();
 				buf[1] = g_pGameApp->m_PicSet->RandGetID();
@@ -7251,6 +8366,11 @@ void CCharacter::CheatRun(DWORD dwCurTime)
 				for(int i = 0; i < 4; i++)
 				{
 					CPicture *pPic = g_pGameApp->m_PicSet->GetPicture(buf[i]);
+					if (!pPic)
+					{
+						ToLogService("errors", LogLevel::Error, "CheatRun failed: captcha picture not found, id={}", buf[i]);
+						return;
+					}
 					net::msg::CheatPicture pic;
 					uInt nSize = pPic->GetSize();
 					for(int j = 0; (uInt)j < nSize; j++)
@@ -7403,7 +8523,7 @@ char* SStateData2String(CCharacter *pCCha, char *szSStateBuf, int nLen, char chS
 		if (lOnTick <= 0)
 			continue;
 
-		lOverTick = (pStateUnit->ulLastTick - pStateUnit->ulStartTick) / 1000;
+		lOverTick = (pStateUnit->ulLastTick - pStateUnit->ulStartTick) / kMillisecondsPerSecond;
 
 		if (lOnTick > lOverTick)
 			lOnTick -= lOverTick;
@@ -7416,10 +8536,14 @@ char* SStateData2String(CCharacter *pCCha, char *szSStateBuf, int nLen, char chS
         }
 
 		const size_t usedLen = strnlen_s(szSStateBuf, nBufCap);
-		if (usedLen >= nBufCap ||
-			_snprintf_s(szSStateBuf + usedLen, nBufCap - usedLen, _TRUNCATE, ";%d,%d,%d",
+		if (usedLen >= nBufCap)
+		{
+			return NULL;
+		}
+		if (_snprintf_s(szSStateBuf + usedLen, nBufCap - usedLen, _TRUNCATE, ";%d,%d,%d",
 				pStateUnit->GetStateID(), pStateUnit->GetStateLv(), lOnTick) < 0)
 		{
+			szSStateBuf[usedLen] = '\0';
 			return NULL;
 		}
 	}
@@ -7428,7 +8552,7 @@ char* SStateData2String(CCharacter *pCCha, char *szSStateBuf, int nLen, char chS
 }
 
 // 
-bool Strin2SStateData(CCharacter *pCCha, std::string &strData)
+bool String2SStateData(CCharacter *pCCha, std::string &strData)
 {
 	if (!pCCha)
 		return false;
@@ -7440,8 +8564,14 @@ bool Strin2SStateData(CCharacter *pCCha, std::string &strData)
 	if (nSegNum < 1)
 		return false;
 
-	Util_ResolveTextLine(strList[0].c_str(), strSubList, 3, ','); // 
-	uChar	uchStateNum = Str2Int(strSubList[0]);
+	if (Util_ResolveTextLine(strList[0].c_str(), strSubList, 3, ',') < 1)
+		return false;
+	int parsedStateNum = 0;
+	if (!TryParseIntToken(strSubList[0], parsedStateNum) || parsedStateNum < 0 || parsedStateNum > SKILL_STATE_MAXID)
+		return false;
+	uChar	uchStateNum = static_cast<uChar>(parsedStateNum);
+	if (nSegNum < static_cast<int>(uchStateNum) + 1)
+		return false;
 	uChar	uchStateID, uchStateLv;
 	Long	lOnTick;
 
@@ -7453,10 +8583,26 @@ bool Strin2SStateData(CCharacter *pCCha, std::string &strData)
 	for (uChar i = 0; i < uchStateNum; i++)
 	{
 		sTCount = 0;
-		Util_ResolveTextLine(strList[i + 1].c_str(), strSubList, csSubNum, ',');
-		uchStateID = Str2Int(strSubList[sTCount++]);
-		uchStateLv = Str2Int(strSubList[sTCount++]);
-		lOnTick = Str2Int(strSubList[sTCount++]);
+		if (Util_ResolveTextLine(strList[i + 1].c_str(), strSubList, csSubNum, ',') < csSubNum)
+			return false;
+		int parsedStateID = 0;
+		int parsedStateLv = 0;
+		int parsedOnTick = 0;
+		if (!TryParseIntToken(strSubList[sTCount++], parsedStateID) ||
+			!TryParseIntToken(strSubList[sTCount++], parsedStateLv) ||
+			!TryParseIntToken(strSubList[sTCount++], parsedOnTick))
+		{
+			return false;
+		}
+		if (parsedStateID < 0 || parsedStateID > SKILL_STATE_MAXID ||
+			parsedStateLv < 0 || parsedStateLv > UCHAR_MAX ||
+			parsedOnTick < 0)
+		{
+			return false;
+		}
+		uchStateID = static_cast<uChar>(parsedStateID);
+		uchStateLv = static_cast<uChar>(parsedStateLv);
+		lOnTick = static_cast<Long>(parsedOnTick);
 		if (uchStateID == 83)
 			//fix Energy Shield
 			//lOnTick = -1;
@@ -7477,10 +8623,17 @@ bool Strin2SStateData(CCharacter *pCCha, std::string &strData)
 
 			}
 		}
+		if (!g_pCSystemCha)
+			return false;
 		pCCha->AddSkillState(0, g_pCSystemCha->GetID(), g_pCSystemCha->GetHandle(), 0, 0, 0, uchStateID, uchStateLv, lOnTick, enumSSTATE_ADD_EQUALORLARGER, false);
 	}
 
 	return true;
+}
+
+bool Strin2SStateData(CCharacter *pCCha, std::string &strData)
+{
+	return String2SStateData(pCCha, strData);
 }
 
 //
@@ -7507,10 +8660,29 @@ bool		Strin2ChaExtendAttr(CCharacter *pCCha, std::string &strAttr)
 	if (!pCCha || strAttr.length() < 19)
 		return false;
 
-	int val[10];
+	int val[10] = {};
+	std::string_view attrView(strAttr);
+	for (int i = 0; i < 10; i++)
+	{
+		const size_t separator = attrView.find(',');
+		std::string_view token;
+		if (i < 9)
+		{
+			if (separator == std::string_view::npos)
+				return false;
+			token = attrView.substr(0, separator);
+			attrView.remove_prefix(separator + 1);
+		}
+		else
+		{
+			if (separator != std::string_view::npos)
+				return false;
+			token = attrView;
+		}
 
-	sscanf(strAttr.c_str(), "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &val[0], &val[1], &val[2], &val[3], &val[4], &val[5], 
-															&val[6], &val[7], &val[8], &val[9]);
+		if (!TryParseIntToken(token, val[i]))
+			return false;
+	}
 
 	for(int i=0;i<10;i++)
 	{
@@ -7521,7 +8693,7 @@ bool		Strin2ChaExtendAttr(CCharacter *pCCha, std::string &strAttr)
 }
 
 void CCharacter::SetIMP(int impVal, bool sync) {
-	chaIMP = impVal < 2000000 ? impVal : 2000000;
+	chaIMP = impVal < kMaxImpValue ? impVal : kMaxImpValue;
 	if (sync) {
 		//  :  IMP
 		auto WtPk = net::msg::serialize(net::msg::McUpdateImpMessage{static_cast<int64_t>(chaIMP)});
@@ -7538,9 +8710,18 @@ void CCharacter::ItemUnlockRequest(const net::msg::CmItemUnlockAskMessage& msg)
 	}
 
 	CPlayer* pCPly = GetPlayer();
+	if (!pCPly)
+	{
+		return;
+	}
+	CCharacter* pPlayerMainCha = pCPly->GetMainCha();
+	if (!pPlayerMainCha)
+	{
+		return;
+	}
 
 	if (pMainCha->m_CKitbag.IsLock() || pMainCha->m_CKitbag.IsPwdLocked() ||
-		pCPly->GetStallData() || pCPly->GetMainCha()->GetTradeData()) {
+		pCPly->GetStallData() || pPlayerMainCha->GetTradeData()) {
 		SystemNotice("Bag is currently locked.");
 		return;
 	}
@@ -7554,9 +8735,19 @@ void CCharacter::ItemUnlockRequest(const net::msg::CmItemUnlockAskMessage& msg)
 
 
 	CPlayer* pCply = pMainCha->GetPlayer();
-	cChar* database_password = pCply->GetPassword();
+	if (!pCply)
+	{
+		return;
+	}
+	const char* database_password = pCply->GetPassword();
+	if (!database_password)
+	{
+		auto wpk = net::msg::serialize(net::msg::McItemUnlockAsrMessage{2});
+		pMainCha->ReflectINFof(pMainCha, wpk);
+		return;
+	}
 	const auto empty_password = database_password[0] == '\0';
-	if (empty_password || strcmp(input_password.c_str(), database_password))
+	if (empty_password || !ConstantTimeEquals(input_password, database_password))
 	{
 		auto wpk = net::msg::serialize(net::msg::McItemUnlockAsrMessage{2});
 		pMainCha->PopupNotice(RES_STRING(GM_CHARACTERPRL_CPP_00010));
@@ -7619,7 +8810,8 @@ float CCharacter::GetDropRate() {
 	}
 	
 	SItemGrid* fairy = GetEquipItem(enumEQUIP_FAIRY);
-	if (fairy && GetItemRecordInfo(fairy->sID)->sType == enumItemTypePet && (m_CSkillState.HasState(173) || m_CSkillState.HasState(174))) {
+	CItemRecord* fairyRecord = fairy ? GetItemRecordInfo(fairy->sID) : NULL;
+	if (fairy && fairyRecord && fairyRecord->sType == enumItemTypePet && (m_CSkillState.HasState(173) || m_CSkillState.HasState(174))) {
 		int fairyLv = fairy->GetAttr(ITEMATTR_VAL_STR) 
 		+ fairy->GetAttr(ITEMATTR_VAL_CON) 
 		+ fairy->GetAttr(ITEMATTR_VAL_AGI)
@@ -7656,6 +8848,10 @@ float CCharacter::GetExpRate() {
 
 	// Lambda definitions
 	auto GetDistance = [&](CCharacter* p1, CCharacter* p2) -> long {
+		if (!p1 || !p2) {
+			return kPartyExpOutOfRange;
+		}
+
 		long x1 = p1->GetShape().centre.x;
 		long y1 = p1->GetShape().centre.y;
 		long x2 = p2->GetShape().centre.x;
@@ -7707,15 +8903,25 @@ float CCharacter::GetExpRate() {
 		for (int i = 0; i < partyCnt; i++) {
 			CPlayer* pMember1 = g_pGameApp->GetPlayerByDBID(cPly->GetTeamMemberDBID(i));
 			if (!pMember1) continue;
+			CCharacter* pMemberCha1 = pMember1->GetCtrlCha();
+			if (!pMemberCha1) {
+				NoticeTooFar();
+				continue;
+			}
 			for (int k = 0; k < partyCnt; k++) {
 				// Main cha is not included as TeamMember, so check if he's near another members individually here
-				if (GetDistance(pMember1->GetCtrlCha(), this) > 4000) {
+				if (GetDistance(pMemberCha1, this) > kPartyExpShareRange) {
 					NoticeTooFar();
 				}
 				if (i == k) continue;
 				CPlayer* pMember2 = g_pGameApp->GetPlayerByDBID(cPly->GetTeamMemberDBID(k));
 				if (!pMember2) continue;
-				if (GetDistance(pMember1->GetCtrlCha(), pMember2->GetCtrlCha()) > 4000) {
+				CCharacter* pMemberCha2 = pMember2->GetCtrlCha();
+				if (!pMemberCha2) {
+					NoticeTooFar();
+					continue;
+				}
+				if (GetDistance(pMemberCha1, pMemberCha2) > kPartyExpShareRange) {
 					NoticeTooFar();
 				}
 			}
@@ -7724,7 +8930,8 @@ float CCharacter::GetExpRate() {
 	}
 
 	SItemGrid* fairy = GetEquipItem(enumEQUIP_FAIRY);
-	if (fairy && GetItemRecordInfo(fairy->sID)->sType == enumItemTypePet && (m_CSkillState.HasState(173) || m_CSkillState.HasState(174))) {
+	CItemRecord* fairyRecord = fairy ? GetItemRecordInfo(fairy->sID) : NULL;
+	if (fairy && fairyRecord && fairyRecord->sType == enumItemTypePet && (m_CSkillState.HasState(173) || m_CSkillState.HasState(174))) {
 		int fairyLv = fairy->GetAttr(ITEMATTR_VAL_STR) 
 		+ fairy->GetAttr(ITEMATTR_VAL_CON) 
 		+ fairy->GetAttr(ITEMATTR_VAL_AGI) 
@@ -7753,7 +8960,8 @@ float CCharacter::GetExpRate() {
 			CPlayer* pMember = g_pGameApp->GetPlayerByDBID(cPly->GetTeamMemberDBID(i));
 			// Check if this player is too far from any other party member. If he isn't, then we should not decrease shareCnt.
 			// If he is, then decrease shareCnt, because the other player is already excluded from receiving EXP (this is done is lua side, CheckExpShare)
-			if (pMember && GetDistance(pMember->GetMainCha(), this) > 4000) {
+			CCharacter* pMemberCha = pMember ? pMember->GetMainCha() : NULL;
+			if (!pMemberCha || GetDistance(pMemberCha, this) > kPartyExpShareRange) {
 				shareCnt--;
 			}
 		}
@@ -7768,4 +8976,5 @@ float CCharacter::GetExpRate() {
 	case 3: return ampBonus * fairyBonus * globalRate * 0.80;
 	case 4: return ampBonus * fairyBonus * globalRate * 0.75;
 	}
+	return ampBonus * fairyBonus * globalRate * 0.75;
 }

@@ -21,6 +21,19 @@ CAuctionItem::~CAuctionItem()
 
 BOOL CAuctionItem::BidUp(CCharacter *pCha, uInt price)
 {
+	if(!pCha)
+	{
+		ToLogService("trade", LogLevel::Error, "auction bid rejected: null character, item_id {}", GetItemID());
+		return false;
+	}
+
+	CPlayer* pPlayer = pCha->GetPlayer();
+	if(!pPlayer)
+	{
+		ToLogService("trade", LogLevel::Error, "auction bid rejected: character {} has no player, item_id {}", pCha->GetName(), GetItemID());
+		return false;
+	}
+
 	if(pCha->m_CKitbag.IsPwdLocked())
 	{
 		//pCha->SystemNotice(",!");
@@ -37,20 +50,27 @@ BOOL CAuctionItem::BidUp(CCharacter *pCha, uInt price)
 
 	if(GetCurPrice() == 0)
 	{
-		if(!pCha->HasMoney(GetBasePrice()))
+		const uInt bidPrice = GetBasePrice();
+		if(!pCha->HasMoney(bidPrice))
 		{
 			//pCha->SystemNotice("!");
 			pCha->SystemNotice(RES_STRING(GM_AUCTIONITEM_CPP_00003));
 			return false;
 		}
 
-		SetCurPrice(GetBasePrice());
-		SetCurChaID(pCha->GetPlayer()->GetDBChaId());
-		SetCurChaName(pCha->GetName());
 		//if(pCha->TakeMoney("", GetCurPrice()))
-		if(pCha->TakeMoney(RES_STRING(GM_AUCTIONITEM_CPP_00004), GetCurPrice()))
+		if(!pCha->TakeMoney(RES_STRING(GM_AUCTIONITEM_CPP_00004), bidPrice))
+		{
+			pCha->SystemNotice(RES_STRING(GM_AUCTIONITEM_CPP_00003));
+			ToLogService("trade", LogLevel::Error, "auction bid money take failed: character {}, item_id {}, price {}", pCha->GetName(), GetItemID(), bidPrice);
+			return false;
+		}
+
+		SetCurPrice(bidPrice);
+		SetCurChaID(pPlayer->GetDBChaId());
+		SetCurChaName(pCha->GetName());
 		//LG("Auction", " %s  %ld !\n", GetCurChaName().c_str(),GetCurPrice());
-		ToLogService("trade", "character {} bid {} success!", GetCurChaName().c_str(),GetCurPrice());
+		ToLogService("trade", "character {} bid {} success!", GetCurChaName().c_str(), GetCurPrice());
 		return true;
 	}
 
@@ -72,13 +92,19 @@ BOOL CAuctionItem::BidUp(CCharacter *pCha, uInt price)
 	uInt nPrePrice = GetCurPrice();
 	string strPreChaName = GetCurChaName();
 
-	SetCurPrice(price);
-	SetCurChaID(pCha->GetPlayer()->GetDBChaId());
-	SetCurChaName(pCha->GetName());
 	//if(pCha->TakeMoney("", GetCurPrice()))
-	if(pCha->TakeMoney( RES_STRING(GM_AUCTIONITEM_CPP_00004), GetCurPrice()))
-		//LG("Auction", " %s  %ld !\n", GetCurChaName().c_str(),GetCurPrice());
-		ToLogService("trade", "character {} bid {} success!", GetCurChaName().c_str(),GetCurPrice());
+	if(!pCha->TakeMoney(RES_STRING(GM_AUCTIONITEM_CPP_00004), price))
+	{
+		pCha->SystemNotice(RES_STRING(GM_AUCTIONITEM_CPP_00003));
+		ToLogService("trade", LogLevel::Error, "auction outbid money take failed: character {}, item_id {}, price {}", pCha->GetName(), GetItemID(), price);
+		return false;
+	}
+
+	SetCurPrice(price);
+	SetCurChaID(pPlayer->GetDBChaId());
+	SetCurChaName(pCha->GetName());
+	//LG("Auction", " %s  %ld !\n", GetCurChaName().c_str(),GetCurPrice());
+	ToLogService("trade", "character {} bid {} success!", GetCurChaName().c_str(), GetCurPrice());
 
 	//
 	BOOL bOnline = false;

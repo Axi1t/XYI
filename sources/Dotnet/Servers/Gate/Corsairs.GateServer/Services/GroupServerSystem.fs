@@ -201,6 +201,13 @@ type GroupServerSystem
         | Some player when player.IsPlaying && player.GpAddr = gpAddr -> Some player
         | _ -> None
 
+    member private _.GroupSourceId =
+        if isNull _channel then
+            0L
+        else
+            let (ChannelId_ rawId) = _channel.Id
+            int64 rawId
+
     // ══════════════════════════════════════════════════════════
     //  OnServeCall — входящие RPC от GroupServer
     // ══════════════════════════════════════════════════════════
@@ -360,7 +367,7 @@ type GroupServerSystem
 
     /// Диапазон CMD_PM_BASE (4500..4999): пересылка на GameServer(s) по trailer.
     /// Trailer: [body][playerId₁][gpAddr₁]...[playerIdₙ][gpAddrₙ][aimnum(2b)]
-    member private _.ForwardPM(packet: IRPacket) =
+    member private this.ForwardPM(packet: IRPacket) =
         let aimnum = int (packet.ReverseReadInt64())
 
         if aimnum = 0 then
@@ -396,6 +403,11 @@ type GroupServerSystem
                     match player.GmAddr with
                     | Some(GameServerPlayerId_ gmAddr) -> w.WriteInt64(int64 gmAddr)
                     | None -> w.WriteInt64(0L)
+
+                    InterServerAuthTrailer.append
+                        Commands.INTERSERVER_SOURCE_GROUPSERVER
+                        this.GroupSourceId
+                        w
 
                     player.Game.SendPacket(w)
                 | _ -> ()
@@ -450,4 +462,3 @@ type GroupServerSystem
     interface IDisposable with
         member _.Dispose() =
             (system :> IDisposable).Dispose()
-

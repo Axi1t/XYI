@@ -72,7 +72,7 @@ public class GameDbContext : DbContext
         // ═══════════════════════════════════════════════════════
         b.Entity<Character>(e =>
         {
-            e.ToTable("character");
+            e.ToTable("character", tb => tb.HasTrigger("TR_I_Character"));
             e.HasKey(c => c.Id);
             e.Property(c => c.Id).HasColumnName("atorID").ValueGeneratedOnAdd();
             e.Property(c => c.AccountId).HasColumnName("ato_id");
@@ -395,7 +395,7 @@ public class GameDbContext : DbContext
 
     /// <summary>Существует ли персонаж с данным именем.</summary>
     public bool CharacterNameExists(string name)
-        => Characters.Any(c => c.Name == name);
+        => Characters.IgnoreQueryFilters().Any(c => c.Name == name);
 
     /// <summary>Участники гильдии (все персонажи с данным GuildId).</summary>
     public Character[] GetGuildMembers(int guildId)

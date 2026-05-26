@@ -15,6 +15,8 @@
 #include "Weather.h"
 #include "GameApp.h"
 #include "MapRes.h"
+#include <cstddef>
+#include <vector>
 
 #define defRANGE_MGRUNIU_NUM	10000
 
@@ -62,6 +64,31 @@ public:
 	SubMap();
 	virtual ~SubMap();
 
+	struct EntitySnapshotEntry
+	{
+		Entity* pEntity;
+		dbc::uLong ulID;
+		dbc::Long lHandle;
+	};
+
+	struct RangeSearchContext
+	{
+		std::vector<EntitySnapshotEntry> characters;
+		std::vector<Point> stateCells;
+		std::size_t index{};
+		dbc::Long centerCellX{};
+		dbc::Long centerCellY{};
+
+		void Clear()
+		{
+			characters.clear();
+			stateCells.clear();
+			index = 0;
+			centerCellX = 0;
+			centerCellY = 0;
+		}
+	};
+
 	bool	Init(CMapRes *pCMapRes, dbc::Short sCopyNO = 0);
 	bool	IsRun(void) {return m_bIsRun;}
 
@@ -84,6 +111,13 @@ public:
 	void GoOut(Entity *ent);
 	void MoveTo(Entity *pCEnt, const Point &STar);
 	void RefreshEyeshot(Entity *pCEnt, bool bEyeshot, bool bHide, bool bShow);
+	void SnapshotEntitiesInEyeshot(const Rect& rect, bool bIncludeCha, bool bIncludeItem, std::vector<EntitySnapshotEntry>& out);
+	void SnapshotAllEntities(std::vector<EntitySnapshotEntry>& out);
+	void SnapshotActiveCharacters(std::vector<EntitySnapshotEntry>& out);
+	void SnapshotActiveEyeshotCells(std::vector<Point>& out);
+	void RunActiveCharacters(dbc::uLong ulCurTick, CCharacter*& pCLongTimeCha, DWORD& dwLongTime);
+	void RunActiveStateCells(dbc::uLong ulCurTick);
+	dbc::Long GetActiveEyeshotCellNum(void) { return m_CEyeshotCellL.GetActiveNum(); }
 
 	bool IsValidPos(dbc::Long lPosX, dbc::Long lPosY)
 	{
@@ -93,17 +127,30 @@ public:
 			return false;
 		return true;
 	}
+	bool GetTerrainCellFromWorld(dbc::Long lPosX, dbc::Long lPosY, dbc::Long& lUnitX, dbc::Long& lUnitY)
+	{
+		if (lPosX < 0 || lPosY < 0)
+			return false;
+		dbc::Short	sUnitWidth, sUnitHeight;
+		if (!GetTerrainCellSize(&sUnitWidth, &sUnitHeight) || sUnitWidth <= 0 || sUnitHeight <= 0)
+			return false;
+		lUnitX = lPosX / sUnitWidth;
+		lUnitY = lPosY / sUnitHeight;
+		return true;
+	}
+
+	bool TryGetAreaAttr(dbc::Long lPosX, dbc::Long lPosY, dbc::uShort& usAreaAttr)
+	{
+		dbc::Long lUnitX, lUnitY;
+		if (!GetTerrainCellFromWorld(lPosX, lPosY, lUnitX, lUnitY))
+			return false;
+		return GetTerrainCellAttr(lUnitX, lUnitY, usAreaAttr);
+	}
+
 	dbc::uShort	GetAreaAttr(dbc::Long lPosX, dbc::Long lPosY)
 	{
-		dbc::Short	sUnitWidth, sUnitHeight;
-		dbc::Short	sUnitX, sUnitY;
-		dbc::uShort	usAreaAttr;
-
-		m_pCMapRes->m_CTerrain.GetUnitSize(&sUnitWidth, &sUnitHeight);
-		sUnitX = Short(lPosX / sUnitWidth);
-		sUnitY = Short(lPosY / sUnitHeight);
-		m_pCMapRes->m_CTerrain.GetUnitAttr(sUnitX, sUnitY, usAreaAttr);
-
+		dbc::uShort	usAreaAttr = 0;
+		TryGetAreaAttr(lPosX, lPosY, usAreaAttr);
 		return usAreaAttr;
 	}
 	dbc::uShort	GetAreaAttr(const Point &Pos)
@@ -116,9 +163,13 @@ public:
 	// 
 	void		BeginSearchInRange(dbc::Long *plRangeBParam, dbc::Long *plRangeEParam, bool bIncludeHideEnti = false);
 	CCharacter*	GetNextCharacterInRange(void);
+	void		BeginSearchInRange(RangeSearchContext& context, dbc::Long *plRangeBParam, dbc::Long *plRangeEParam, bool bIncludeHideEnti = false);
+	CCharacter*	GetNextCharacterInRange(RangeSearchContext& context);
 
 	// 
 	bool		RangeAddState(dbc::uChar uchFightID, dbc::uLong ulSrcWorldID, dbc::Long lSrcHandle,
+				dbc::Char chObjType, dbc::Char chObjHabitat, dbc::Char chEffType, dbc::Short *sStateParam);
+	bool		RangeAddState(const RangeSearchContext& context, dbc::uChar uchFightID, dbc::uLong ulSrcWorldID, dbc::Long lSrcHandle,
 				dbc::Char chObjType, dbc::Char chObjHabitat, dbc::Char chEffType, dbc::Short *sStateParam);
 	bool		RangeAddState(Rect *pSRange, dbc::uChar uchFightID, dbc::uLong ulSrcWorldID, dbc::Long lSrcHandle,
 				dbc::Char chObjType, dbc::Char chObjHabitat, dbc::Char chEffType, dbc::Short *sStateParam);
@@ -165,9 +216,9 @@ public:
 	dbc::Short	GetStateCellCol(void) const {return m_pCMapRes->m_sStateCellCol;}
 	dbc::Short	GetBlockCellWidth(void) const {return m_pCMapRes->m_csBlockUnitWidth;}
 	dbc::Short	GetBlockCellHeight(void) const {return m_pCMapRes->m_csBlockUnitHeight;}
-	bool		GetTerrainCellSize(dbc::Short *psWidth, dbc::Short *psHeight) {return m_pCMapRes->m_CTerrain.GetUnitSize(psWidth, psHeight);}
-	bool		GetTerrainCellAttr(dbc::Short sUnitX, dbc::Short sUnitY, dbc::uShort &usAttribute) {return m_pCMapRes->m_CTerrain.GetUnitAttr(sUnitX, sUnitY, usAttribute);}
-	bool		GetTerrainCellIsland(dbc::Short sUnitX, dbc::Short sUnitY, dbc::uChar &uchIsland) {return m_pCMapRes->m_CTerrain.GetUnitIsland(sUnitX, sUnitY, uchIsland);}
+	bool		GetTerrainCellSize(dbc::Short *psWidth, dbc::Short *psHeight) {return m_pCMapRes && psWidth && psHeight && m_pCMapRes->m_CTerrain.GetUnitSize(psWidth, psHeight);}
+	bool		GetTerrainCellAttr(dbc::Long lUnitX, dbc::Long lUnitY, dbc::uShort &usAttribute) {return m_pCMapRes && m_pCMapRes->m_CTerrain.GetUnitAttr(lUnitX, lUnitY, usAttribute);}
+	bool		GetTerrainCellIsland(dbc::Long lUnitX, dbc::Long lUnitY, dbc::uChar &uchIsland) {return m_pCMapRes && m_pCMapRes->m_CTerrain.GetUnitIsland(lUnitX, lUnitY, uchIsland);}
 	BYTE		IsBlock(dbc::Long lCellX, dbc::Long lCellY) {return m_pCMapRes->m_CBlock.IsBlock(lCellX, lCellY);}
 	const Rect&	GetRange(void) const {return m_pCMapRes->GetRange();}
 	BYTE		GetMapID() {return m_pCMapRes->GetMapID();}
@@ -228,14 +279,28 @@ public:
 	}//2006.10.12wsj
 
 	dbc::Long	CountEyeshotPlyActiveNum(dbc::Long lCellX, dbc::Long lCellY);
+	bool	IsValidEyeshotCell(dbc::Long x, dbc::Long y) const
+	{
+		return m_pCEyeshotCell && x >= 0 && y >= 0 && x < GetEyeshotCellCol() && y < GetEyeshotCellLin();
+	}
+	bool	IsValidStateCellIndex(dbc::Long x, dbc::Long y) const
+	{
+		return m_pCStateCell && x >= 0 && y >= 0 && x < GetStateCellCol() && y < GetStateCellLin();
+	}
 	void	ActiveEyeshotCell(dbc::Long lCellX, dbc::Long lCellY)
 	{
+		if (!IsValidEyeshotCell(lCellX, lCellY))
+			return;
 		if (m_pCEyeshotCell[lCellY][lCellX].m_lActNum == 0)
 			m_CEyeshotCellL.Add(&m_pCEyeshotCell[lCellY][lCellX]);
 		m_pCEyeshotCell[lCellY][lCellX].m_lActNum++;
 	}
 	void	InactiveEyeshotCell(dbc::Long lCellX, dbc::Long lCellY)
 	{
+		if (!IsValidEyeshotCell(lCellX, lCellY))
+			return;
+		if (m_pCEyeshotCell[lCellY][lCellX].m_lActNum <= 0)
+			return;
 		m_pCEyeshotCell[lCellY][lCellX].m_lActNum--;
 		if (m_pCEyeshotCell[lCellY][lCellX].m_lActNum == 0)
 		{
@@ -251,32 +316,49 @@ public:
 	}
 	bool	IsValidStateCell(dbc::Long x, dbc::Long y)
 	{
+		if (!IsValidStateCellIndex(x, y))
+			return false;
 		if (m_pCStateCell[y][x])
 			return true;
 		return false;
 	}
 	CChaListNode*	StateCellAddCha(dbc::Long lCellX, dbc::Long lCellY, CCharacter *pCCha, bool bIn)
 	{
+		if (!pCCha || !IsValidStateCellIndex(lCellX, lCellY))
+			return 0;
 		CheckStateCell(lCellX, lCellY);
+		if (!m_pCStateCell[lCellY][lCellX])
+			return 0;
 		return m_pCStateCell[lCellY][lCellX]->AddCharacter(pCCha, bIn);
 	}
 
 	void	StateCellDelCha(dbc::Long lCellX, dbc::Long lCellY, CChaListNode *pCChaNode)
 	{
+		if (!pCChaNode || !IsValidStateCellIndex(lCellX, lCellY) || !m_pCStateCell[lCellY][lCellX])
+			return;
 		m_pCStateCell[lCellY][lCellX]->DelCharacter(pCChaNode);
 		ReleaseStateCell(lCellX, lCellY);
 	}
 
 	void	ActiveStateCell(dbc::Long lCellX, dbc::Long lCellY)
 	{
+		if (!IsValidStateCellIndex(lCellX, lCellY) || !m_pCStateCell[lCellY][lCellX])
+			return;
 		if (m_pCStateCell[lCellY][lCellX]->m_lActNum == 0)
 			m_CStateCellL.Add(m_pCStateCell[lCellY][lCellX]);
 		m_pCStateCell[lCellY][lCellX]->m_lActNum++;
+		if (!m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell)
+			return;
 		ActiveEyeshotCell(m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell->m_sPosX, m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell->m_sPosY);
 	}
 	void	InactiveStateCell(dbc::Long lCellX, dbc::Long lCellY)
 	{
-		InactiveEyeshotCell(m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell->m_sPosX, m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell->m_sPosY);
+		if (!IsValidStateCellIndex(lCellX, lCellY) || !m_pCStateCell[lCellY][lCellX])
+			return;
+		if (m_pCStateCell[lCellY][lCellX]->m_lActNum <= 0)
+			return;
+		if (m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell)
+			InactiveEyeshotCell(m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell->m_sPosX, m_pCStateCell[lCellY][lCellX]->m_pCEyeshotCell->m_sPosY);
 		m_pCStateCell[lCellY][lCellX]->m_lActNum--;
 		if (m_pCStateCell[lCellY][lCellX]->m_lActNum == 0)
 		{
@@ -288,12 +370,16 @@ public:
 	bool	AddCellState(dbc::uChar uchFightID, dbc::uLong ulSrcWorldID, dbc::Long lSrcHandle, dbc::Char chObjType, dbc::Char chObjHabitat, dbc::Char chEffType,
 		dbc::Long lCellX, dbc::Long lCellY, dbc::uChar uchStateID, dbc::uChar uchStateLv, dbc::uLong ulStartTick, dbc::Long lOnTick, dbc::Char chType, dbc::Char chWithCenter)
 	{
+		if (!IsValidStateCellIndex(lCellX, lCellY))
+			return false;
 		bool	bValid = true;
 		if (!m_pCStateCell[lCellY][lCellX])
 		{
 			bValid = false;
 			CheckStateCell(lCellX, lCellY);
 		}
+		if (!m_pCStateCell[lCellY][lCellX])
+			return false;
 		bool bHasState = m_pCStateCell[lCellY][lCellX]->HasState(uchStateID);
 		bool bAddSuc = m_pCStateCell[lCellY][lCellX]->AddState(uchFightID, ulSrcWorldID, lSrcHandle, chObjType, chObjHabitat, chEffType, uchStateID, uchStateLv, ulStartTick, lOnTick, chType, chWithCenter);
 		if (!bValid && !bAddSuc)
@@ -305,6 +391,8 @@ public:
 	}
 	void	ReleaseStateCell(dbc::Long x, dbc::Long y)
 	{
+		if (!IsValidStateCellIndex(x, y))
+			return;
 		if (m_pCStateCell[y][x] && m_pCStateCell[y][x]->GetChaNum() == 0 && m_pCStateCell[y][x]->GetStateNum() == 0)
 		{
 			m_pCStateCell[y][x]->Free();
@@ -325,34 +413,38 @@ public:
 private:
 	CMapRes	*m_pCMapRes;
 	CTimer	m_timeSpecialRun;
+	dbc::Long	m_lAllocEyeshotCellLin;
+	dbc::Long	m_lAllocEyeshotCellCol;
+	dbc::Long	m_lAllocStateCellLin;
+	dbc::Long	m_lAllocStateCellCol;
+
+	void	FreeCellStorage();
 
 	void	CheckStateCell(dbc::Long x, dbc::Long y)
 	{
+		if (!IsValidStateCellIndex(x, y))
+			return;
 		if (!m_pCStateCell[y][x])
 		{
 			m_pCStateCell[y][x] = g_pGameApp->m_MapStateCellHeap.Get();
+			if (!m_pCStateCell[y][x])
+				return;
 			m_pCStateCell[y][x]->m_sPosX = (Short)x;
 			m_pCStateCell[y][x]->m_sPosY = (Short)y;
-			m_pCStateCell[y][x]->m_pCEyeshotCell = &m_pCEyeshotCell[y * GetStateCellWidth() / GetEyeshotCellWidth()][x * GetStateCellWidth() / GetEyeshotCellHeight()];
+			if (GetEyeshotCellWidth() <= 0 || GetEyeshotCellHeight() <= 0)
+				return;
+			dbc::Long lEyeX = (dbc::Long)(static_cast<long long>(x) * GetStateCellWidth() / GetEyeshotCellWidth());
+			dbc::Long lEyeY = (dbc::Long)(static_cast<long long>(y) * GetStateCellHeight() / GetEyeshotCellHeight());
+			if (lEyeX < 0) lEyeX = 0;
+			if (lEyeY < 0) lEyeY = 0;
+			if (lEyeX >= GetEyeshotCellCol()) lEyeX = GetEyeshotCellCol() - 1;
+			if (lEyeY >= GetEyeshotCellLin()) lEyeY = GetEyeshotCellLin() - 1;
+			if (IsValidEyeshotCell(lEyeX, lEyeY))
+				m_pCStateCell[y][x]->m_pCEyeshotCell = &m_pCEyeshotCell[lEyeY][lEyeX];
 		}
 	}
 
-	// 
-	struct
-	{
-		bool				m_bIncludeHideEnti;							// 
-		dbc::Short			m_sRangeMgrUnitNum;							// 
-		dbc::Long			m_lRangeMgrUnit[defRANGE_MGRUNIU_NUM][2];	// x,y
-		dbc::Long			m_lRangeCentUnit[2];						// ;
-		dbc::Short			m_sRangeCurMgrUnit;							// 
-		CChaListNode*		m_pRangeCurEntiNode;						// 
-		CRangeBase			*m_pCBaseRange;
-
-		CRangeStick		m_CStickRange;
-		CRangeFan		m_CFanRange;
-		CRangeSquare	m_CSquareCRange;
-		CRangeCircle	m_CCircleRange;
-	};
+	RangeSearchContext m_defaultRangeSearchContext;
 
 	dbc::Short	m_sCopyNO;
 	CTimer		m_timeScriptRun;

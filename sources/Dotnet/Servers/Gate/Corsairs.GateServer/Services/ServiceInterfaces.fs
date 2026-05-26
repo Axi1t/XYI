@@ -52,6 +52,15 @@ type GameServerIO(socket, ioHandler) =
         with get () = match _state with Online_ o -> o.PlayerCount | _ -> 0
         and set v = match _state with Online_ o -> o.PlayerCount <- v | _ -> ()
 
+/// Служебный trailer, которым GateServer помечает источник пересылки в GameServer.
+[<RequireQualifiedAccess>]
+module InterServerAuthTrailer =
+
+    let append (sourceRole: int64) (sourceId: int64) (packet: WPacket) =
+        packet.WriteInt64(sourceId)
+        packet.WriteInt64(sourceRole)
+        packet.WriteInt64(Commands.INTERSERVER_AUTH_MAGIC)
+
 // ══════════════════════════════════════════════════════════
 //  Player — типы и IO
 // ══════════════════════════════════════════════════════════
@@ -300,3 +309,6 @@ type IGameServerSystem =
     abstract FindByMap: map: MapName -> GameServerIO option
     /// Переслать пакет на все зарегистрированные GameServer.
     abstract BroadcastAll: packet: IRPacket -> unit
+    /// Синхронный вызов к GameServer через SESS-echo ответ.
+    /// Callback получает Some(response) при успехе, None при timeout/ошибке сети.
+    abstract SyncCall: channel: ChannelIO * packet: WPacket * callback: (IRPacket option -> unit) -> unit

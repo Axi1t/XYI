@@ -51,6 +51,7 @@ class CKitbag
 {
 public:
 	CKitbag();
+	CKitbag(const CKitbag& bag);
 
 	struct SItemUnit
 	{
@@ -118,7 +119,7 @@ public:
 	void		SetVer(short sVers);
 	short		GetVer(void);
 
-	CKitbag&	operator = ( CKitbag& bag );
+	CKitbag&	operator = ( const CKitbag& bag );
 
 protected:
 	bool		CheckValid(void); // for test
@@ -161,7 +162,6 @@ bool String2SItemGrid(	SItemGrid*	pGridCont,	long&	lnCheckSum,	const	std::string
 //	2008-7-28	yangyinyu	add	end!
 
 #endif // KITBAG_H
-
 
 
 

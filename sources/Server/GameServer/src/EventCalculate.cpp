@@ -4,6 +4,34 @@
 #include "HarmRec.h"
 #include "Player.h"
 #include "lua_gamectrl.h"
+#include "LuaAPI.h"
+#include "LevelRecordStore.h"
+
+static void AssignExpCppFallback(CCharacter* pReceiver, CCharacter* pDead, CCharacter* pAtk)
+{
+	if (!pReceiver || !pDead || !pAtk)
+		return;
+
+	CFightAble* pFight = static_cast<CFightAble*>(pReceiver);
+	if (!pFight->GetPlayer())
+		return;
+
+	long monsterLevel = pDead->m_CChaAttr.GetAttr(ATTR_LV);
+	if (monsterLevel <= 0)
+		monsterLevel = 1;
+
+	float expRate = pAtk->GetExpRate();
+	if (expRate <= 0.0f)
+		expRate = 1.0f;
+
+	long baseExp = monsterLevel * 20;
+	long finalExp = static_cast<long>(baseExp * expRate);
+
+	if (finalExp <= 0)
+		finalExp = 1;
+
+	pFight->AddExpAndNotic(finalExp, enumATTRSYN_ATTACK);
+}
 
 
 
@@ -13,6 +41,12 @@
 //-------------------------------------
 void CEventHandler::Event_ChaDie(CCharacter *pDead, CCharacter *pAtk)
 {
+	ToLogService("common", LogLevel::Debug, "Event_ChaDie called: dead={}, atk={}", pDead ? pDead->GetName() : "null", pAtk ? pAtk->GetName() : "null");
+	if (!pDead || !pAtk)
+	{
+		ToLogService("common", LogLevel::Warning, "Event_ChaDie: null character");
+		return;
+	}
 	BOOL bTeam  = FALSE;
 	
 	// , 
@@ -29,32 +63,19 @@ void CEventHandler::Event_ChaDie(CCharacter *pDead, CCharacter *pAtk)
 	{
 		MPTimer t;
 		t.Begin();
-		// 
-		extern lua_State *g_pLuaState;
-		lua_getglobal(g_pLuaState, "GetExp_New");
-		if( !lua_isfunction( g_pLuaState, -1 ) )
+		bool luaSuccess = g_luaAPI.Call("GetExp_New", static_cast<CCharacter*>(pDead), static_cast<CCharacter*>(pAtk));
+
+		if (!luaSuccess)
 		{
-			lua_pop( g_pLuaState, 1 );
-			ToLogService("common", "GetExp_New" );
-			return;
+			ToLogService("common", LogLevel::Warning, "GetExp_New failed, using C++ fallback");
+			AssignExpCppFallback(pAtk, pDead, pAtk);
 		}
 
-		luabridge::push(g_pLuaState, static_cast<CCharacter*>(pDead));
-		luabridge::push(g_pLuaState, static_cast<CCharacter*>(pAtk));
-		int r = lua_pcall(g_pLuaState, 2, 0, 0);
-		if(r!=0) //
-		{
-			//LG("lua_err", "GetExp_New, ()[%s], [%s]!\n", pAtk->GetName(), pDead->GetName());
-			ToLogService("lua", LogLevel::Error, "GetExp_New transact error, attacker(bugbear)[{}], people was bring down[{}]!", pAtk->GetName(), pDead->GetName());
-			lua_callalert(g_pLuaState, r); 	
-		}
-		lua_settop(g_pLuaState, 0);
 		pDead->ItemCount(pAtk); // 
 
 		DWORD dwEndTime = t.End();
 		if(dwEndTime > 10)
 		{
-			//LG("script_time", ", ! time = %d\n", dwEndTime);
 			ToLogService("lua", LogLevel::Trace, "when player dead transfer experience assign script,account time too long! time = {}", dwEndTime);
 		}
 		return; // , 
@@ -123,28 +144,23 @@ void CEventHandler::Event_ChaDie(CCharacter *pDead, CCharacter *pAtk)
 	MPTimer t;
 	t.Begin();
 	
-	// 
-	extern lua_State *g_pLuaState;
-	lua_getglobal(g_pLuaState, "GetExp_New");
-	if( !lua_isfunction( g_pLuaState, -1 ) )
-	{
-		lua_pop( g_pLuaState, 1 );
-		ToLogService("common", "GetExp_New" );
-		return;
-	}
-
+	bool luaSuccess = false;
 	MPTimer tLua; tLua.Begin();
-	luabridge::push(g_pLuaState, static_cast<CCharacter*>(pDead));
-	luabridge::push(g_pLuaState, static_cast<CCharacter*>(pAtk));
-	int r = lua_pcall(g_pLuaState, 2, 0, 0);
-	if(r!=0) // 
-	{
-		//LG("lua_err", "GetExp_New, [%s], [%s]!\n", pAtk->GetName(), pDead->GetName());
-		ToLogService("lua", LogLevel::Error, "GetExp_New transact error, attacker[{}], bugbear wsa bring down [{}]!", pAtk->GetName(), pDead->GetName());
-		lua_callalert(g_pLuaState, r); 	
-	}
-	lua_settop(g_pLuaState, 0);
+	luaSuccess = g_luaAPI.Call("GetExp_New", static_cast<CCharacter*>(pDead), static_cast<CCharacter*>(pAtk));
 	tLua.End();
+
+	if (!luaSuccess)
+	{
+		ToLogService("common", LogLevel::Warning, "GetExp_New failed, using C++ fallback for {} valid characters", static_cast<unsigned>(nValidCha));
+		for(int i = 0; i < nValidCha; i++)
+		{
+			CCharacter *pCur = pValidCha[i];
+			if (pCur && pCur->GetPlayer())
+			{
+				AssignExpCppFallback(pCur, pDead, pAtk);
+			}
+		}
+	}
 	
 	// 
 	for(int i =0; i < nValidCha; i++)

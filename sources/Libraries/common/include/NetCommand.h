@@ -36,6 +36,14 @@
 #define CMD_OS_BASE			6500	// M(o)nitor	  -> (S)erver
 #define CMD_SO_BASE			7000	//(S)erver		  ->  M(o)nitor
 #define CMD_TC_BASE			7500	// Ga(t)eServer   -> (C)lient
+
+// Gate -> Game source-auth trailer для межсерверных пересылок:
+// [sourceId][sourceRole][INTERSERVER_AUTH_MAGIC] добавляется после legacy route trailer.
+#define INTERSERVER_AUTH_MAGIC				0x544F505F41555448LL
+#define INTERSERVER_SOURCE_GAMESERVER		1
+#define INTERSERVER_SOURCE_GROUPSERVER		2
+#define INTERSERVER_SOURCE_GATESERVER		3
+
 /*=====================================================================================================
 *				(C)lient -> Ga(m)eServer
 */
@@ -902,4 +910,3 @@
 
 // Ga(t)eServer <-> (C)lient 
 #define CMD_TC_DISCONNECT CMD_TC_BASE + 2
-

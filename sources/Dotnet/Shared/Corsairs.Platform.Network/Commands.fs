@@ -27,6 +27,12 @@ module Commands =
     [<Literal>] let CMD_SO_BASE         = 7000us    // Server       → Monitor
     [<Literal>] let CMD_TC_BASE         = 7500us    // GateServer   → Client
 
+    // ── Trailer аутентификации межсерверных пересылок Gate → Game ──
+    [<Literal>] let INTERSERVER_AUTH_MAGIC = 0x544F505F41555448L // "TOP_AUTH"
+    [<Literal>] let INTERSERVER_SOURCE_GAMESERVER = 1L
+    [<Literal>] let INTERSERVER_SOURCE_GROUPSERVER = 2L
+    [<Literal>] let INTERSERVER_SOURCE_GATESERVER = 3L
+
     // ── Суб-базы ──
     [<Literal>] let CMD_CM_ROLEBASE     = 300us     // CMD_CM_BASE + 300
     [<Literal>] let CMD_CM_GULDBASE     = 400us     // CMD_CM_BASE + 400
@@ -744,4 +750,3 @@ module Commands =
         [<Literal>] let PRENTICE_DEL        = 8uy  // Ученик удалён
         [<Literal>] let PRENTICE_ONLINE     = 9uy  // Ученик онлайн
         [<Literal>] let PRENTICE_OFFLINE    = 10uy // Ученик офлайн
-

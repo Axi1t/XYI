@@ -3,6 +3,7 @@
 
 #include "TestFramework.h"
 #include "CommandMessages.h"
+#include "MsgpackUtil.h"
 #include <string>
 #include <vector>
 
@@ -1639,14 +1640,14 @@ TEST(CommandMessages, TmKickChaMessage_Roundtrip) {
 
 TEST(CommandMessages, TmOfflineModeMessage_Roundtrip) {
     TmOfflineModeMessage original;
-    original.playerPtr = 0x11223344;
     original.gateAddr = 0x55667788;
+    original.dbCharId = 0x11223344;
     auto w = serialize(original);
     RPacket r(w.Data(), w.GetPacketSize());
     TmOfflineModeMessage restored;
     deserialize(r, restored);
-    ASSERT_EQ(original.playerPtr, restored.playerPtr);
     ASSERT_EQ(original.gateAddr, restored.gateAddr);
+    ASSERT_EQ(original.dbCharId, restored.dbCharId);
 }
 
 TEST(CommandMessages, MtSwitchMapMessage_Roundtrip) {
@@ -1683,16 +1684,35 @@ TEST(CommandMessages, MtSwitchMapMessage_Roundtrip) {
 
 TEST(CommandMessages, MtKickUserMessage_Roundtrip) {
     MtKickUserMessage original;
+    original.kickDurationSeconds = 900;
     original.playerDBID = 42;
     original.gateAddr = 0x1234;
-    original.kickFlag = 1;
+    original.aimNum = 1;
     auto w = serialize(original);
     RPacket r(w.Data(), w.GetPacketSize());
     MtKickUserMessage restored;
     deserialize(r, restored);
+    ASSERT_EQ(original.kickDurationSeconds, restored.kickDurationSeconds);
     ASSERT_EQ(original.playerDBID, restored.playerDBID);
     ASSERT_EQ(original.gateAddr, restored.gateAddr);
-    ASSERT_EQ(original.kickFlag, restored.kickFlag);
+    ASSERT_EQ(original.aimNum, restored.aimNum);
+}
+
+TEST(CommandMessages, MtKickUserMessage_LegacyTrailerOnlyDefaultsDuration) {
+    WPacket w(32);
+    w.WriteCmd(CMD_MT_KICKUSER);
+    w.WriteInt64(42);
+    w.WriteInt64(0x1234);
+    w.WriteInt64(1);
+
+    RPacket r(w.Data(), w.GetPacketSize());
+    MtKickUserMessage restored;
+    deserialize(r, restored);
+
+    ASSERT_EQ(0, restored.kickDurationSeconds);
+    ASSERT_EQ(42, restored.playerDBID);
+    ASSERT_EQ(0x1234, restored.gateAddr);
+    ASSERT_EQ(1, restored.aimNum);
 }
 
 TEST(CommandMessages, MtPlayerExitMessage_Roundtrip) {
@@ -2028,6 +2048,17 @@ TEST(GameplayPhase1, CmDieReturnMessage_Roundtrip) {
     CmDieReturnMessage restored;
     deserialize(r, restored);
     ASSERT_EQ(original.reliveType, restored.reliveType);
+}
+
+TEST(GameplayPhase1, CmRegisterMessage_Roundtrip) {
+    CmRegisterMessage original{"user1", "hash1", "user1@example.com"};
+    auto w = serialize(original);
+    RPacket r(w.Data(), w.GetPacketSize());
+    CmRegisterMessage restored;
+    deserialize(r, restored);
+    ASSERT_EQ(original.username, restored.username);
+    ASSERT_EQ(original.passwordHash, restored.passwordHash);
+    ASSERT_EQ(original.email, restored.email);
 }
 
 TEST(GameplayPhase1, CmAutoKitbagLockMessage_Roundtrip) {
@@ -2837,6 +2868,21 @@ TEST(GameplayPhase2, CmSay2CampMessage_Roundtrip) {
     auto w = serialize(original);
     RPacket r(w.Data(), w.GetPacketSize());
     CmSay2CampMessage restored;
+    deserialize(r, restored);
+    ASSERT_EQ(original.content, restored.content);
+}
+
+TEST(GameplayPhase2, CmSayMessage_UsesMsgpackString) {
+    CmSayMessage original{"hello local chat"};
+    auto w = serialize(original);
+
+    std::string payload = mpack_sequence_to_string(
+        reinterpret_cast<const char*>(w.Data() + 8), w.PayloadLength());
+    ASSERT_TRUE(payload.find("str(") != std::string::npos);
+    ASSERT_FALSE(payload.find("bin(") != std::string::npos);
+
+    RPacket r(w.Data(), w.GetPacketSize());
+    CmSayMessage restored;
     deserialize(r, restored);
     ASSERT_EQ(original.content, restored.content);
 }
@@ -4000,9 +4046,9 @@ TEST(GameplayPhase3, McBlackMarketExchangeAsrMessage_Roundtrip) {
 // =================================================================
 
 TEST(TradeStoreStall, McTradeAllDataMessage_TradeGoods_Roundtrip) {
-    //    NPC: tradeType=1 (TRADE_GOODS)   count/price/level
+    //    NPC: tradeType=2 (TRADE_GOODS)   count/price/level
     McTradeAllDataMessage original;
-    original.npcId = 5001; original.tradeType = 1; original.param = 42;
+    original.npcId = 5001; original.tradeType = TRADE_GOODS_TYPE; original.param = 42;
     TradePage page1; page1.itemType = 10;
     page1.items = { {100, 5, 200, 3}, {101, 10, 350, 5} };
     TradePage page2; page2.itemType = 20;
@@ -4015,7 +4061,7 @@ TEST(TradeStoreStall, McTradeAllDataMessage_TradeGoods_Roundtrip) {
     deserialize(r, restored);
 
     ASSERT_EQ(5001, restored.npcId);
-    ASSERT_EQ(1, restored.tradeType);
+    ASSERT_EQ(TRADE_GOODS_TYPE, restored.tradeType);
     ASSERT_EQ(42, restored.param);
     ASSERT_EQ(2u, restored.pages.size());
     //  
@@ -4054,6 +4100,32 @@ TEST(TradeStoreStall, McTradeAllDataMessage_NonGoods_Roundtrip) {
     ASSERT_EQ(1u, restored.pages.size());
     ASSERT_EQ(2u, restored.pages[0].items.size());
     ASSERT_EQ(300, restored.pages[0].items[0].itemId);
+    ASSERT_EQ(0, restored.pages[0].items[0].count);
+    ASSERT_EQ(0, restored.pages[0].items[0].price);
+}
+
+TEST(TradeStoreStall, McTradeAllDataMessage_BuyPage_DoesNotReadGoodsFields) {
+    McTradeAllDataMessage original;
+    original.npcId = 7001; original.tradeType = 1; original.param = 0;
+    TradePage weapons; weapons.itemType = 0;
+    weapons.items = { {8, 0, 0, 0}, {196, 0, 0, 0} };
+    TradePage defenses; defenses.itemType = 1;
+    defenses.items = { {290, 0, 0, 0} };
+    original.pages = { weapons, defenses };
+
+    auto w = serialize(original);
+    RPacket r(w.Data(), w.GetPacketSize());
+    McTradeAllDataMessage restored;
+    deserialize(r, restored);
+
+    ASSERT_EQ(7001, restored.npcId);
+    ASSERT_EQ(1, restored.tradeType);
+    ASSERT_EQ(2u, restored.pages.size());
+    ASSERT_EQ(2u, restored.pages[0].items.size());
+    ASSERT_EQ(8, restored.pages[0].items[0].itemId);
+    ASSERT_EQ(196, restored.pages[0].items[1].itemId);
+    ASSERT_EQ(1u, restored.pages[1].items.size());
+    ASSERT_EQ(290, restored.pages[1].items[0].itemId);
     ASSERT_EQ(0, restored.pages[0].items[0].count);
     ASSERT_EQ(0, restored.pages[0].items[0].price);
 }

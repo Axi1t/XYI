@@ -9,25 +9,29 @@
 #include "Player.h"
 #include "GameApp.h"
 #include "CommandMessages.h"
+#include <vector>
+#include <variant>
 
 void CCharacter::WriteBaseInfo(net::WPacket &pkret, Char chLookType)
 {
 	CPlayer	*pCPlayer = GetPlayer();
+	CCharacter* pMainCha = pCPlayer ? pCPlayer->GetMainCha() : NULL;
+	CCharacter* pPlyMainCha = GetPlyMainCha();
 
 	pkret.WriteInt64(GetCat());
 	pkret.WriteInt64(GetID());
-	if (pCPlayer)
+	if (pCPlayer && pMainCha)
 	{
 		if (g_Config.m_bBlindChaos && IsPlayerCha() && LOOK_OTHER == chLookType && IsPKSilver())
 		{
-			pkret.WriteInt64(pCPlayer->GetMainCha()->GetID());
+			pkret.WriteInt64(pMainCha->GetID());
 			pkret.WriteString("");
 			pkret.WriteInt64(pCPlayer->GetGMLev());
 		}
 		else
 		{
-			pkret.WriteInt64(pCPlayer->GetMainCha()->GetID());
-			pkret.WriteString(pCPlayer->GetMainCha()->GetName());
+			pkret.WriteInt64(pMainCha->GetID());
+			pkret.WriteString(pMainCha->GetName());
 			pkret.WriteInt64(pCPlayer->GetGMLev());
 		}
 	}
@@ -40,10 +44,10 @@ void CCharacter::WriteBaseInfo(net::WPacket &pkret, Char chLookType)
 	if (g_Config.m_bBlindChaos && IsPlayerCha() && LOOK_OTHER == chLookType && IsPKSilver())
 	{
 		pkret.WriteInt64(GetHandle());
-		pkret.WriteInt64((Char)m_CChaAttr.GetAttr(ATTR_CHATYPE));
+		pkret.WriteInt64((long)m_CChaAttr.GetAttr(ATTR_CHATYPE));
 		pkret.WriteString("");
 		pkret.WriteString("");
-		pkret.WriteInt64(GetPlyMainCha()->GetIcon());
+		pkret.WriteInt64(pPlyMainCha ? pPlyMainCha->GetIcon() : 0);
 		pkret.WriteInt64(0);
 		pkret.WriteString("");
 		pkret.WriteString("");
@@ -52,10 +56,10 @@ void CCharacter::WriteBaseInfo(net::WPacket &pkret, Char chLookType)
 	else
 	{
 		pkret.WriteInt64(GetHandle());
-		pkret.WriteInt64((Char)m_CChaAttr.GetAttr(ATTR_CHATYPE));
+		pkret.WriteInt64((long)m_CChaAttr.GetAttr(ATTR_CHATYPE));
 		pkret.WriteString(m_name);
 		pkret.WriteString(GetMotto());
-		pkret.WriteInt64(GetPlyMainCha()->GetIcon());
+		pkret.WriteInt64(pPlyMainCha ? pPlyMainCha->GetIcon() : 0);
 		pkret.WriteInt64(GetValidGuildID());
 		pkret.WriteString(GetValidGuildName());
 		pkret.WriteString(GetValidGuildMotto());
@@ -110,58 +114,71 @@ void CCharacter::WriteSkillbag(net::WPacket &pk, int nSynType)
 
 	short	sChangeSkillNum = m_CSkillBag.GetChangeSkillNum();
 	CCharacter	*pCCtrlCha = GetPlyCtrlCha();
-	bool	bIsBoatCtrl = pCCtrlCha->IsBoat();
+	bool	bIsBoatCtrl = pCCtrlCha && pCCtrlCha->IsBoat();
 	bool	bAddBoatSkill = false;
+
+	SSkillGrid	*pBoatSkillGrid = 0;
+	CSkillTempData	*pBoatSkillTData = 0;
+
+	struct ValidSkill { SSkillGrid* grid; CSkillTempData* data; };
+	std::vector<ValidSkill> validSkills;
+	validSkills.reserve(sChangeSkillNum);
+
 	if (bIsBoatCtrl) // 
 	{
-		pSkillGrid = pCCtrlCha->m_CSkillBag.GetSkillContByNum(0);
-		if (pSkillGrid)
+		pBoatSkillGrid = pCCtrlCha->m_CSkillBag.GetSkillContByNum(0);
+		if (pBoatSkillGrid)
 		{
-			pSkillTData = g_pGameApp->GetSkillTData(pSkillGrid->sID, pSkillGrid->chLv);
-			if (pSkillTData)
+			pBoatSkillTData = g_pGameApp->GetSkillTData(pBoatSkillGrid->sID, pBoatSkillGrid->chLv);
+			if (pBoatSkillTData)
 			{
 				bAddBoatSkill = true;
-				sChangeSkillNum += 1;
 			}
 		}
 	}
-	pk.WriteInt64(sChangeSkillNum);
-	if (bAddBoatSkill)
-	{
-		pk.WriteInt64(pSkillGrid->sID);
-		pk.WriteInt64(pSkillGrid->chState);
-		pk.WriteInt64(pSkillGrid->chLv);
-		pk.WriteInt64(pSkillTData->sUseSP);
-		pk.WriteInt64(pSkillTData->sUseEndure);
-		pk.WriteInt64(pSkillTData->sUseEnergy);
-		pk.WriteInt64(pSkillTData->lResumeTime);
-		pk.WriteInt64(pSkillTData->sRange[0]);
-		if (pSkillTData->sRange[0] != enumRANGE_TYPE_NONE)
-		{
-			for (short j = 1; j < defSKILL_RANGE_EXTEP_NUM; j++)
-				pk.WriteInt64(pSkillTData->sRange[j]);
-		}
-	}
+
 	for (short i = 0; i < sChangeSkillNum; i++)
 	{
 		pSkillGrid = m_CSkillBag.GetChangeSkill(i);
-		if (!pSkillGrid)
-			return;
+		if (!pSkillGrid) continue;
 		pSkillTData = g_pGameApp->GetSkillTData(pSkillGrid->sID, pSkillGrid->chLv);
-		if (!pSkillTData)
-			return;
-		pk.WriteInt64(pSkillGrid->sID);
-		pk.WriteInt64(pSkillGrid->chState);
-		pk.WriteInt64(pSkillGrid->chLv);
-		pk.WriteInt64(pSkillTData->sUseSP);
-		pk.WriteInt64(pSkillTData->sUseEndure);
-		pk.WriteInt64(pSkillTData->sUseEnergy);
-		pk.WriteInt64(pSkillTData->lResumeTime);
-		pk.WriteInt64(pSkillTData->sRange[0]);
-		if (pSkillTData->sRange[0] != enumRANGE_TYPE_NONE)
+		if (!pSkillTData) continue;
+		validSkills.push_back({ pSkillGrid, pSkillTData });
+	}
+
+	pk.WriteInt64(validSkills.size() + (bAddBoatSkill ? 1 : 0));
+
+	if (bAddBoatSkill)
+	{
+		pk.WriteInt64(pBoatSkillGrid->sID);
+		pk.WriteInt64(pBoatSkillGrid->chState);
+		pk.WriteInt64(pBoatSkillGrid->chLv);
+		pk.WriteInt64(pBoatSkillTData->sUseSP);
+		pk.WriteInt64(pBoatSkillTData->sUseEndure);
+		pk.WriteInt64(pBoatSkillTData->sUseEnergy);
+		pk.WriteInt64(pBoatSkillTData->lResumeTime);
+		pk.WriteInt64(pBoatSkillTData->sRange[0]);
+		if (pBoatSkillTData->sRange[0] != enumRANGE_TYPE_NONE)
 		{
 			for (short j = 1; j < defSKILL_RANGE_EXTEP_NUM; j++)
-				pk.WriteInt64(pSkillTData->sRange[j]);
+				pk.WriteInt64(pBoatSkillTData->sRange[j]);
+		}
+	}
+
+	for (const auto& vs : validSkills)
+	{
+		pk.WriteInt64(vs.grid->sID);
+		pk.WriteInt64(vs.grid->chState);
+		pk.WriteInt64(vs.grid->chLv);
+		pk.WriteInt64(vs.data->sUseSP);
+		pk.WriteInt64(vs.data->sUseEndure);
+		pk.WriteInt64(vs.data->sUseEnergy);
+		pk.WriteInt64(vs.data->lResumeTime);
+		pk.WriteInt64(vs.data->sRange[0]);
+		if (vs.data->sRange[0] != enumRANGE_TYPE_NONE)
+		{
+			for (short j = 1; j < defSKILL_RANGE_EXTEP_NUM; j++)
+				pk.WriteInt64(vs.data->sRange[j]);
 		}
 	}
 }
@@ -206,10 +223,10 @@ void CCharacter::WriteKitbag(CKitbag &CKb, net::WPacket &WtPk, int nSynType)
 		WtPk.WriteInt64(pGridCont->bItemTradable);
 		WtPk.WriteInt64(pGridCont->expiration);
 
-		pItemRec = GetItemRecordInfo( pGridCont->sID );
 		if( pItemRec->sType == enumItemTypeBoat ) // WorldID
 		{
-			CCharacter	*pCBoat = GetPlayer()->GetBoat((DWORD)pGridCont->GetDBParam(enumITEMDBP_INST_ID));
+			CPlayer *pPlayer = GetPlayer();
+			CCharacter	*pCBoat = pPlayer ? pPlayer->GetBoat((DWORD)pGridCont->GetDBParam(enumITEMDBP_INST_ID)) : NULL;
 			if (pCBoat)
 				WtPk.WriteInt64(pCBoat->GetID());
 			else
@@ -272,11 +289,11 @@ net::msg::ChaKitbagInfo CCharacter::BuildKitbagInfo(CKitbag &CKb, int nSynType)
 		item.valid = pGridCont->IsValid() ? 1 : 0;
 		item.tradable = pGridCont->bItemTradable;
 		item.expiration = pGridCont->expiration;
-		pItemRec = GetItemRecordInfo(pGridCont->sID);
 		if (pItemRec->sType == enumItemTypeBoat)
 		{
 			item.isBoat = true;
-			CCharacter* pCBoat = GetPlayer()->GetBoat((DWORD)pGridCont->GetDBParam(enumITEMDBP_INST_ID));
+			CPlayer* pPlayer = GetPlayer();
+			CCharacter* pCBoat = pPlayer ? pPlayer->GetBoat((DWORD)pGridCont->GetDBParam(enumITEMDBP_INST_ID)) : NULL;
 			item.boatWorldId = pCBoat ? pCBoat->GetID() : 0;
 		}
 		item.forgeParam = pGridCont->GetDBParam(enumITEMDBP_FORGE);
@@ -432,26 +449,7 @@ void CCharacter::WriteLookData(net::WPacket &WtPk, Char chLookType, Char chSynTy
 					WtPk.WriteInt64(pItem->expiration);
 
 				}
-				if(chLookType!=LOOK_SELF) // , 
-				{
-					WtPk.WriteInt64(0);
-					continue;
-				}
-				WtPk.WriteInt64(1);
-
-				WtPk.WriteInt64(pItem->GetDBParam(enumITEMDBP_FORGE));
-				WtPk.WriteInt64(pItem->GetDBParam(enumITEMDBP_INST_ID));
-				if (pItem->IsInstAttrValid())
-				{
-					WtPk.WriteInt64(1);
-					for (int j = 0; j < defITEM_INSTANCE_ATTR_NUM; j++)
-					{
-						WtPk.WriteInt64(pItem->sInstAttr[j][0]);
-						WtPk.WriteInt64(pItem->sInstAttr[j][1]);
-					}
-				}
-				else
-					WtPk.WriteInt64(0);
+				WtPk.WriteInt64(0);
 			}
 			return;
 		} // modification [ends]
@@ -566,7 +564,14 @@ void CCharacter::WriteBoat(net::WPacket &WtPk)
 		WtPk.WriteInt64(0);
 		return;
 	}
-	WtPk.WriteInt64(pCPlayer->GetNumBoat());
+
+	BYTE byValidBoatCount = 0;
+	for (BYTE i = 0; i < pCPlayer->GetNumBoat(); i++)
+	{
+		if (pCPlayer->GetBoat(i)) byValidBoatCount++;
+	}
+
+	WtPk.WriteInt64(byValidBoatCount);
 	CCharacter	*pCBoat;
 	for (BYTE i = 0; i < pCPlayer->GetNumBoat(); i++)
 	{
@@ -579,6 +584,9 @@ void CCharacter::WriteBoat(net::WPacket &WtPk)
 
 void CCharacter::WriteItemChaBoat(net::WPacket &WtPk, CCharacter *pCBoat)
 {
+	if (!pCBoat)
+		return;
+
 	pCBoat->WriteBaseInfo(WtPk);
 	pCBoat->WriteAttr(WtPk, enumATTRSYN_INIT);
 	pCBoat->m_CKitbag.SetChangeFlag(true);
@@ -593,13 +601,15 @@ void CCharacter::WriteItemChaBoat(net::WPacket &WtPk, CCharacter *pCBoat)
 void CCharacter::FillBaseInfo(net::msg::ChaBaseInfo &b, Char chLookType)
 {
 	CPlayer *pCPlayer = GetPlayer();
+	CCharacter *pMainCha = pCPlayer ? pCPlayer->GetMainCha() : NULL;
+	CCharacter *pPlyMainCha = GetPlyMainCha();
 
 	b.chaId = GetCat();
 	b.worldId = GetID();
-	if (pCPlayer)
+	if (pCPlayer && pMainCha)
 	{
-		b.commId = pCPlayer->GetMainCha()->GetID();
-		b.commName = pCPlayer->GetMainCha()->GetName();
+		b.commId = pMainCha->GetID();
+		b.commName = pMainCha->GetName();
 		b.gmLv = pCPlayer->GetGMLev();
 	}
 	else
@@ -612,10 +622,10 @@ void CCharacter::FillBaseInfo(net::msg::ChaBaseInfo &b, Char chLookType)
 	if (g_Config.m_bBlindChaos && IsPlayerCha() && LOOK_OTHER == chLookType && IsPKSilver())
 	{
 		b.handle = GetHandle();
-		b.ctrlType = (Char)m_CChaAttr.GetAttr(ATTR_CHATYPE);
+		b.ctrlType = (long)m_CChaAttr.GetAttr(ATTR_CHATYPE);
 		b.name = "";
 		b.motto = "";
-		b.icon = GetPlyMainCha()->GetIcon();
+		b.icon = pPlyMainCha ? pPlyMainCha->GetIcon() : 0;
 		b.guildId = 0;
 		b.guildName = "";
 		b.guildMotto = "";
@@ -625,10 +635,10 @@ void CCharacter::FillBaseInfo(net::msg::ChaBaseInfo &b, Char chLookType)
 	else
 	{
 		b.handle = GetHandle();
-		b.ctrlType = (Char)m_CChaAttr.GetAttr(ATTR_CHATYPE);
+		b.ctrlType = (long)m_CChaAttr.GetAttr(ATTR_CHATYPE);
 		b.name = m_name;
 		b.motto = GetMotto();
-		b.icon = GetPlyMainCha()->GetIcon();
+		b.icon = pPlyMainCha ? pPlyMainCha->GetIcon() : 0;
 		b.guildId = GetValidGuildID();
 		b.guildName = GetValidGuildName();
 		b.guildMotto = GetValidGuildMotto();
@@ -702,25 +712,7 @@ void CCharacter::FillBaseInfo(net::msg::ChaBaseInfo &b, Char chLookType)
 				eq.valid = pItem->IsValid() ? 1 : 0;
 				eq.tradable = pItem->bItemTradable;
 				eq.expiration = pItem->expiration;
-				if (chLookType != LOOK_SELF)
-				{
-					eq.hasExtra = false;
-				}
-				else
-				{
-					eq.hasExtra = true;
-					eq.forgeParam = pItem->GetDBParam(enumITEMDBP_FORGE);
-					eq.instId = pItem->GetDBParam(enumITEMDBP_INST_ID);
-					eq.hasInstAttr = pItem->IsInstAttrValid();
-					if (eq.hasInstAttr)
-					{
-						for (int j = 0; j < defITEM_INSTANCE_ATTR_NUM; j++)
-						{
-							eq.instAttr[j][0] = pItem->sInstAttr[j][0];
-							eq.instAttr[j][1] = pItem->sInstAttr[j][1];
-						}
-					}
-				}
+				eq.hasExtra = false;
 			}
 			else
 			{
@@ -781,34 +773,17 @@ void CCharacter::FillSkillBag(net::msg::ChaSkillBagInfo &s, int nSynType)
 	s.synType = nSynType;
 	s.skills.clear();
 
-	CCharacter *pCCtrlCha = GetPlyCtrlCha();
-	bool bIsBoatCtrl = pCCtrlCha->IsBoat();
+	struct ValidSkill { SSkillGrid* grid; CSkillTempData* data; };
+	std::vector<ValidSkill> validList;
 
-	//    ,    
-	if (bIsBoatCtrl)
+	CCharacter *pCCtrlCha = GetPlyCtrlCha();
+	if (pCCtrlCha && pCCtrlCha->IsBoat())
 	{
 		pSkillGrid = pCCtrlCha->m_CSkillBag.GetSkillContByNum(0);
 		if (pSkillGrid)
 		{
 			pSkillTData = g_pGameApp->GetSkillTData(pSkillGrid->sID, pSkillGrid->chLv);
-			if (pSkillTData)
-			{
-				net::msg::SkillEntry e;
-				e.id = pSkillGrid->sID;
-				e.state = pSkillGrid->chState;
-				e.level = pSkillGrid->chLv;
-				e.useSp = pSkillTData->sUseSP;
-				e.useEndure = pSkillTData->sUseEndure;
-				e.useEnergy = pSkillTData->sUseEnergy;
-				e.resumeTime = pSkillTData->lResumeTime;
-				e.range[0] = pSkillTData->sRange[0];
-				if (pSkillTData->sRange[0] != enumRANGE_TYPE_NONE)
-				{
-					for (short j = 1; j < defSKILL_RANGE_EXTEP_NUM; j++)
-						e.range[j] = pSkillTData->sRange[j];
-				}
-				s.skills.push_back(e);
-			}
+			if (pSkillTData) validList.push_back({ pSkillGrid, pSkillTData });
 		}
 	}
 
@@ -816,24 +791,27 @@ void CCharacter::FillSkillBag(net::msg::ChaSkillBagInfo &s, int nSynType)
 	for (short i = 0; i < sChangeSkillNum; i++)
 	{
 		pSkillGrid = m_CSkillBag.GetChangeSkill(i);
-		if (!pSkillGrid)
-			return;
+		if (!pSkillGrid) continue;
 		pSkillTData = g_pGameApp->GetSkillTData(pSkillGrid->sID, pSkillGrid->chLv);
-		if (!pSkillTData)
-			return;
-		net::msg::SkillEntry e;
-		e.id = pSkillGrid->sID;
-		e.state = pSkillGrid->chState;
-		e.level = pSkillGrid->chLv;
-		e.useSp = pSkillTData->sUseSP;
-		e.useEndure = pSkillTData->sUseEndure;
-		e.useEnergy = pSkillTData->sUseEnergy;
-		e.resumeTime = pSkillTData->lResumeTime;
-		e.range[0] = pSkillTData->sRange[0];
-		if (pSkillTData->sRange[0] != enumRANGE_TYPE_NONE)
+		if (!pSkillTData) continue;
+		validList.push_back({ pSkillGrid, pSkillTData });
+	}
+
+	for (const auto& vs : validList)
+	{
+		net::msg::SkillEntry e{};
+		e.id = vs.grid->sID;
+		e.state = vs.grid->chState;
+		e.level = vs.grid->chLv;
+		e.useSp = vs.data->sUseSP;
+		e.useEndure = vs.data->sUseEndure;
+		e.useEnergy = vs.data->sUseEnergy;
+		e.resumeTime = vs.data->lResumeTime;
+		e.range[0] = vs.data->sRange[0];
+		if (vs.data->sRange[0] != enumRANGE_TYPE_NONE)
 		{
 			for (short j = 1; j < defSKILL_RANGE_EXTEP_NUM; j++)
-				e.range[j] = pSkillTData->sRange[j];
+				e.range[j] = vs.data->sRange[j];
 		}
 		s.skills.push_back(e);
 	}
@@ -853,7 +831,7 @@ void CCharacter::FillKitbag(net::msg::ChaKitbagInfo &k, CKitbag &CKb, int nSynTy
 		if (!CKb.IsSingleChange(i))
 			continue;
 
-		net::msg::KitbagItem item;
+		net::msg::KitbagItem item{};
 		item.gridId = i;
 
 		SItemGrid *pGridCont = CKb.GetGridContByID(i);
@@ -887,7 +865,8 @@ void CCharacter::FillKitbag(net::msg::ChaKitbagInfo &k, CKitbag &CKb, int nSynTy
 		if (pItemRec->sType == enumItemTypeBoat)
 		{
 			item.isBoat = true;
-			CCharacter *pCBoat = GetPlayer()->GetBoat((DWORD)pGridCont->GetDBParam(enumITEMDBP_INST_ID));
+			CPlayer *pPlayer = GetPlayer();
+			CCharacter *pCBoat = pPlayer ? pPlayer->GetBoat((DWORD)pGridCont->GetDBParam(enumITEMDBP_INST_ID)) : NULL;
 			item.boatWorldId = pCBoat ? pCBoat->GetID() : 0;
 		}
 
@@ -926,17 +905,20 @@ void CCharacter::FillBoats(std::vector<net::msg::BoatData> &boats)
 	}
 
 	BYTE numBoats = pCPlayer->GetNumBoat();
-	boats.resize(numBoats);
+	boats.clear();
+	boats.reserve(numBoats);
 	for (BYTE i = 0; i < numBoats; i++)
 	{
 		CCharacter *pCBoat = pCPlayer->GetBoat(i);
 		if (!pCBoat)
 			continue;
 
-		pCBoat->FillBaseInfo(boats[i].baseInfo);
-		pCBoat->FillAttr(boats[i].attr, enumATTRSYN_INIT);
+		net::msg::BoatData bData{};
+		pCBoat->FillBaseInfo(bData.baseInfo);
+		pCBoat->FillAttr(bData.attr, enumATTRSYN_INIT);
 		pCBoat->m_CKitbag.SetChangeFlag(true);
-		pCBoat->FillKitbag(boats[i].kitbag, pCBoat->m_CKitbag, enumSYN_KITBAG_INIT);
-		pCBoat->FillSkillState(boats[i].skillState);
+		pCBoat->FillKitbag(bData.kitbag, pCBoat->m_CKitbag, enumSYN_KITBAG_INIT);
+		pCBoat->FillSkillState(bData.skillState);
+		boats.push_back(bData);
 	}
 }

@@ -35,12 +35,12 @@ public:
 	~CAreaData();
 	dbc::Long	Init(_TCHAR *chFile);
 	void	Free();
-	bool	GetUnitAttr(dbc::Short sUnitX, dbc::Short sUnitY, dbc::uShort &usAttribute);
+	bool	GetUnitAttr(dbc::Long lUnitX, dbc::Long lUnitY, dbc::uShort &usAttribute);
 	bool	GetUnitSize(dbc::Short *psWidth, dbc::Short *psHeight);
-	bool	GetUnitIsland(dbc::Short sUnitX, dbc::Short sUnitY, dbc::uChar &uchIsland);
+	bool	GetUnitIsland(dbc::Long lUnitX, dbc::Long lUnitY, dbc::uChar &uchIsland);
 	dbc::Short	GetWidth() {return m_sUnitCountX;}
 	dbc::Short	GetHeight() {return m_sUnitCountY;}
-	bool	IsValidPos(dbc::Short sUnitX, dbc::Short sUnitY) {if (sUnitX < 0 || sUnitX >= GetWidth() || sUnitY < 0 || sUnitY >= GetHeight()) return false; return true;}
+	bool	IsValidPos(dbc::Long lUnitX, dbc::Long lUnitY) {if (lUnitX < 0 || lUnitX >= GetWidth() || lUnitY < 0 || lUnitY >= GetHeight()) return false; return true;}
 
 protected:
 
@@ -126,6 +126,8 @@ public:
 	bool		SetCopyNum(dbc::Short sCpyNum);
 	dbc::Short	GetCopyNum(void) {return m_sMapCpyNum;}
 	SubMap*		GetCopy(dbc::Short sCpyNO = -1);
+	bool		IsInitConfigPhase(void) const { return m_bInInitConfigPhase; }
+	bool		IsOperationalReady(const char* operation) const;
 	void		SetCopyPlyNum(dbc::Short sPlyNum) {m_sCopyPlyNum = sPlyNum;}
 	dbc::Short	GetCopyPlyNum(void) {return m_sCopyPlyNum;}
 	bool		InitCtrl(void);
@@ -167,7 +169,7 @@ public:
 	dbc::Long	GetCopyStartCdtVal(void) {return m_lCopyStartCdtVal;}
 
 	void		SetName(dbc::cChar *cszName) {m_strMapName = cszName;}
-	const char*	GetName(void) {return m_strMapName.c_str();}
+	const char*	GetName(void) const {return m_strMapName.c_str();}
 	const Rect&	GetRange(void) {return m_SRange;}
 	BYTE		GetMapID() {return m_byMapID;}
 
@@ -279,6 +281,10 @@ private:
 	dbc::Short	m_sUsedCopySearch;
 
 	bool		m_bGuildWar;
+	bool		m_bInInitConfigPhase;
+	bool		m_bInEntryStateTransition;
+	bool		m_bHasPendingEntryState;
+	dbc::Char	m_chPendingEntryState;
 
 };
 

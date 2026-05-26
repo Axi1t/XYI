@@ -15,33 +15,80 @@
 
 #include "CorsairsNet.h"
 
+#include <condition_variable>
+#include <algorithm>
+#include <queue>
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 // GateServer     GateServer
 class GameServerApp;
 
 class GateServer {
 public:
-	GateServer() : m_pClient(nullptr), m_usPort(0), m_gtname(""), m_playerlist(NULL), m_playercount(0) {
+	using PlayerSnapshot = std::vector<GatePlayer*>;
+	using RouteSnapshot = std::vector<uplayer>;
+	struct Endpoint {
+		std::string ip;
+		unsigned short port{};
+	};
+
+	GateServer() : m_pClient(nullptr), m_usPort(0), m_gtname(""), m_listcurplayer(NULL), m_playerlist(NULL), m_playercount(0) {
 	}
 
 	~GateServer() {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
 		m_pClient = nullptr;
 		m_gtname = "";
+		m_playerIteration.clear();
 	}
 
 	void SetClient(net::TcpClient* client) {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
 		m_pClient = client;
 	}
 
 	void Invalid() {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
 		m_pClient = nullptr;
 	}
 
-	bool IsValid() {
-		return m_pClient != nullptr && m_pClient->IsConnected();
+	bool IsValid() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		return IsValidUnlocked();
+	}
+
+	void SetEndpoint(std::string ip, unsigned short port) {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		m_strIp = std::move(ip);
+		m_usPort = port;
+	}
+
+	Endpoint GetEndpoint() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		return Endpoint{m_strIp, m_usPort};
+	}
+
+	void SetName(std::string name) {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		m_gtname = std::move(name);
+	}
+
+	std::string GetNameCopy() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		return m_gtname;
+	}
+
+	bool NameEquals(char const* name) const {
+		if (name == nullptr)
+			return false;
+
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		return m_gtname == name;
 	}
 
 	std::string& GetIP() {
@@ -57,10 +104,175 @@ public:
 	}
 
 	bool SendData(net::WPacket& pkt) {
-		if (IsValid()) {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		if (IsValidUnlocked()) {
 			return m_pClient->Send(pkt);
 		}
 		return false;
+	}
+
+	bool AddPlayer(GatePlayer* gtplayer, unsigned long gtaddr) {
+		if (gtplayer == nullptr)
+			return false;
+
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		if (!IsValidUnlocked())
+			return false;
+		if (gtplayer->GetGate() != nullptr || m_playerlist == gtplayer)
+			return false;
+		if (gtplayer->Next || gtplayer->Prev)
+			return false;
+
+		gtplayer->SetGate(this);
+		gtplayer->SetGateAddr(gtaddr);
+		gtplayer->Prev = nullptr;
+		gtplayer->Next = m_playerlist;
+		if (gtplayer->Next)
+			gtplayer->Next->Prev = gtplayer;
+		m_playerlist = gtplayer;
+		++m_playercount;
+		return true;
+	}
+
+	bool RemovePlayer(GatePlayer* gtplayer) {
+		if (gtplayer == nullptr)
+			return false;
+
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		if (gtplayer->GetGate() != this)
+			return false;
+		if (!ContainsPlayerUnlocked(gtplayer))
+			return false;
+
+		if (m_listcurplayer == gtplayer)
+			m_listcurplayer = gtplayer->Next;
+		if (gtplayer->Prev)
+			gtplayer->Prev->Next = gtplayer->Next;
+		else
+			m_playerlist = gtplayer->Next;
+		if (gtplayer->Next)
+			gtplayer->Next->Prev = gtplayer->Prev;
+
+		gtplayer->Prev = nullptr;
+		gtplayer->Next = nullptr;
+		gtplayer->SetGate(nullptr);
+		if (m_playercount > 0)
+			--m_playercount;
+		else
+			m_playercount = 0;
+		return true;
+	}
+
+	bool ContainsPlayer(const GatePlayer* player) const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		return ContainsPlayerUnlocked(player);
+	}
+
+	GatePlayer* FindPlayerByGateAddr(unsigned long gateAddr) const {
+		if (gateAddr == 0)
+			return nullptr;
+
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		int guard = 0;
+		for (GatePlayer* node = m_playerlist; node && guard++ < MAX_PLAYER_LIST_GUARD; node = node->Next) {
+			if (node->GetGate() == this && node->GetGateAddr() == gateAddr)
+				return node;
+		}
+		return nullptr;
+	}
+
+	GatePlayer* FindPlayerByAddress(std::uintptr_t playerPtr) const {
+		if (playerPtr == 0)
+			return nullptr;
+
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		int guard = 0;
+		for (GatePlayer* node = m_playerlist; node && guard++ < MAX_PLAYER_LIST_GUARD; node = node->Next) {
+			if (reinterpret_cast<std::uintptr_t>(node) == playerPtr)
+				return node;
+		}
+		return nullptr;
+	}
+
+	PlayerSnapshot SnapshotPlayers() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		PlayerSnapshot snapshot;
+		snapshot.reserve(m_playercount > 0 ? static_cast<size_t>(m_playercount) : 0);
+		int guard = 0;
+		for (GatePlayer* node = m_playerlist; node && guard++ < MAX_PLAYER_LIST_GUARD; node = node->Next) {
+			if (std::find(snapshot.begin(), snapshot.end(), node) == snapshot.end())
+				snapshot.push_back(node);
+		}
+		return snapshot;
+	}
+
+	RouteSnapshot SnapshotRoutes() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		RouteSnapshot snapshot;
+		snapshot.reserve(m_playercount > 0 ? static_cast<size_t>(m_playercount) : 0);
+		PlayerSnapshot seen;
+		seen.reserve(m_playercount > 0 ? static_cast<size_t>(m_playercount) : 0);
+		int guard = 0;
+		for (GatePlayer* node = m_playerlist; node && guard++ < MAX_PLAYER_LIST_GUARD; node = node->Next) {
+			if (std::find(seen.begin(), seen.end(), node) != seen.end())
+				continue;
+			seen.push_back(node);
+			uplayer route;
+			route.pGate = const_cast<GateServer*>(this);
+			route.m_dwDBChaId = node->GetDBChaId();
+			route.m_ulGateAddr = node->GetGateAddr();
+			snapshot.push_back(route);
+		}
+		return snapshot;
+	}
+
+	void ClearPlayers() {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		GatePlayer* node = m_playerlist;
+		int guard = 0;
+		while (node && guard++ < MAX_PLAYER_LIST_GUARD) {
+			GatePlayer* next = node->Next;
+			if (node->GetGate() == this)
+				node->SetGate(nullptr);
+			node->Prev = nullptr;
+			node->Next = nullptr;
+			node = next;
+		}
+		m_playerlist = nullptr;
+		m_listcurplayer = nullptr;
+		m_playercount = 0;
+		m_playerIteration.clear();
+		m_playerIterationIndex = 0;
+	}
+
+	bool HasPlayers() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		return m_playerlist != nullptr;
+	}
+
+	bool BeginPlayerSnapshotIteration() {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		if (!IsValidUnlocked())
+			return false;
+		m_playerIteration.clear();
+		m_playerIteration.reserve(m_playercount > 0 ? static_cast<size_t>(m_playercount) : 0);
+		int guard = 0;
+		for (GatePlayer* node = m_playerlist; node && guard++ < MAX_PLAYER_LIST_GUARD; node = node->Next) {
+			if (std::find(m_playerIteration.begin(), m_playerIteration.end(), node) == m_playerIteration.end())
+				m_playerIteration.push_back(node);
+		}
+		m_playerIterationIndex = 0;
+		return true;
+	}
+
+	GatePlayer* NextPlayerSnapshot() {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		if (m_playerIterationIndex >= m_playerIteration.size()) {
+			m_playerIteration.clear();
+			m_playerIterationIndex = 0;
+			return nullptr;
+		}
+		return m_playerIteration[m_playerIterationIndex++];
 	}
 
 	GatePlayer* m_listcurplayer; //   
@@ -70,23 +282,48 @@ public:
 	int m_playercount;
 
 	void AddPlayerCount() {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
 		++m_playercount;
 	}
 
 	void DecPlayerCount() {
-		--m_playercount;
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
+		if (m_playercount > 0)
+			--m_playercount;
+		else
+			m_playercount = 0;
 	}
 
 	int GetPlayerCount() const {
+		std::lock_guard<std::recursive_mutex> lock(m_mutex);
 		return m_playercount;
 	}
 
 protected:
+	bool IsValidUnlocked() const {
+		return m_pClient != nullptr && m_pClient->IsConnected();
+	}
+
+	bool ContainsPlayerUnlocked(const GatePlayer* player) const {
+		if (!player)
+			return false;
+		int guard = 0;
+		for (GatePlayer* node = m_playerlist; node && guard++ < MAX_PLAYER_LIST_GUARD; node = node->Next) {
+			if (node == player)
+				return true;
+		}
+		return false;
+	}
+
 	std::string m_strIp;
 	unsigned short m_usPort;
 	std::string m_gtname;
 
 	net::TcpClient* m_pClient;
+	mutable std::recursive_mutex m_mutex;
+	static constexpr int MAX_PLAYER_LIST_GUARD = 100000;
+	PlayerSnapshot m_playerIteration;
+	size_t m_playerIterationIndex{0};
 };
 
 
@@ -138,7 +375,7 @@ public:
 	GateServer* GetNextGate(void);
 
 	bool KickPlayer(GatePlayer* gtplayer, long lTimeSec = 0);
-	bool KickPlayer2(GatePlayer* gtplayer);
+	bool KickPlayer2(GatePlayer* gtplayer, long lTimeSec = 0);
 
 	//   
 	bool SendToWorld(net::WPacket& pkt);
@@ -170,53 +407,72 @@ private:
 	//     GateServer'
 	void ConnectGateLoop();
 	void HandlePendingEvents();
+	enum class GateConnectResult {
+		Skipped,
+		Connected,
+		Failed
+	};
+	GateConnectResult TryConnectGateClient(int index);
+	int PollGateClient(int index, int maxPackets);
+	GateServer* GetGateSlot(int index);
+	std::vector<GateServer*> SnapshotValidGates();
+	int GetGateCount() const;
 
 	std::recursive_mutex m_mutdisconn;
 
 	net::TcpClient m_gateClients[MAX_GATE]{};
+	std::recursive_mutex m_gateClientMutexes[MAX_GATE]{};
 	GateHandler m_gateHandlers[MAX_GATE]{};
 	GateServer m_gtarray[MAX_GATE]{};
+	mutable std::recursive_mutex m_gateStateMutex;
 	short m_gtnum{};
 	short m_listcurgt{};
+	std::vector<GateServer*> m_gateIteration;
+	size_t m_gateIterationIndex{0};
 
 	std::thread m_connectThread;
 	std::atomic<bool> m_exitFlag{false};
-	// Atomic-  cross-thread  (connect/disconnect)
-	// -1 =  , >= 0 =  
-	std::atomic<int> m_pendingConnect{-1};
-	std::atomic<int> m_pendingDisconnect{-1};
+	std::condition_variable m_cv;
+	std::mutex m_sleepMutex;
+
+	// Thread-safe event queue for cross-thread events (connect/disconnect)
+	// pair: <gate_index, is_connect_event>
+	std::mutex m_eventMutex;
+	std::queue<std::pair<int, bool>> m_pendingEvents;
 
 	std::string m_strGameName;
 };
 
 inline bool GameServerApp::BeginGetplayer(GateServer* gt) {
-	if (gt == NULL) return false;
-	if (!gt->IsValid()) return false;
-
-	gt->m_listcurplayer = gt->m_playerlist;
-
-	return true;
+	return gt ? gt->BeginPlayerSnapshotIteration() : false;
 }
 
 inline GatePlayer* const GameServerApp::GetNextPlayer(GateServer* gt) {
-	GatePlayer* pretplayer = gt->m_listcurplayer;
-	if (gt->m_listcurplayer)
-		gt->m_listcurplayer = gt->m_listcurplayer->Next;
-
-	return pretplayer;
+	return gt ? gt->NextPlayerSnapshot() : nullptr;
 }
 
 inline void GameServerApp::BeginGetGate(void) {
+	std::lock_guard<std::recursive_mutex> lock(m_gateStateMutex);
 	m_listcurgt = 0;
+	m_gateIteration.clear();
+	m_gateIteration.reserve(m_gtnum > 0 ? static_cast<size_t>(m_gtnum) : 0);
+	for (int i = 0; i < m_gtnum; ++i) {
+		if (m_gtarray[i].IsValid())
+			m_gateIteration.push_back(&m_gtarray[i]);
+	}
+	m_gateIterationIndex = 0;
 }
 
 inline GateServer* GameServerApp::GetNextGate(void) {
-	while (m_listcurgt < m_gtnum) {
-		if (m_gtarray[m_listcurgt++].IsValid())
-			return m_gtarray + (m_listcurgt - 1);
+	std::lock_guard<std::recursive_mutex> lock(m_gateStateMutex);
+	if (m_gateIterationIndex < m_gateIteration.size()) {
+		++m_listcurgt;
+		return m_gateIteration[m_gateIterationIndex++];
 	}
 
-	return 0;
+	m_gateIteration.clear();
+	m_gateIterationIndex = 0;
+	return nullptr;
 }
 
 extern GameServerApp* g_gmsvr;

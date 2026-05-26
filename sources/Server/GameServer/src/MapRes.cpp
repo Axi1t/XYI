@@ -11,6 +11,8 @@
 #include "SubMap.h"
 #include "LuaAPI.h"
 
+#include <memory>
+
 using namespace std;
 
 CMapID g_MapID;
@@ -20,6 +22,49 @@ _DBC_USING
 
 const char* GetResPath(const char *pszRes);
 
+namespace
+{
+class ScopedBoolFlag
+{
+public:
+	explicit ScopedBoolFlag(bool& flag)
+		: _flag(flag), _previous(flag)
+	{
+		_flag = true;
+	}
+
+	~ScopedBoolFlag()
+	{
+		_flag = _previous;
+	}
+
+private:
+	bool& _flag;
+	bool _previous;
+};
+
+bool BroadcastMapEntryPacket(net::WPacket& wpk, const char* context, const char* mapName)
+{
+	int sentCount = 0;
+	BEGINGETGATE();
+	GateServer* pGateServer = nullptr;
+	while (pGateServer = GETNEXTGATE())
+	{
+		pGateServer->SendData(wpk);
+		++sentCount;
+	}
+
+	if (sentCount == 0)
+	{
+		ToLogService("errors", "map entry packet [{}] for map [{}] was not sent: no valid GateServer connected",
+			context ? context : "", mapName ? mapName : "");
+		return false;
+	}
+
+	return true;
+}
+}
+
 CMapRes::CMapRes()
 :m_pCLeftMap(0),m_pCTopMap(0),m_pCRightMap(0),m_pCBelowMap(0)
 ,m_pCMonsterSpawn(0)
@@ -27,13 +72,19 @@ CMapRes::CMapRes()
 ,m_csEyeshotCellWidth(800),m_csEyeshotCellHeight(800)
 ,m_csStateCellWidth(200),m_csStateCellHeight(200)
 ,m_csBlockUnitWidth(50),m_csBlockUnitHeight(50)
-,m_byMapID(0),m_bCanStall(true),m_bCanGuild(true)
+,m_byMapID(0),m_bCanSavePos(true),m_bCanPK(false),m_bCanTeam(true),m_bCanStall(true),m_bCanGuild(true)
+,m_sCopyPlyNum(0),m_chType(enumMAPTYPE_NORMAL),m_chCopyStartType(enumMAPCOPY_START_PLAYER)
+,m_chCopyStartCdtType(enumMAPCOPY_START_CDT_UNKN),m_lCopyStartCdtVal(0),m_bRepatriateDie(true)
+,m_bGuildWar(false),m_bInInitConfigPhase(false),m_bInEntryStateTransition(false)
+,m_bHasPendingEntryState(false),m_chPendingEntryState(enumMAPENTRY_STATE_CLOSE)
 {
 	m_bValid = false;
 	m_chState = enumMAP_STATE_CLOSE;
 
 	m_sMapCpyNum = 0;
 	m_pCMapCopy = 0;
+	m_sUsedCopySearch = 0;
+	m_chEntryState = enumMAPENTRY_STATE_CLOSE;
 	m_timeMgr.Begin(5 * 1000);
 	m_timeRun.Begin(100);
 	m_pfEntryFile = 0;
@@ -76,8 +127,7 @@ bool CMapRes::Init()
 		ToLogService("common", "configure map({})ID info error", m_strMapName.c_str() );
 		char szData[128];
 		if (_snprintf_s(szData, sizeof(szData), _TRUNCATE, RES_STRING(GM_MAPRES_CPP_00001), m_strMapName.c_str()) < 0) szData[0] = '\0';
-		//MessageBox( NULL, szData, "", IDOK );
-		MessageBox( NULL, szData, RES_STRING(GM_MAPRES_CPP_00002), IDOK );
+		ToLogService("errors", "map init failed: {}", szData);
 		return false;
 	}
 	else
@@ -85,9 +135,15 @@ bool CMapRes::Init()
 		//LG("initmap", "%sID = %d!", m_strMapName.c_str(), m_byMapID );
 		ToLogService("common", "set makp ({})ID = {}!", m_strMapName.c_str(), m_byMapID );
 	}
-	g_MapID.SetMap( m_byMapID, this );	
+	g_MapID.SetMap( m_byMapID, this );
 
-	if (m_CBlock.Load(GetResPath(m_szObstacleFile)) == 0)
+	const char* pszObstaclePath = GetResPath(m_szObstacleFile);
+	if (!pszObstaclePath)
+	{
+		ToLogService("common", "map obstacle file[{}] path resolve failed", m_szObstacleFile);
+		return false;
+	}
+	if (m_CBlock.Load(pszObstaclePath) == 0)
 	{
 		//LG("init", "[%s], !\n", m_szObstacleFile);
 		ToLogService("common", " Loa object obstacle file[{}] error,continue!", m_szObstacleFile);
@@ -107,11 +163,18 @@ bool CMapRes::Init()
 		return false;
 	}
 
-	if (m_CTerrain.Init((_TCHAR*)GetResPath(m_szSectionFile)) == 0)
+	const char* pszSectionPath = GetResPath(m_szSectionFile);
+	if (!pszSectionPath)
+	{
+		ToLogService("common", "map section file[{}] path resolve failed", m_szSectionFile);
+		// continue — legacy behavior, not a hard fail
+	}
+	else if (m_CTerrain.Init((_TCHAR*)pszSectionPath) == 0)
 	{
 		//LG("init", "[%s]!", m_szSectionFile);
-		ToLogService("common", "Load the map section file [{}]error !", m_szSectionFile);
-		//return false;
+		ToLogService("common", "Load the map section file [{}]error, terrain attributes will be unavailable!", m_szSectionFile);
+		// legacy behavior: continue without terrain data; some maps lack section files
+		// functions depending on terrain (GetAreaAttr, GetTerrainCellAttr) may return incorrect data
 	}
 
 	m_sStateCellCol = (nMapWidth * 100 + m_csStateCellWidth - 1) / m_csStateCellWidth;
@@ -163,8 +226,27 @@ bool CMapRes::SetCopyNum(dbc::Short sCpyNum)
 	return true;
 }
 
+bool CMapRes::IsOperationalReady(const char* operation) const
+{
+	if (m_bInInitConfigPhase)
+	{
+		ToLogService("errors", "map [{}] rejected operation [{}] during init/config phase",
+			GetName(), operation ? operation : "");
+		return false;
+	}
+	if (!m_pCMapCopy || m_sMapCpyNum <= 0)
+	{
+		ToLogService("errors", "map [{}] rejected operation [{}] before copy array initialization",
+			GetName(), operation ? operation : "");
+		return false;
+	}
+	return true;
+}
+
 SubMap* CMapRes::GetCopy(dbc::Short sCpyNO)
 {
+	if (!m_pCMapCopy || m_sMapCpyNum <= 0)
+		return 0;
 	if (sCpyNO < 0) return m_pCMapCopy;
 	if (sCpyNO >= m_sMapCpyNum) return 0;
 	return m_pCMapCopy + sCpyNO;
@@ -172,47 +254,79 @@ SubMap* CMapRes::GetCopy(dbc::Short sCpyNO)
 
 BOOL CMapRes::SummonNpc( USHORT sAreaID, const char szNpc[], USHORT sTime )
 {
+	if (!m_pNpcSpawn || !szNpc)
+		return FALSE;
+
 	return m_pNpcSpawn->SummonNpc( szNpc, sAreaID, sTime );
 }
 
-// 
+//
 bool CMapRes::InitCtrl(void)
 {
-	if (g_IsFileExist(GetResPath(m_szCtrlFile)))
-		luaL_dofile(g_pLuaState, GetResPath(m_szCtrlFile));
+	if (m_pCMapCopy)
+	{
+		ToLogService("errors", "map [{}] InitCtrl rejected because map copies are already initialized", GetName());
+		return false;
+	}
+	if (m_pfEntryFile)
+	{
+		fclose(m_pfEntryFile);
+		m_pfEntryFile = 0;
+	}
+
+	const char* pszCtrlPath = GetResPath(m_szCtrlFile);
+	if (pszCtrlPath && g_IsFileExist(pszCtrlPath))
+		luaL_dofile(g_pLuaState, pszCtrlPath);
 
 	m_szEntryMapName[0] = '\0';
 	m_SEntryPos.x = 0;
 	m_SEntryPos.y = 0;
-	m_chEntryState = 0;
+	m_chEntryState = enumMAPENTRY_STATE_CLOSE;
 	m_tEntryFirstTm = 0;
 	m_tEntryTmDis = 0;
 	m_tEntryOutTmDis = 0;
 	m_tMapClsTmDis = 0;
+	m_bHasPendingEntryState = false;
+	m_chPendingEntryState = enumMAPENTRY_STATE_CLOSE;
 
 	m_sMapCpyNum = 1;
+	m_sCopyPlyNum = 0;
+	m_chCopyStartCdtType = enumMAPCOPY_START_CDT_UNKN;
+	m_lCopyStartCdtVal = 0;
 	SetCanSavePos();
 	SetCanPK(false);
 	SetCanTeam();
+	SetCanStall(true);
+	SetCanGuild(true);
+	SetGuildWar(false);
 	SetRepatriateDie(true);
 	SetType();
 	SetCopyStartType();
 
-	g_luaAPI.Call("init_entry", this);
-	g_luaAPI.Call("config", this);
-
-	// 
-	m_pCMapCopy = new SubMap[m_sMapCpyNum];
-	if (!m_pCMapCopy)
-		//THROW_EXCP(excpMem,"");
-		THROW_EXCP(excpMem,RES_STRING(GM_MAPRES_CPP_00007));
-	for (Short i = 0; i < m_sMapCpyNum; i++)
 	{
-		if (!m_pCMapCopy[i].Init(this, i))
-			return false;
+		ScopedBoolFlag initConfigPhase(m_bInInitConfigPhase);
+		g_luaAPI.Call("init_entry", this);
+		g_luaAPI.Call("config", this);
 	}
 
-	m_pfEntryFile = fopen(GetResPath(m_szEntryFile), "rb");
+	// 
+	std::unique_ptr<SubMap[]> mapCopies(new SubMap[m_sMapCpyNum]);
+	for (Short i = 0; i < m_sMapCpyNum; i++)
+	{
+		if (!mapCopies[i].Init(this, i))
+			return false;
+	}
+	m_pCMapCopy = mapCopies.release();
+
+	const char* pszEntryPath = GetResPath(m_szEntryFile);
+	if (!pszEntryPath)
+	{
+		ToLogService("common", "map entry file[{}] path resolve failed", m_szEntryFile);
+	}
+	else
+	{
+		m_pfEntryFile = fopen(pszEntryPath, "rb");
+	}
 
 	return true;
 }
@@ -220,25 +334,28 @@ bool CMapRes::InitCtrl(void)
 // .
 bool CMapRes::CreateEntry(void)
 {
+	if (!IsOperationalReady("CreateEntry"))
+		return false;
 	if(!m_pfEntryFile)
 		return false;
 	fseek(m_pfEntryFile, 0, SEEK_SET);
 
 	string	strScript = "get_map_entry_pos_";
 	strScript += GetName();
-	auto result = g_luaAPI.CallMulti(strScript.c_str());
-	if (!result.hasFailed() && result.size() >= 2)
+	auto result = g_luaAPI.CallVector<long long>(strScript.c_str());
+	if (result && result->size() >= 2)
 	{
-		auto rx = result[0].cast<int>();
-		auto ry = result[1].cast<int>();
-		m_SEntryPos.x = (rx ? rx.value() : 0) * 100;
-		m_SEntryPos.y = (ry ? ry.value() : 0) * 100;
+		long long px = (*result)[0];
+		long long py = (*result)[1];
+		if (px < -100000 || px > 100000) px = 0;
+		if (py < -100000 || py > 100000) py = 0;
+		m_SEntryPos.x = static_cast<dbc::Long>(px * 100);
+		m_SEntryPos.y = static_cast<dbc::Long>(py * 100);
 	}
 
 	cShort	csLineCharNum = 2048;
 	Char	szLine[csLineCharNum + 1];
 	Char	*pszPos;
-	bool	bRead = true;
 	Short	sLineNum = 0;
 	szLine[csLineCharNum] = '\0';
 
@@ -257,16 +374,15 @@ bool CMapRes::CreateEntry(void)
 	entryMsg.posY = m_SEntryPos.y;
 	entryMsg.copyNum = GetCopyNum();
 	entryMsg.copyPlyNum = GetCopyPlyNum();
-	while (!feof(m_pfEntryFile))
+	constexpr size_t kMaxEntryLines = 10000;
+	constexpr size_t kMaxEntryTotalSize = 1024 * 1024;
+	size_t totalSize = 0;
+	while (fgets(szLine, csLineCharNum, m_pfEntryFile))
 	{
-		szLine[0] = '\0';
-		if (!fgets(szLine, csLineCharNum, m_pfEntryFile))
+		if (entryMsg.scriptLines.size() >= kMaxEntryLines)
 		{
-			if (!feof(m_pfEntryFile))
-			{
-				{ char _buf[512]; if (_snprintf_s(_buf, sizeof(_buf), _TRUNCATE, RES_STRING(GM_GAMEAPP_CPP_00009), GetName(), csLineCharNum, szLine) >= 0) g_logManager.InternalLog(LogLevel::Error, "errors", _buf); }
-				return false;
-			}
+			ToLogService("errors", "entry file {} exceeded max lines ({})", GetName(), kMaxEntryLines);
+			break;
 		}
 		if ((pszPos = strstr(szLine, "--")) != NULL)
 			*pszPos = '\0';
@@ -276,24 +392,30 @@ bool CMapRes::CreateEntry(void)
 			*pszPos = ' ';
 		if ((pszPos = strstr(szLine, "\x0d")) != NULL)
 			*pszPos = ' ';
+		for (char* p = szLine; *p != '\0'; p++)
+		{
+			unsigned char ch = static_cast<unsigned char>(*p);
+			if (ch < 0x20 && ch != '\t' && ch != ' ')
+				*p = ' ';
+		}
+		totalSize += strlen(szLine);
+		if (totalSize > kMaxEntryTotalSize)
+		{
+			ToLogService("errors", "entry file {} exceeded max size ({})", GetName(), kMaxEntryTotalSize);
+			break;
+		}
 		entryMsg.scriptLines.push_back(szLine);
 	}
 	auto wpk = net::msg::serialize(entryMsg);
 
-	BEGINGETGATE();
-	GateServer	*pGateServer;
-	while (pGateServer = GETNEXTGATE())
-	{
-		pGateServer->SendData(wpk);
-		break;
-	}
-
-	return true;
+	return BroadcastMapEntryPacket(wpk, "CreateEntry", GetName());
 }
 
 // 
 bool CMapRes::DestroyEntry(void)
 {
+	if (!IsOperationalReady("DestroyEntry"))
+		return false;
 	if (g_cchLogMapEntry)
 		//LG("", " %s --> %s\n", GetName(), m_szEntryMapName);
 		ToLogService("common", "ask for close entrance:position {} --> {}", GetName(), m_szEntryMapName);
@@ -304,20 +426,14 @@ bool CMapRes::DestroyEntry(void)
 	meMsg.subType = net::msg::MAPENTRY_DESTROY;
 	auto wpk = net::msg::serialize(meMsg, CMD_MT_MAPENTRY);
 
-	BEGINGETGATE();
-	GateServer	*pGateServer;
-	while (pGateServer = GETNEXTGATE())
-	{
-		pGateServer->SendData(wpk);
-		break;
-	}
-
-	return true;
+	return BroadcastMapEntryPacket(wpk, "DestroyEntry", GetName());
 }
 
 // 
 bool CMapRes::SubEntryPlayer(dbc::Short sCopyNO)
 {
+	if (!IsOperationalReady("SubEntryPlayer"))
+		return false;
 	if (!strcmp(m_szEntryMapName, ""))
 		return true;
 
@@ -330,20 +446,14 @@ bool CMapRes::SubEntryPlayer(dbc::Short sCopyNO)
 	meMsg.numPlayers = 1;
 	auto wpk = net::msg::serialize(meMsg, CMD_MT_MAPENTRY);
 
-	BEGINGETGATE();
-	GateServer	*pGateServer;
-	while (pGateServer = GETNEXTGATE())
-	{
-		pGateServer->SendData(wpk);
-		break;
-	}
-
-	return true;
+	return BroadcastMapEntryPacket(wpk, "SubEntryPlayer", GetName());
 }
 
 // 
 bool CMapRes::SubEntryCopy(dbc::Short sCopyNO)
 {
+	if (!IsOperationalReady("SubEntryCopy"))
+		return false;
 	if (!strcmp(m_szEntryMapName, ""))
 		return true;
 
@@ -358,28 +468,29 @@ bool CMapRes::SubEntryCopy(dbc::Short sCopyNO)
 	meMsg.copyNo = sCopyNO;
 	auto wpk = net::msg::serialize(meMsg, CMD_MT_MAPENTRY);
 
-	BEGINGETGATE();
-	GateServer	*pGateServer;
-	while (pGateServer = GETNEXTGATE())
-	{
-		pGateServer->SendData(wpk);
-		break;
-	}
-
-	return true;
+	return BroadcastMapEntryPacket(wpk, "SubEntryCopy", GetName());
 }
 
 bool CMapRes::SetEntryMapName(const char *szMapName)
 {
 	if (!szMapName) return false;
-	strncpy(m_szEntryMapName, szMapName, MAX_MAPNAME_LENGTH - 1);
-	m_szEntryMapName[MAX_MAPNAME_LENGTH - 1] = '\0';
+	if (strnlen_s(szMapName, MAX_MAPNAME_LENGTH) >= MAX_MAPNAME_LENGTH)
+	{
+		ToLogService("errors", "entry map name too long (max {} chars)", MAX_MAPNAME_LENGTH - 1);
+		return false;
+	}
+	strncpy_s(m_szEntryMapName, sizeof(m_szEntryMapName), szMapName, _TRUNCATE);
 
 	return true;
 }
 
 bool CMapRes::Open(void)
 {
+	if (m_bInInitConfigPhase)
+	{
+		ToLogService("errors", "map [{}] rejected Open during init/config phase", GetName());
+		return false;
+	}
 	if (m_chState == enumMAP_STATE_OPEN)
 		return true;
 
@@ -390,6 +501,11 @@ bool CMapRes::Open(void)
 
 bool CMapRes::Close(void)
 {
+	if (m_bInInitConfigPhase)
+	{
+		ToLogService("errors", "map [{}] rejected Close during init/config phase", GetName());
+		return false;
+	}
 	if (m_chState == enumMAP_STATE_CLOSE)
 	{
 		if (g_cchLogMapEntry)
@@ -426,6 +542,8 @@ bool CMapRes::Close(void)
 // 
 void CMapRes::Run(DWORD dwCurTime)
 {
+	if (!IsOperationalReady("Run"))
+		return;
 	if (!m_timeRun.IsOK(dwCurTime))
 		return;
 
@@ -448,7 +566,7 @@ void CMapRes::Run(DWORD dwCurTime)
 
 	bool bOpenEntry = false, bCloseEntry = false, bClose = false;
 	time_t	tDist = tNowTime - m_tEntryFirstTm;
-	if (m_tEntryTmDis != 0)
+	if (m_tEntryTmDis > 0)
 		tDist = tDist % m_tEntryTmDis;
 	if (m_tEntryOutTmDis == 0) // 
 		bOpenEntry = true;
@@ -502,6 +620,8 @@ void CMapRes::Run(DWORD dwCurTime)
 // 
 bool CMapRes::OpenEntry(void)
 {
+	if (!IsOperationalReady("OpenEntry"))
+		return false;
 	if (m_chEntryState == enumMAPENTRY_STATE_OPEN)
 		return true;
 
@@ -525,6 +645,8 @@ bool CMapRes::OpenEntry(void)
 // 
 bool CMapRes::CloseEntry(void)
 {
+	if (!IsOperationalReady("CloseEntry"))
+		return false;
 	if (m_chEntryState == enumMAPENTRY_STATE_ASK_OPEN)
 		return false;
 
@@ -545,6 +667,9 @@ bool CMapRes::CloseEntry(void)
 // 
 bool CMapRes::CopyClose(dbc::Short sCopyNO)
 {
+	if (!IsOperationalReady("CopyClose"))
+		return false;
+
 	if (sCopyNO >= GetCopyNum())
 		return false;
 
@@ -568,6 +693,9 @@ bool CMapRes::CopyClose(dbc::Short sCopyNO)
 
 bool CMapRes::CopyNotice(const char *szString, dbc::Short sCopyNO)
 {
+	if (!IsOperationalReady("CopyNotice"))
+		return false;
+
 	if (sCopyNO >= GetCopyNum())
 		return false;
 
@@ -580,46 +708,80 @@ bool CMapRes::CopyNotice(const char *szString, dbc::Short sCopyNO)
 	return true;
 }
 
-// 
+//
 bool CMapRes::ReleaseCopy(dbc::Short sCopyNO)
 {
+	if (!IsOperationalReady("ReleaseCopy"))
+		return false;
+	if (sCopyNO < 0)
+	{
+		ToLogService("errors", "ReleaseCopy called with negative copyNo {}", sCopyNO);
+		return false;
+	}
+	if (sCopyNO >= GetCopyNum())
+		return false;
 	return SubEntryCopy(sCopyNO);
 }
 
 void CMapRes::CheckEntryState(dbc::Char chState)
 {
-	if (chState == enumMAPENTRY_STATE_OPEN)
+	if (!IsOperationalReady("CheckEntryState"))
+		return;
+
+	if (m_bInEntryStateTransition)
 	{
-		if (m_chEntryState == enumMAPENTRY_STATE_ASK_OPEN)
+		m_chPendingEntryState = chState;
+		m_bHasPendingEntryState = true;
+		ToLogService("common", "map [{}] queued nested entry state {}", GetName(), static_cast<int>(chState));
+		return;
+	}
+
+	ScopedBoolFlag entryTransition(m_bInEntryStateTransition);
+	dbc::Char stateToProcess = chState;
+	for (int guard = 0; guard < 8; ++guard)
+	{
+		m_bHasPendingEntryState = false;
+
+		if (stateToProcess == enumMAPENTRY_STATE_OPEN)
 		{
-			m_chEntryState = chState;
-			Open();
+			if (m_chEntryState == enumMAPENTRY_STATE_ASK_OPEN)
+			{
+				m_chEntryState = stateToProcess;
+				Open();
+			}
+			else
+			{
+			}
+
+			for (Short i = 0; i < m_sMapCpyNum; i++)
+			{
+				if (GetCopyStartType() == enumMAPCOPY_START_NOW)
+					m_pCMapCopy[i].Open();
+			}
 		}
-		else // 
+		else if (stateToProcess == enumMAPENTRY_STATE_CLOSE_SUC)
 		{
+			if (m_chEntryState == enumMAPENTRY_STATE_ASK_CLOSE)
+			{
+				m_chEntryState = stateToProcess;
+			}
+			else
+			{
+			}
+
+			if (m_chState == enumMAP_STATE_ASK_CLOSE)
+			{
+				Close();
+			}
 		}
 
-		for (Short i = 0; i < m_sMapCpyNum; i++)
-		{
-			if (GetCopyStartType() == enumMAPCOPY_START_NOW)
-				m_pCMapCopy[i].Open();
-		}
+		if (!m_bHasPendingEntryState)
+			return;
+		stateToProcess = m_chPendingEntryState;
 	}
-	else if (chState == enumMAPENTRY_STATE_CLOSE_SUC)
-	{
-		if (m_chEntryState == enumMAPENTRY_STATE_ASK_CLOSE)
-		{
-			m_chEntryState = chState;
-		}
-		else // 
-		{
-		}
 
-		if (m_chState == enumMAP_STATE_ASK_CLOSE)
-		{
-			Close();
-		}
-	}
+	ToLogService("errors", "map [{}] dropped nested entry state after recursion guard limit", GetName());
+	m_bHasPendingEntryState = false;
 }
 
 // 
@@ -645,7 +807,7 @@ SubMap* CMapRes::GetNextUsedCopy(void)
 
 mission::CNpc* CMapRes::FindNpc( const char szName[] )
 {
-	if( szName )
+	if( szName && m_pNpcSpawn )
 	{
 		return m_pNpcSpawn->FindNpc( szName );
 	}
@@ -675,8 +837,13 @@ Long CAreaData::Init(_TCHAR *chFile)
 	unsigned int nWidth, nHeight;
 	s_getAttribFileInfo(m_nID, nWidth, nHeight);
 
-	m_sUnitCountX = (Short)nWidth;
-	m_sUnitCountY = (Short)nHeight;
+	if (nWidth > 32767 || nHeight > 32767)
+	{
+		ToLogService("errors", "area dimensions too large: {}x{}", nWidth, nHeight);
+		return 0;
+	}
+	m_sUnitCountX = static_cast<Short>(nWidth);
+	m_sUnitCountY = static_cast<Short>(nHeight);
 
 	return 1;
 }
@@ -693,22 +860,22 @@ bool CAreaData::GetUnitSize(Short *psWidth, Short *psHeight)
 	return true;
 }
 
-bool CAreaData::GetUnitAttr(Short sUnitX, Short sUnitY, uShort &usAttribute)
+bool CAreaData::GetUnitAttr(Long lUnitX, Long lUnitY, uShort &usAttribute)
 {
 	if (m_nID == -1)
 		return false;
-	//if (!IsValidPos(sUnitX, sUnitY))
-	//	return false;
-	return s_getTileAttrib(m_nID, sUnitX, sUnitY, usAttribute);
+	if (!IsValidPos(lUnitX, lUnitY))
+		return false;
+	return s_getTileAttrib(m_nID, static_cast<Short>(lUnitX), static_cast<Short>(lUnitY), usAttribute);
 }
 
-bool CAreaData::GetUnitIsland(Short sUnitX, Short sUnitY, uChar &uchIsland)
+bool CAreaData::GetUnitIsland(Long lUnitX, Long lUnitY, uChar &uchIsland)
 {
 	if (m_nID == -1)
 		return false;
-	//if (!IsValidPos(sUnitX, sUnitY))
-	//	return false;
-	return s_getTileIsland(m_nID, sUnitX, sUnitY, uchIsland);
+	if (!IsValidPos(lUnitX, lUnitY))
+		return false;
+	return s_getTileIsland(m_nID, static_cast<Short>(lUnitX), static_cast<Short>(lUnitY), uchIsland);
 }
 
 //=============================================================================
@@ -730,8 +897,10 @@ void CMapID::Clear()
 
 BOOL CMapID::AddInfo( const char szMap[], BYTE byID )
 {
+	if (m_byNumMap >= 254)
+		return FALSE;
 	MAP_INFO info{};
-	strncpy( info.szMap, szMap, MAX_MAPNAME_LENGTH - 1 );
+	strncpy_s( info.szMap, sizeof(info.szMap), szMap, _TRUNCATE );
 	info.byID = byID;
 	info.pMap = nullptr;
 	m_MapInfo.push_back(info);
@@ -741,9 +910,9 @@ BOOL CMapID::AddInfo( const char szMap[], BYTE byID )
 
 BOOL CMapID::GetID( const char szMap[], BYTE& byID )
 {
-	for( BYTE b = 0; b < m_byNumMap; b++ )
+	for (size_t b = 0; b < m_MapInfo.size(); b++)
 	{
-		if( strcmp( m_MapInfo[b].szMap, szMap ) == 0 )
+		if (strcmp(m_MapInfo[b].szMap, szMap) == 0)
 		{
 			byID = m_MapInfo[b].byID;
 			return TRUE;
@@ -754,9 +923,9 @@ BOOL CMapID::GetID( const char szMap[], BYTE& byID )
 
 CMapRes* CMapID::GetMap( BYTE byID )
 {
-	for( BYTE b = 0; b < m_byNumMap; b++ )
+	for (size_t b = 0; b < m_MapInfo.size(); b++)
 	{
-		if( byID == m_MapInfo[b].byID )
+		if (byID == m_MapInfo[b].byID)
 		{
 			return m_MapInfo[b].pMap;
 		}
@@ -766,9 +935,9 @@ CMapRes* CMapID::GetMap( BYTE byID )
 
 BOOL CMapID::SetMap( BYTE byID, CMapRes* pMap )
 {
-	for( BYTE b = 0; b < m_byNumMap; b++ )
+	for (size_t b = 0; b < m_MapInfo.size(); b++)
 	{
-		if( byID == m_MapInfo[b].byID )
+		if (byID == m_MapInfo[b].byID)
 		{
 			m_MapInfo[b].pMap = pMap;
 			return TRUE;

@@ -97,11 +97,10 @@ inline const char* g_GameGateConnError( int error_code )
 #define GETNEXTGATE() g_gmsvr->GetNextGate()
 
 /// Sanity check for pointer values received from network.
-/// Rejects null, kernel-space (>0x7FFFFFFF on Win32), and unaligned pointers.
+/// Rejects null and unaligned pointers. Caller must still verify ownership.
 inline bool IsValidNetworkPointer(std::uintptr_t addr) {
 	if (addr == 0) return false;
-	if (addr > 0x7FFFFFFFu) return false;
-	if (addr % 4 != 0) return false;
+	if (addr % alignof(void*) != 0) return false;
 	return true;
 }
 

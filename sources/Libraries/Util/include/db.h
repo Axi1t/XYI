@@ -13,6 +13,8 @@
 #include "sql.h"
 #include "sqltypes.h"
 #include "sqlext.h"
+#include <mutex>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -44,6 +46,7 @@ public:
 	bool begin_tran();
 	bool commit_tran();
 	bool rollback();
+	std::recursive_mutex& connection_mutex();
 
 protected:
 	bool _connect(std::string& errinfo);
@@ -57,6 +60,9 @@ private:
 	bool _dump_errinfo;
     bool _connected;
 	std::string _connstr;
+	std::recursive_mutex _mutex;
+	std::thread::id _transaction_owner;
+	unsigned int _transaction_depth;
 
     SQLHENV _henv;
     SQLHDBC _hdbc;
@@ -220,4 +226,3 @@ public:
 };
 
 #endif //_DB_H_
-

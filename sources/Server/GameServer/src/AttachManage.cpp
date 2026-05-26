@@ -26,6 +26,10 @@ CConjureMgr::~CConjureMgr()
 
 void CConjureMgr::Add(CAttachable *pCAttach)
 {
+	if (!pCAttach)
+	{
+		return;
+	}
 	if (m_pCLstTail)
 	{
 		pCAttach->m_pCConjureLast = m_pCLstTail;
@@ -65,6 +69,10 @@ void CConjureMgr::Delete(CAttachable *pCAttach)
 
 bool CConjureMgr::SetLeader(CAttachable *pCAttach)
 {
+	if (!pCAttach)
+	{
+		return false;
+	}
 	bool	bRet = false;
 
 	if (!m_pCLstHead)
@@ -183,6 +191,10 @@ void CPassengerMgr::Finally()
 
 void CPassengerMgr::Add(CAttachable *pCAttach)
 {
+	if (!pCAttach)
+	{
+		return;
+	}
 	if (m_pCLstTail)
 	{
 		pCAttach->m_pCPassengerLast = m_pCLstTail;
@@ -224,6 +236,10 @@ void CPassengerMgr::Delete(CAttachable *pCAttach)
 
 bool CPassengerMgr::SetLeader(CAttachable *pCAttach)
 {
+	if (!pCAttach)
+	{
+		return false;
+	}
 	bool	bRet = false;
 
 	if (!m_pCLstHead)

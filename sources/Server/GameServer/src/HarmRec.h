@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "GameApp.h"
+#include <atomic>
 
 //  -
 
@@ -8,7 +9,7 @@
 #define MAX_VALID_CNT   8
 
 
-extern BOOL g_bLogHarmRec;
+extern std::atomic_bool g_bLogHarmRec;
 
 struct SHarmRec // 
 {
@@ -113,7 +114,11 @@ inline void CHateMgr::ClearHarmRecByCha(CCharacter *pAtk)
 
 inline void CHateMgr::AddHarm(CCharacter *pAtk, short sHarm, DWORD dwID)
 {
-	if(g_bLogHarmRec)
+	if (!pAtk)
+	{
+		return;
+	}
+	if(g_bLogHarmRec.load(std::memory_order_relaxed))
 	{
 		//LG("harm", ", [%s], %d\n", pAtk->GetName(), sHarm);
 		ToLogService("common", "begin to add harm, attacker[{}], harm{}", pAtk->GetName(), sHarm);
@@ -129,7 +134,7 @@ inline void CHateMgr::AddHarm(CCharacter *pAtk, short sHarm, DWORD dwID)
 			if(pHarm->btValid < MAX_VALID_CNT)
 			{
 				pHarm->btValid++;
-				if(g_bLogHarmRec)
+				if(g_bLogHarmRec.load(std::memory_order_relaxed))
 				{
 					//LG("harm", "[%s], =%dvalid=%d\n", pAtk->GetName(), pHarm->sHarm, pHarm->btValid);
 					ToLogService("common", "attacker[{}], accunulative harm={}, valid={}", pAtk->GetName(), pHarm->sHarm, pHarm->btValid);
@@ -151,7 +156,7 @@ inline void CHateMgr::AddHarm(CCharacter *pAtk, short sHarm, DWORD dwID)
 			pHarm->btValid = 3;
 			pHarm->dwID    = dwID;
 			pHarm->dwTime  = g_pGameApp->m_dwRunCnt;
-			if(g_bLogHarmRec)
+			if(g_bLogHarmRec.load(std::memory_order_relaxed))
 			{
 				//LG("harm", "[%s],  = %d\n", pAtk->GetName(), pHarm->sHarm);
 				ToLogService("common", "add new attacker[{}], harm = {}", pAtk->GetName(), pHarm->sHarm);
@@ -161,9 +166,13 @@ inline void CHateMgr::AddHarm(CCharacter *pAtk, short sHarm, DWORD dwID)
 	}
 }
 
-// 
+//
 inline void CHateMgr::AddHate(CCharacter *pAtk, short sHate, DWORD dwID)
 {
+	if (!pAtk)
+	{
+		return;
+	}
 	for(int i = 0; i < MAX_HARM_REC; i++)
 	{
 		SHarmRec *pHarm = &_HarmRec[i];
@@ -259,7 +268,7 @@ inline void CHateMgr::UpdateHarmRec(CCharacter *pSelf)
 		_dwLastSortTick = dwCurTick;
 
 		qsort(&_HarmRec, MAX_HARM_REC, sizeof(SHarmRec), CompareHarm);
-		if(g_bLogHarmRec)
+		if(g_bLogHarmRec.load(std::memory_order_relaxed))
 		{
 			DebugNotice(pSelf);
 		}
@@ -283,10 +292,11 @@ inline void CHateMgr::UpdateHarmRec(CCharacter *pSelf)
 					pHarm->pAtk   = NULL;
 					pHarm->dwID   = 0;
 				}
-				if(g_bLogHarmRec)
+				if(g_bLogHarmRec.load(std::memory_order_relaxed))
 				{
 					//LG("harm", "[%s]valid--, valid = %d\n", pHarm->pAtk->GetName(), pHarm->btValid);
-					ToLogService("common", "attacker[{}], valid--, valid = {}", pHarm->pAtk->GetName(), pHarm->btValid);
+					const char* pszAtkName = pHarm->pAtk ? pHarm->pAtk->GetName() : "<null>";
+					ToLogService("common", "attacker[{}], valid--, valid = {}", pszAtkName, pHarm->btValid);
 				}
 			}
 		}
@@ -295,6 +305,8 @@ inline void CHateMgr::UpdateHarmRec(CCharacter *pSelf)
 
 inline void CHateMgr::DebugNotice(CCharacter *pSelf)
 {
+	if (!pSelf)
+		return;
 	std::string strNotice = pSelf->GetName();
 	//strNotice+=":";
 	strNotice+=RES_STRING(GM_HARMREC_H_00001);
@@ -303,7 +315,7 @@ inline void CHateMgr::DebugNotice(CCharacter *pSelf)
 	for(int i = 0; i < MAX_HARM_REC; i++)
 	{
 		SHarmRec *pHarm = &_HarmRec[i];
-		if(pHarm->btValid > 0)
+		if(pHarm->btValid > 0 && pHarm->pAtk)
 		{
 			if (_snprintf_s(szHate, sizeof(szHate), _TRUNCATE, ",%d(time=%d)", pHarm->sHate, pHarm->dwTime) < 0) szHate[0] = '\0';
 			strNotice+="[";
@@ -320,4 +332,3 @@ inline void CHateMgr::DebugNotice(CCharacter *pSelf)
 		g_pGameApp->WorldNotice((char*)(strNotice.c_str()));
 	}
 }
-

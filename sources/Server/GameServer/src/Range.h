@@ -112,6 +112,58 @@ inline BOOL LineIntersection(float *pv1,float *pv2, float *pv3, float *pv4, BOOL
 	}
  }
 
+inline BOOL LineIntersection(double *pv1,double *pv2, double *pv3, double *pv4, BOOL bline)
+{
+    if( (*pv1>*pv3 && *pv1>*pv4) && (*pv2>*pv3 && *pv2>*pv4) )
+        return FALSE;
+    else if( *pv1<*pv3 && *pv1<*pv4 && *pv2<*pv3 && *pv2<*pv4 )
+        return FALSE;
+    else if( *(pv1+1)>*(pv3+1) && *(pv1+1)>*(pv4+1) && *(pv2+1)>*(pv3+1) && *(pv2+1)>*(pv4+1) )
+        return FALSE;
+    else if( *(pv1+1)<*(pv3+1) && *(pv1+1)<*(pv4+1) && *(pv2+1)<*(pv3+1) && *(pv2+1)<*(pv4+1) )
+        return FALSE;
+
+
+	double t1, t2;
+
+    double a1, a2, b1, b2, c1, c2, d1, d2;
+
+	a1 = *(pv2)  - *(pv1);
+    b1 = *(pv1);
+    c1 = *(pv2+1)- *(pv1+1);
+    d1 = *(pv1+1);
+
+    a2 = *(pv4)  - *(pv3);
+    b2 = *(pv3);
+    c2 = *(pv4+1)- *(pv3+1);
+    d2 = *(pv3+1);
+
+    if(a1*c2 == a2*c1)          return FALSE;
+
+    t2 = (b1*c1 + a1*d2 - a1*d1 - b2*c1) / (a2*c1 - a1*c2);
+
+    if(a1)
+        t1 = (a2*t2 + b2 - b1) / a1;
+    else if(c1)
+        t1 = (c2*t2 + d2 - d1) / c1;
+    else
+        return FALSE;
+
+    if(bline)
+	{
+         return TRUE;
+    }
+    else
+	{
+        if( t1>=0&&t1<=1 && t2>=0&&t2<=1 )
+		{
+            return TRUE;
+        }
+        else
+            return FALSE;
+	}
+}
+
 // --------------------------------------------------------------------------------------------
 
 

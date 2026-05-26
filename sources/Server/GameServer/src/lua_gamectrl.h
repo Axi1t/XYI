@@ -10,7 +10,7 @@
 #pragma warning(disable: 4800)
 
 //    Lua-
-#define PARAM_ERROR        { ToLogService("lua", LogLevel::Error, "lua extend function[{}] param number or type error!", __FUNCTION__); }
+#define PARAM_ERROR        do { ToLogService("lua", LogLevel::Error, "lua extend function[{}] param number or type error!", __FUNCTION__); } while (0);
 #define MAP_NULL_ERROR     { ToLogService("lua", LogLevel::Error, "lua extend function[{}] nonce map is null", __FUNCTION__); }
 #define CHECK_MAP          { if(g_pScriptMap==NULL) { MAP_NULL_ERROR return 0; }				    }
 #define PARAM_LG_ERROR		 THROW_EXCP( excp, RES_STRING(GM_LUA_GAMECTRL_H_00001) );
@@ -19,21 +19,24 @@
 //--------------------------NPC-----------------------------
 struct SHelpNPC {
 	char szName[32];
-	CCharacter* pNPC;
+	unsigned long ulID;
+	long lHandle;
 
 	SHelpNPC() {
 		szName[0] = '\0';
-		pNPC = NULL;
+		ulID = 0;
+		lHandle = 0;
 	}
 };
 
-extern std::list<CCharacter*> g_HelpNPCList;
+extern std::list<SHelpNPC> g_HelpNPCList;
 const char* FindHelpInfo(const char* pszKey);
 void AddHelpInfo(const char* pszKey, const char* pszInfo);
 void AddHelpInfo(const std::string& key, const std::string& text);
 void AddHelpNPC_typed(const std::string& name);
 void AddMonsterHelp(int nScriptID, int x, int y);
 void AddHelpNPC(CCharacter* pNPC);
+bool ResolveFirstHelpNPC(SHelpNPC& helpNpc);
 //--------------------------------------------------------------------
 
 #define PI 3.1415926
@@ -112,7 +115,7 @@ extern const char* GetResPath(const char*);
 extern lua_State* g_pLuaState;
 
 void RegisterLuaAI(lua_State* L);
-void ReloadAISdk();
+BOOL ReloadAISdk();
 
 #define CHA_CHA     0 //
 #define CHA_SYS     1 //     (, )

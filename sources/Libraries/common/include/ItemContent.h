@@ -238,6 +238,15 @@ inline bool SItemGrid::SetInstAttr(long lAttrID, short sAttr)
 				goto ItemAttrSetSuc;
 			}
 		}
+		for (int i = 0; i < defITEM_INSTANCE_ATTR_NUM; i++)
+		{
+			if (sInstAttr[i][0] == 0)
+			{
+				sInstAttr[i][0] = static_cast<short>(lAttrID);
+				sInstAttr[i][1] = sAttr;
+				goto ItemAttrSetSuc;
+			}
+		}
 	}
 
 	return false;

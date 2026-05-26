@@ -35,11 +35,12 @@ void CCharacter::Run(DWORD dwCurTime)
 	{
 		if (CheckLifeTime()) // 
 		{
-			if (m_HostCha && m_HostCha->IsPlayerCha())
+			CCharacter* pHostCha = ResolveHostCha();
+			if (pHostCha && pHostCha->IsPlayerCha())
 			{
-				int nPetNum = m_HostCha->GetPlyMainCha()->GetPetNum();
+				int nPetNum = pHostCha->GetPlyMainCha()->GetPetNum();
 				if (nPetNum > 0)
-					m_HostCha->GetPlyMainCha()->SetPetNum(nPetNum - 1);
+					pHostCha->GetPlyMainCha()->SetPetNum(nPetNum - 1);
 			}
 			//
 			g_luaAPI.Call("event_cha_lifetime", static_cast<CCharacter*>(this));

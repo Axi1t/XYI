@@ -12,6 +12,10 @@
 #include "Entity.h"
 #include "Item.h"
 #include "StateCell.h"
+#include <algorithm>
+#include <cstddef>
+#include <unordered_set>
+#include <vector>
 
 // 
 class CEyeshotCell
@@ -30,6 +34,7 @@ public:
 	void	EnterEyeshot(Entity *pCEnt);
 	void	OutEyeshot(Entity *pCEnt);
 	void	RefreshEyeshot(Entity *pCEnt, bool bToEyeshot, bool bToNoHide, bool bToNoShow);
+	void	RepairCharacterList(long lMaxCount = 100000);
 
 	void	BeginGetCha(void) {m_pCChaSearch = m_pCChaL;} // .
 	CCharacter*	GetNextCha(void); // 
@@ -144,6 +149,38 @@ inline void CEyeshotCell::DelEntity(Entity *pCEnt)
 		m_lItemCount--;
 }
 
+inline void CEyeshotCell::RepairCharacterList(long lMaxCount)
+{
+	long lCount = 0;
+	CCharacter *pCur = m_pCChaL;
+	CCharacter *pLast = 0;
+	while (pCur && lCount < lMaxCount)
+	{
+		lCount++;
+		pLast = pCur;
+		Entity *pNext = pCur->m_pCEyeshotCellNext;
+		if (!pNext)
+		{
+			pCur = 0;
+			break;
+		}
+		CCharacter *pNextCha = pNext->IsCharacter();
+		if (!pNextCha)
+		{
+			pCur->m_pCEyeshotCellNext = 0;
+			pCur = 0;
+			break;
+		}
+		pCur = pNextCha;
+	}
+	if (pCur && pLast)
+	{
+		pLast->m_pCEyeshotCellNext = 0;
+	}
+	m_lChaCount = lCount;
+	m_pCChaSearch = m_pCChaL;
+}
+
 //=============================================================================
 // 
 class CActEyeshotCell
@@ -160,16 +197,28 @@ public:
 protected:
 
 private:
+	enum { MAX_ACTIVE_CELL_SNAPSHOT = 100000 };
+
 	CEyeshotCell* m_pHead{};
 
 	CEyeshotCell* m_pCur{};
 
 	long			m_lCount{};
 
+	std::vector<CEyeshotCell*> m_snapshot;
+	std::size_t m_snapshotIndex{};
+
 };
 
 inline void CActEyeshotCell::Add(CEyeshotCell *pObj)
 {
+	if (!pObj)
+		return;
+	if (m_pHead == pObj || pObj->m_pCLast || pObj->m_pCNext)
+	{
+		ToLogService("errors", LogLevel::Error, "when add eyeshot cell[{},{}] to active list, find it is not break away foregone active list", pObj->m_sPosX, pObj->m_sPosY);
+		return;
+	}
 	pObj->m_pCLast = 0;
 	if (pObj->m_pCNext = m_pHead)
 		m_pHead->m_pCLast = pObj;
@@ -182,8 +231,17 @@ inline void CActEyeshotCell::Del(CEyeshotCell *pObj)
 {
 	if (!pObj)
 		return;
+	CEyeshotCell* pNext = pObj->m_pCNext;
+	std::vector<CEyeshotCell*>::iterator snapshotIt = std::find(m_snapshot.begin(), m_snapshot.end(), pObj);
+	if (snapshotIt != m_snapshot.end())
+	{
+		const std::size_t erasedIndex = static_cast<std::size_t>(snapshotIt - m_snapshot.begin());
+		m_snapshot.erase(snapshotIt);
+		if (erasedIndex < m_snapshotIndex && m_snapshotIndex > 0)
+			--m_snapshotIndex;
+	}
 	if (m_pCur == pObj)
-		m_pCur = pObj->m_pCNext;
+		m_pCur = (m_snapshotIndex < m_snapshot.size()) ? m_snapshot[m_snapshotIndex] : pNext;
 
 	if (pObj->m_pCLast)
 		pObj->m_pCLast->m_pCNext = pObj->m_pCNext;
@@ -197,21 +255,62 @@ inline void CActEyeshotCell::Del(CEyeshotCell *pObj)
 	pObj->m_pCNext = 0;
 	pObj->m_pCLast = 0;
 
-	m_lCount--;
+	if (m_lCount > 0)
+		m_lCount--;
+	else
+		m_lCount = 0;
 }
 
 inline void CActEyeshotCell::BeginGet()
 {
-	m_pCur = m_pHead;
+	m_snapshot.clear();
+	m_snapshotIndex = 0;
+	m_pCur = 0;
+
+	if (m_lCount > 0 && m_lCount < MAX_ACTIVE_CELL_SNAPSHOT)
+		m_snapshot.reserve(static_cast<std::size_t>(m_lCount));
+
+	CEyeshotCell* pCur = m_pHead;
+	long lScanCount = 0;
+	bool bCountMismatchLogged = false;
+	std::unordered_set<CEyeshotCell*> seen;
+	if (m_lCount > 0 && m_lCount < MAX_ACTIVE_CELL_SNAPSHOT)
+		seen.reserve(static_cast<std::size_t>(m_lCount));
+	while (pCur)
+	{
+		if (++lScanCount > MAX_ACTIVE_CELL_SNAPSHOT)
+		{
+			ToLogService("errors", LogLevel::Error, "eyeshot active cell snapshot exceeded max count {}", static_cast<long>(MAX_ACTIVE_CELL_SNAPSHOT));
+			break;
+		}
+		if (!seen.insert(pCur).second)
+		{
+			ToLogService("errors", LogLevel::Error, "eyeshot active cell snapshot detected loop at cell[{},{}]", pCur->m_sPosX, pCur->m_sPosY);
+			break;
+		}
+		if (!bCountMismatchLogged && m_lCount > 0 && lScanCount > m_lCount)
+		{
+			bCountMismatchLogged = true;
+			ToLogService("errors", LogLevel::Error, "eyeshot active cell count mismatch expected {}, snapshot scan exceeds it", m_lCount);
+		}
+		m_snapshot.push_back(pCur);
+		pCur = pCur->m_pCNext;
+	}
+
+	if (!m_snapshot.empty())
+		m_pCur = m_snapshot[0];
 }
 
 inline CEyeshotCell* CActEyeshotCell::GetNext()
 {
-	CEyeshotCell	*pRet = m_pCur;
+	if (m_snapshotIndex >= m_snapshot.size())
+	{
+		m_pCur = 0;
+		return 0;
+	}
 
-	if (m_pCur)
-		m_pCur = m_pCur->m_pCNext;
-
+	CEyeshotCell* pRet = m_snapshot[m_snapshotIndex++];
+	m_pCur = (m_snapshotIndex < m_snapshot.size()) ? m_snapshot[m_snapshotIndex] : 0;
 	return pRet;
 }
 

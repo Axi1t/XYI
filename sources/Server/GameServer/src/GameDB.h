@@ -1,6 +1,11 @@
-﻿#include "Util.h"
+﻿#pragma once
+
+#include "Util.h"
 #include "GameAppNet.h"
 #include "Player.h"
+#include <deque>
+#include <mutex>
+#include <string>
 
 #define defCHA_TABLE_VER		110
 #define defCHA_TABLE_NEW_VER	111
@@ -253,7 +258,7 @@ public:
 	bool ReadKitbagTmpData(long lRecDBID, std::string& strData);
 	bool SaveKitbagTmpData(long lRecDBID, const std::string& strData);
 	bool ReadBankData(CPlayer *pCPly, char chBankNO = -1);
-	bool SaveBankData(CPlayer *pCPly, char chBankNO = -1);
+	bool SaveBankData(CPlayer *pCPly, char chBankNO = -1, bool bResetSaveFlagOnSuccess = true);
 };
 
 class CTableMapMask : public cfl_rs
@@ -272,18 +277,33 @@ public:
 	bool GetColNameByMapName(const char *szMapName, char *szColName, long lColNameLen);
 
 	void HandleSaveList();
-	void AddSaveQuest(const char *pszSQL);
+	struct SSaveRequest
+	{
+		std::string columnName;
+		std::string content;
+		long dbID = 0;
+		long chaID = 0;
+	};
+
+	void AddSaveQuest(const SSaveRequest& request);
 	void SaveAll();
 
 protected:
 
-	BOOL			_ExecSQL(const char *pszSQL);
-	std::list<std::string>	_SaveMapMaskList;  // 
+	BOOL			_ExecSaveRequest(const SSaveRequest& request);
+	std::deque<SSaveRequest>	_SaveMapMaskQueue;
+	std::mutex		_SaveMapMaskMutex;
 };
 
-void inline CTableMapMask::AddSaveQuest(const char *pszSQL)
+void inline CTableMapMask::AddSaveQuest(const SSaveRequest& request)
 {
-	_SaveMapMaskList.push_back(pszSQL);
+	if (request.columnName.empty())
+	{
+		return;
+	}
+
+	std::lock_guard<std::mutex> lock(_SaveMapMaskMutex);
+	_SaveMapMaskQueue.push_back(request);
 }
 
 
@@ -314,7 +334,7 @@ public:
 
 	bool Init(void);
 	BOOL Create( DWORD& dwBoatID, const BOAT_DATA& Data );
-	BOOL GetBoat( CCharacter& Boat );
+	BOOL GetBoat( CCharacter& Boat, DWORD dwExpectedOwnerID, std::string* pSkillState = nullptr );
 	BOOL SaveBoat( CCharacter& Boat, char chSaveType );
 	BOOL SaveBoatTempData( CCharacter& Boat, BYTE byIsDeleted = 0 );
 	BOOL SaveBoatTempData( DWORD dwBoatID, DWORD dwOwnerID, BYTE byIsDeleted = 0 );
@@ -354,6 +374,8 @@ public:
 	bool GetGuildBank(uLong guildid, CKitbag* bag);
 	
 	bool UpdateGuildBank(uLong guildid, CKitbag* bag);
+	bool UpdateGuildBankAndLog(uLong guildid, CKitbag* bag, const std::vector<BankLog>& log);
+	bool UpdateGuildBankAndAppendLog(uLong guildid, CKitbag* bag, const BankLog* logEntry);
 	int GetGuildLeaderID(uLong guildid);
 
 	bool SetGuildLog(std::vector<BankLog> log, uLong guildid);
@@ -362,6 +384,8 @@ public:
 
 
 	bool UpdateGuildBankGold(int guildID, int money);
+	bool UpdateGuildBankGoldAndLog(int guildID, int money, const std::vector<BankLog>& log);
+	bool UpdateGuildBankGoldAndAppendLog(int guildID, int money, const BankLog& logEntry);
 	unsigned long long GetGuildBankGold(uLong guildid);
 	
 	bool GetGuildInfo(CCharacter* pCha, uLong guildid );
@@ -1087,9 +1111,9 @@ public:
 	{
 		return _tab_boat->Create( dwBoatID, Data );
 	}
-	BOOL GetBoat( CCharacter& Boat )
+	BOOL GetBoat( CCharacter& Boat, DWORD dwExpectedOwnerID, std::string* pSkillState = nullptr )
 	{
-		return _tab_boat->GetBoat( Boat );
+		return _tab_boat->GetBoat( Boat, dwExpectedOwnerID, pSkillState );
 	}
 	BOOL SaveBoat( CCharacter& Boat, char chSaveType )
 	{
@@ -1122,6 +1146,15 @@ public:
 		return _tab_gld->UpdateGuildBank(guildid, bag);
 	}
 
+	bool UpdateGuildBankAndLog(uLong guildid, CKitbag * bag, const std::vector<CTableGuild::BankLog>& log)
+	{
+		return _tab_gld->UpdateGuildBankAndLog(guildid, bag, log);
+	}
+	bool UpdateGuildBankAndAppendLog(uLong guildid, CKitbag * bag, const CTableGuild::BankLog* logEntry)
+	{
+		return _tab_gld->UpdateGuildBankAndAppendLog(guildid, bag, logEntry);
+	}
+
 
 	bool SetGuildLog(std::vector<CTableGuild::BankLog> log, uLong guildid)
 	{
@@ -1143,6 +1176,14 @@ public:
 	bool UpdateGuildBankGold(int guildID, int money)
 	{
 		return _tab_gld->UpdateGuildBankGold(guildID, money);
+	}
+	bool UpdateGuildBankGoldAndLog(int guildID, int money, const std::vector<CTableGuild::BankLog>& log)
+	{
+		return _tab_gld->UpdateGuildBankGoldAndLog(guildID, money, log);
+	}
+	bool UpdateGuildBankGoldAndAppendLog(int guildID, int money, const CTableGuild::BankLog& logEntry)
+	{
+		return _tab_gld->UpdateGuildBankGoldAndAppendLog(guildID, money, logEntry);
 	}
 
 	int GetGuildLeaderID(uLong guildid)
@@ -1274,6 +1315,21 @@ public:
 	// Add by lark.li 20080324 begin
 	void ExecTradeLogSQL(const char* gameServerName, const char* action, const char *pszChaFrom, const char *pszChaTo, const char *pszTrade)
 	{
+		const auto escapeSqlLiteral = [](const char* value) {
+			std::string escaped;
+			if (!value)
+				return escaped;
+			escaped.reserve(strlen(value) + 8);
+			for (const char* current = value; *current != '\0'; ++current)
+			{
+				if (*current == '\'')
+					escaped += "''";
+				else
+					escaped.push_back(*current);
+			}
+			return escaped;
+		};
+
 		time_t ltime;
 		time(&ltime);
 
@@ -1284,7 +1340,17 @@ public:
 
 		char sql[1024];
 		memset(sql, 0, sizeof(sql));
-		if (_snprintf_s(sql, sizeof(sql), _TRUNCATE, "insert into Trade_Log(ExecuteTime,GameServer,[Action],[From],[To],Memo) values ('%s','%s','%s','%s','%s','%s')", time, gameServerName, action, pszChaFrom, pszChaTo, pszTrade) < 0) return;
+		const std::string escGameServerName = escapeSqlLiteral(gameServerName);
+		const std::string escAction = escapeSqlLiteral(action);
+		const std::string escChaFrom = escapeSqlLiteral(pszChaFrom);
+		const std::string escChaTo = escapeSqlLiteral(pszChaTo);
+		const std::string escTrade = escapeSqlLiteral(pszTrade);
+		if (_snprintf_s(sql, sizeof(sql), _TRUNCATE, "insert into Trade_Log(ExecuteTime,GameServer,[Action],[From],[To],Memo) values ('%s','%s','%s','%s','%s','%s')",
+			time, escGameServerName.c_str(), escAction.c_str(), escChaFrom.c_str(), escChaTo.c_str(), escTrade.c_str()) < 0)
+		{
+			ToLogService("db", LogLevel::Error, "trade log SQL truncated, skip write");
+			return;
+		}
 		
 		ExecLogSQL(sql);
 	}
@@ -1294,11 +1360,15 @@ public:
 
 	bool	LockItem(	SItemGrid*	sig,	int	iChaId	)
 	{
+		ToLogService("common", "GameDB::LockItem forwarding request. has_item={}, current_db_id={}, character_id={}",
+			sig != nullptr, sig != nullptr ? sig->dwDBID : 0, iChaId);
 		return	_tab_item->LockItem(	sig,	iChaId	);
 	};
 
 	bool	UnlockItem( SItemGrid* sig, int iChaId )
 	{
+		ToLogService("common", "GameDB::UnlockItem forwarding request. has_item={}, current_db_id={}, character_id={}",
+			sig != nullptr, sig != nullptr ? sig->dwDBID : 0, iChaId);
 		return _tab_item->UnlockItem( sig, iChaId );
 	};
 
@@ -1331,4 +1401,3 @@ protected:
 
 
 extern CGameDB game_db;
-

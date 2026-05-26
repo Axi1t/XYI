@@ -105,7 +105,6 @@ void CDynMapEntryCell::SynCopyRun(dbc::Short sCopyID, dbc::Char chCdtType, dbc::
 	while (pGateServer = GETNEXTGATE())
 	{
 		pGateServer->SendData(wpk);
-		break;
 	}
 }
 
@@ -187,8 +186,7 @@ void	g_SetTeamFightMapName(const char *cszMapName)
 {
 	if (cszMapName)
 	{
-		strncpy(g_szTFightMapName, cszMapName, MAX_MAPNAME_LENGTH - 1);
-		g_szTFightMapName[MAX_MAPNAME_LENGTH - 1] = '\0';
+		strncpy_s(g_szTFightMapName, sizeof(g_szTFightMapName), cszMapName, _TRUNCATE);
 	}
 	else
 	{

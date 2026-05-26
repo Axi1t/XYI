@@ -1,7 +1,7 @@
 ﻿// GameServer.cpp : Defines the entry point for the console application.
 //
 
-#include "stdafx.h"                           
+#include "stdafx.h"
 
 #include "GameAppNet.h"
 #include "GameApp.h"
@@ -10,6 +10,13 @@
 #include "CrushSystem.h"
 #include "GameDB.h"
 
+// AUD-FIX: Link common Windows, networking, and database libraries.
+// These are often required for GameServer to build successfully but may be missing
+// from the project's library dependencies.
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "odbc32.lib")
+#pragma comment(lib, "odbccp32.lib")
 
 // #pragma comment( linker, "/subsystem:\"windows\" /entry:\"mainCRTStartup\"" ) //  
 
@@ -64,8 +71,7 @@ int main(int argc, char* argv[])
 
 	if (argc >= 2)
 	{
-		strncpy(szConfigFileN, argv[1], defCONFIG_FILE_NAME_LEN - 1);
-		szConfigFileN[defCONFIG_FILE_NAME_LEN - 1] = '\0';
+		strncpy_s(szConfigFileN, sizeof(szConfigFileN), argv[1], _TRUNCATE);
 	}
 	if (!g_Config.Load(szConfigFileN))
 	{
@@ -97,8 +103,11 @@ int main(int argc, char* argv[])
 			DispatchMessage( &msg );
 			if(msg.message==WM_QUIT)
 			{
-				if (!g_bGameEnd)
-					g_pGameApp->SaveAllPlayer();
+				if (!g_bGameEnd && !g_pGameApp->SaveAllPlayer())
+				{
+					ToLogService("errors", LogLevel::Error, "WM_QUIT delayed because SaveAllPlayer failed; server will keep retrying instead of discarding player state");
+					continue;
+				}
 				g_bGameEnd = TRUE;
 				break;
 			}
@@ -164,10 +173,13 @@ ToLogService("common", "game map server [{}] startup...", g_Config.m_szName);
 	ToLogService("common", "Game Thread ID = {}", dwThreadID);
 	//
 
-	//LG("init",  "Win32 \n");
+#ifdef WIN32_DLG
 	ToLogService("common", "start create Win32 control dialog box");
 	HINSTANCE hInst = GetModuleHandle(0);
 	CreateMainDialog(hInst, NULL);
+#else
+	ToLogService("common", "Win32 control dialog disabled for this build");
+#endif
 
 	//       CGameApp::Log
 	g_pGameApp->Log("restart", "GameServer restart", g_Config.m_mapList[0].c_str(), "", "", "");
@@ -284,5 +296,3 @@ Control -> Event
 
 
 */
-
-

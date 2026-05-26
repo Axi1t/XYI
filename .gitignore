@@ -1,31 +1,109 @@
-# Build output
-bin/
-obj/
-build/
-Bin/
-Debug/
-Release/
-x64/
-ipch/
+# Репозиторий для GitHub держим узким: исходники в sources/,
+# без локальной рабочей документации, runtime-папок, бинарников и IDE-мусора.
 
-# Runtime binaries
+# По умолчанию игнорируем все в корне.
+/*
+
+# Разрешаем только исходники и сам .gitignore.
+!/.gitignore
+!/sources/
+
+# Не отправляем рабочую документацию/заметки и runtime-окружение.
+/docs/
+/server/
+/Client/
+/mssql/
+/tools/
+/AGENTS.md
+/BUGFIX_LOG.md
+/BUGFIX_LOG.md.mojibake.bak
+/CLAUDE.md
+/PLANS.md
+/click_cycle.py
+/kop.ico
+/pdb_globals.txt
+/pdb_publics.txt
+/.env
+/.env.*
+/.claude/
+/.gigaide/
+/.qwen/
+/.tmp/
+/.idea/
+/.vscode/
+/__pycache__/
+
+# IDE / OS.
+.vs/
+.claude/
+.gigaide/
+.qwen/
+.tmp/
+.idea/
+.vscode/
+**/.claude/
+**/.gigaide/
+**/.qwen/
+**/.tmp/
+**/.idea/
+**/.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+*.VC.db
+*.VC.opendb
+*.opensdf
+*.sdf
+*.ipch
+Thumbs.db
+Desktop.ini
+
+# C++ build outputs.
+**/Bin/
+**/bin/
+**/Obj/
+**/obj/
+**/build/
+**/Debug/
+**/Release/
+**/x64/
+**/Win32/
 *.exe
 *.dll
 *.pdb
-*.idb
-*.ipdb
-*.iobj
 *.ilk
-*.exp
+*.idb
 *.obj
-
-# Logs and temp files
+*.pch
+*.res
+*.tlog
+*.lastbuildstate
 *.log
 *.tmp
-*.cache
-*.dmp
+sources/Libraries/common/lib/Common.lib
 
-# User-specific files
-*.user
-*.suo
-.vs/
+# .NET build outputs.
+**/artifacts/
+**/TestResults/
+*.nupkg
+*.snupkg
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+
+# Local databases / caches.
+*.sqlite
+*.sqlite3
+*.db
+*.bak
+*.cache
+
+# Логи и дампы.
+*.dmp
+*.mdmp
+logs/
+log/

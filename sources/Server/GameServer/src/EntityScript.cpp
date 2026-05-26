@@ -97,7 +97,20 @@ int SetEntityData_raw(lua_State* L)
 
 BOOL RegisterEntityScript()
 {
+	std::optional<LuaExecutionGuard> luaGuard;
+	if (!LuaExecutionGuard::IsActiveOnCurrentThread())
+	{
+		luaGuard.emplace("RegisterEntityScript");
+		if (!luaGuard->Entered())
+			return FALSE;
+	}
+
 	lua_State* L = g_pLuaState;
+	if (!L)
+	{
+		ToLogService("lua", LogLevel::Error, "RegisterEntityScript skipped because Lua state is null");
+		return FALSE;
+	}
 
 	luabridge::getGlobalNamespace(L)
 		LUABRIDGE_REGISTER_FUNC(GetCurSubmap)

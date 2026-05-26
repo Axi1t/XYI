@@ -51,7 +51,7 @@ private:
 
 inline LONG32 CChaAttr::GetAttr(long lNo)
 {
-	if (lNo >= ATTR_MAX_NUM)
+	if (lNo < 0 || lNo >= ATTR_MAX_NUM)
 		return -1;
 
 	return m_lAttribute[lNo];
@@ -59,7 +59,7 @@ inline LONG32 CChaAttr::GetAttr(long lNo)
 
 inline LONG32 CChaAttr::GetAttrMaxVal(long lNo)
 {
-	if (lNo >= ATTR_MAX_NUM)
+	if (lNo < 0 || lNo >= ATTR_MAX_NUM)
 		return -1;
 
 	return g_lMaxChaAttr[lNo];
@@ -68,7 +68,7 @@ inline LONG32 CChaAttr::GetAttrMaxVal(long lNo)
 // 012
 inline long CChaAttr::SetAttr(long lNo, LONG32 lVal)
 {
-	if (lNo >= ATTR_MAX_NUM) return 0;
+	if (lNo < 0 || lNo >= ATTR_MAX_NUM) return 0;
 
 	long	lRet = 2;
 	if (lVal > (signed __int64)(unsigned int)(g_lMaxChaAttr[lNo]))
@@ -94,7 +94,7 @@ inline long CChaAttr::SetAttr(long lNo, LONG32 lVal)
 // 
 inline long CChaAttr::DirectSetAttr(long lNo, LONG32 lVal)
 {
-	if (lNo >= ATTR_MAX_NUM) return 0;
+	if (lNo < 0 || lNo >= ATTR_MAX_NUM) return 0;
 
 	if (m_lAttribute[lNo] != lVal)
 	{
@@ -107,7 +107,7 @@ inline long CChaAttr::DirectSetAttr(long lNo, LONG32 lVal)
 
 inline long CChaAttr::AddAttr(long lNo, LONG32 lVal)
 {
-	if (lNo >= ATTR_MAX_NUM)
+	if (lNo < 0 || lNo >= ATTR_MAX_NUM)
 		return 0;
 
 	SetAttr(lNo, m_lAttribute[lNo] + lVal);
@@ -116,7 +116,7 @@ inline long CChaAttr::AddAttr(long lNo, LONG32 lVal)
 
 inline long CChaAttr::ReEvaluation(long lNo)
 {
-	if (lNo >= ATTR_MAX_NUM)
+	if (lNo < 0 || lNo >= ATTR_MAX_NUM)
 		return 0;
 
 	//ExpressionParse(
@@ -155,7 +155,7 @@ inline char* CChaAttr::GetChangeFlag(unsigned short& usLen)
 
 inline void CChaAttr::SetChangeBitFlag(long lBit)
 {
-	if (lBit >= ATTR_MAX_NUM)
+	if (lBit < 0 || lBit >= ATTR_MAX_NUM)
 		return;
 
 	short sByteNO, sBitNO;
@@ -167,13 +167,12 @@ inline void CChaAttr::SetChangeBitFlag(long lBit)
 	if (lBit < ATTR_CLIENT_MAX && !(m_szChangeFlag[sByteNO] & chSetFlag))
 		m_sChangeNumClient++;
 
-	size_t t = sizeof(CChaAttr);
 	m_szChangeFlag[sByteNO] |= chSetFlag;
 }
 
 inline bool	CChaAttr::GetChangeBitFlag(long lBit)
 {
-	if (lBit >= ATTR_MAX_NUM)
+	if (lBit < 0 || lBit >= ATTR_MAX_NUM)
 		return false;
 
 	short sByteNO, sBitNO;

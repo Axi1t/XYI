@@ -29,13 +29,25 @@ let parseLookMinimal (lookData: string) : struct (int16 * int64[]) =
     let sections = dataStr.Split(';')
 
     // Section 0: "typeID,hairID,..." → typeID — первое значение через запятую
-    let typeId =
-        if sections.Length = 0 then 0s
+    let typeId, hairId =
+        if sections.Length = 0 then 0s, 0L
         else
             let fields = sections[0].Split(',')
-            match Int16.TryParse(fields[0]) with
-            | true, v -> v
-            | _ -> 0s
+            let parsedTypeId =
+                if fields.Length > 0 then
+                    match Int16.TryParse(fields[0]) with
+                    | true, v -> v
+                    | _ -> 0s
+                else
+                    0s
+            let parsedHairId =
+                if fields.Length > 1 then
+                    match Int64.TryParse(fields[1]) with
+                    | true, v -> v
+                    | _ -> 0L
+                else
+                    0L
+            parsedTypeId, parsedHairId
 
     // Sections 1..34: экипировка
     let equipIds = Array.zeroCreate<int64> EQUIP_NUM
@@ -49,6 +61,11 @@ let parseLookMinimal (lookData: string) : struct (int16 * int64[]) =
                 match Int64.TryParse(fields[sIdIndex]) with
                 | true, v -> equipIds[i] <- v
                 | _ -> ()
+
+    // The legacy character selection packet has no separate hair field.
+    // Selection UI treats slot 0 as hair when it is present.
+    if equipIds[0] = 0L && hairId > 0L then
+        equipIds[0] <- hairId
 
     struct (typeId, equipIds)
 
@@ -93,8 +110,8 @@ let toCharacterSlot (c: Character) =
     let struct (typeId, equipIds) = parseLookMinimal c.LookData
     { ChaId = c.Id
       ChaName = c.Name
-      Job = defaultArg (Option.ofObj c.Job) ""
-      Level = c.Level
+      Job = if String.IsNullOrWhiteSpace(c.Job) then "Newbie" else c.Job
+      Level = if c.Level <= 0s then 1s else c.Level
       TypeId = typeId
       EquipIds = equipIds
       Motto = defaultArg (Option.ofObj c.Motto) ""
@@ -102,4 +119,4 @@ let toCharacterSlot (c: Character) =
       GuildId = if c.GuildId.HasValue then c.GuildId.Value else 0
       GuildPermission = uint32 c.GuildPermissions
       ChatColour = uint32 c.ChatColor
-      Estop = c.EstopUntil.HasValue && c.EstopUntil.Value > DateTimeOffset.UtcNow }
+      Estop = c.EstopTime > 0 && c.EstopUntil.HasValue && c.EstopUntil.Value > DateTimeOffset.UtcNow }

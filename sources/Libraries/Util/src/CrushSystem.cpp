@@ -7,8 +7,8 @@
 #include <dbghelp.h>
 #include <filesystem>
 #include <functional>
+#include <fstream>
 #include <iostream>
-#include <stacktrace>
 #include <windows.h>
 
 static std::string g_dumpFilePath{};
@@ -28,6 +28,18 @@ namespace TalesOfPirate::Utils::Crush {
 		std::string buffer = std::format("dump_{}_{}.{}.{}_{}.{}.{}_rnd{}.dmp", ::GetCurrentProcessId(), st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ++incValue);
 
 		auto dumpFilePath = (std::filesystem::path(g_dumpFilePath) / std::filesystem::path(buffer)).string();
+		auto crashFilePath = (std::filesystem::path(g_dumpFilePath) / std::filesystem::path(buffer + ".txt")).string();
+		{
+			std::ofstream crash(crashFilePath, std::ios::out | std::ios::trunc);
+			if (crash) {
+				crash << "pid=" << ::GetCurrentProcessId() << "\n";
+				crash << "thread=" << ::GetCurrentThreadId() << "\n";
+				if (pep && pep->ExceptionRecord) {
+					crash << "exception_code=0x" << std::hex << pep->ExceptionRecord->ExceptionCode << "\n";
+					crash << "exception_address=0x" << reinterpret_cast<std::uintptr_t>(pep->ExceptionRecord->ExceptionAddress) << "\n";
+				}
+			}
+		}
 		HANDLE hFile = CreateFile(dumpFilePath.c_str(), GENERIC_READ | GENERIC_WRITE,
 								  0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
@@ -38,19 +50,13 @@ namespace TalesOfPirate::Utils::Crush {
 			mdei.ExceptionPointers = pep;
 			mdei.ClientPointers = FALSE;
 
-			MINIDUMP_TYPE mdt = static_cast<MINIDUMP_TYPE>(MiniDumpWithHandleData
-				| MiniDumpWithFullMemory
-				| MiniDumpWithFullMemoryInfo
-				| MiniDumpWithThreadInfo
-				| MiniDumpWithTokenInformation
-				| MiniDumpWithModuleHeaders);
+			MINIDUMP_TYPE mdt = MiniDumpNormal;
 
 			const auto rv = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
 											  hFile, mdt, (pep != nullptr) ? &mdei : nullptr, nullptr, nullptr);
 
 			CloseHandle(hFile);
 
-			std::cout << std::stacktrace::current() << std::endl;
 			if (!rv) {
 				std::cout << "MiniDumpWriteDump failed. Error: " << ::GetLastError() << std::endl;
 				std::cout << "Press key to exit..." << std::endl;

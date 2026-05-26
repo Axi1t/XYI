@@ -204,6 +204,7 @@ public:
 	void		Cmd_BeginSkill(dbc::Short sPing, Point *pPath, dbc::Char chPointNum,
 				CSkillRecord *pSkill, dbc::Long lSkillLv, dbc::Long lTarInfo1, dbc::Long lTarInfo2, dbc::Char chStopState = enumEXISTS_WAITING);
 	void		Cmd_BeginSkillDirect(dbc::Long lSkillNo, Entity *pTar, bool bIntelligent = true);
+	void		Cmd_BeginSkillByEntity(dbc::Long lSkillNo, dbc::Long lTargetID, dbc::Long lTargetHandle, bool bIntelligent = true);
 	void		Cmd_BeginSkillDirect2(dbc::Long lSkillNo, dbc::Long lSkillLv, dbc::Long lPosX, dbc::Long lPosY);
 	dbc::Short	Cmd_UseItem(dbc::Short sSrcKbPage, dbc::Short sSrcKbGrid, dbc::Short sTarKbPage, dbc::Short sTarKbGrid);
 	dbc::Short	Cmd_UseEquipItem(dbc::Short sKbPage, dbc::Short sKbGrid, bool bRefresh = true,bool rightHand = false);
@@ -325,14 +326,14 @@ public:
 	// 
 	BOOL	SaveMissionData();	// 
 
-	BOOL	AddMissionState( DWORD dwNpcID, BYTE byID, BYTE byState );
+	BOOL	AddMissionState( DWORD dwNpcID, WORD wID, BYTE byState );
 	BOOL	ResetMissionState( mission::CTalkNpc& npc );
 	
 	BOOL	GetMissionState( DWORD dwNpcID, BYTE& byState );
 	BOOL	GetNumMission( DWORD dwNpcID, BYTE& byNum );
-	BOOL	GetMissionInfo( DWORD dwNpcID, BYTE byIndex, BYTE& byID, BYTE& byState );
-	BOOL	GetCharMission( DWORD dwNpcID, BYTE byID, BYTE& byState );
-	BOOL	GetNextMission( DWORD dwNpcID, BYTE& byIndex, BYTE& byID, BYTE& byState );
+	BOOL	GetMissionInfo( DWORD dwNpcID, BYTE byIndex, WORD& wID, BYTE& byState );
+	BOOL	GetCharMission( DWORD dwNpcID, WORD wID, BYTE& byState );
+	BOOL	GetNextMission( DWORD dwNpcID, BYTE& byIndex, WORD& wID, BYTE& byState );
 	BOOL	ClearMissionState( DWORD dwNpcID );
 	
 	BOOL	AddTrigger( const mission::TRIGGER_DATA& Data );
@@ -520,6 +521,7 @@ public:
 	BOOL	BoatClear( CCharacter& Boat );
 	BOOL	BoatAdd( DWORD dwDBID );
 	BOOL	BoatClear( DWORD dwDBID );
+	BOOL	BoatTransferTo( CCharacter& target, DWORD dwDBID );
 
 	// 
 	BOOL	SetEntityState( DWORD dwEntityID, BYTE byState );
@@ -700,8 +702,9 @@ public:
 	bool	SaveAssets(void);
 	bool	IsRangePoint(dbc::Long lPosX, dbc::Long lPosY, dbc::Long lDist);
 	bool	IsRangePoint(const Point &SPos, dbc::Long lDist) {return IsRangePoint(SPos.x, SPos.y, lDist);}
-	bool	IsRangePoint2(dbc::Long lPosX, dbc::Long lPosY, dbc::Long lDist2);
-	bool	IsRangePoint2(const Point &SPos, dbc::Long lDist2) {return IsRangePoint2(SPos.x, SPos.y, lDist2);}
+	// Compares squared distance.
+	bool	IsRangePoint2(dbc::Long lPosX, dbc::Long lPosY, dbc::Long lDistSq);
+	bool	IsRangePoint2(const Point &SPos, dbc::Long lDistSq) {return IsRangePoint2(SPos.x, SPos.y, lDistSq);}
 	void	SetDBSaveInterval(long lIntl) {m_timerDBUpdate.Begin(lIntl);}
 	long	GetDBSaveInterval(void) {return m_timerDBUpdate.GetInterval();}
 	void	ResetPosState(void) {m_sPoseState = enumPoseStand; m_SSeat.chIsSeat = 0;}
@@ -715,6 +718,8 @@ public:
 	BYTE				m_AIType;
 	CCharacter*			m_AITarget;		
 	CCharacter*			m_HostCha;		  // 
+	dbc::Long			m_lHostChaID;
+	dbc::Long			m_lHostChaHandle;
 	int					m_nPatrolX;       // 
 	int					m_nPatrolY;
 	short				m_sChaseRange;    // , 
@@ -725,6 +730,10 @@ public:
 public:
 
 	void	ResetAIState();				  // AI, 
+	void	SetHostCha(CCharacter* pHost);
+	void	ClearHostCha();
+	CCharacter* ResolveHostCha();
+	bool	IsHostedBy(CCharacter* pHost) const;
 
 	BOOL		GetChaRelive() { return m_bRelive; }
 	void		SetChaRelive() { m_bRelive = true; }
@@ -820,6 +829,7 @@ public:
 	//cooldown for ranking
 	DWORD GuildBankCD{ 0 };
 	DWORD				ShowRankColD;	
+	DWORD				m_dwLastUseExpendItemTick;
 	int					m_nPetNum;
 	
 	stNetChangeChaPart	m_SChaPart;
@@ -970,13 +980,33 @@ public:
 	}
 };
 
-// 
-extern Point		g_SSkillPoint;
-extern bool			g_bBeatBack;
-extern unsigned char	g_uchFightID;
-extern char			g_chUseItemFailed[2];
-extern char			g_chUseItemGiveMission[2];
-//
+struct SUseItemLuaContext
+{
+	bool _failed{false};
+	bool _giveMission{false};
+};
+
+class CUseItemLuaScope final
+{
+public:
+	CUseItemLuaScope();
+	~CUseItemLuaScope();
+
+	CUseItemLuaScope(const CUseItemLuaScope&) = delete;
+	CUseItemLuaScope& operator=(const CUseItemLuaScope&) = delete;
+
+private:
+	SUseItemLuaContext _context{};
+	SUseItemLuaContext* _previous{};
+};
+
+SUseItemLuaContext& GetUseItemLuaContext();
+void ResetUseItemLuaContext();
+void MarkUseItemLuaFailed();
+bool HasUseItemLuaFailed();
+void MarkUseItemLuaGiveMission();
+bool HasUseItemLuaGiveMission();
+
 extern bool IsPersistStateID(unsigned char uchStateID);
 extern char* SStateData2String(CCharacter *pCCha, char *szSStateBuf, int nLen, char chSaveType);
 
@@ -985,6 +1015,7 @@ extern char* SStateData2String(CCharacter *pCCha, char *szSStateBuf, int nLen, c
  * Saves any player stats that were configured in GameServer[x].cfg
  * 07.27.2018
  */
+extern bool		String2SStateData(CCharacter *pCCha, std::string &strData);
 extern bool		Strin2SStateData(CCharacter *pCCha, std::string &strData);
 //Add by lark.li 20080723
 extern char*	ChaExtendAttr2String(CCharacter *pCCha, char *szAttrBuf, int nLen);
